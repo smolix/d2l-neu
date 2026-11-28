@@ -9,7 +9,7 @@ Qwen3-0.6B-Base config (6 N_mm = 3,575,906,304, F(T=2,048) =
 4,985,192,448), `causal_half`, `T=None`; `mfu` arithmetic; `r2_config`
 overrides (an unknown field raises); `_RUN_NAMES`, `PRETRAIN_JOBS` and
 `_RERUN_ARTIFACT` against `PRETRAIN_RERUN_NAMES`, which equals the
-chapter's 40 names; `pretrain` on a 2-layer toy (30 steps, accumulation 1
+chapter's 47 names; `pretrain` on a 2-layer toy (30 steps, accumulation 1
 vs 4 at the same global batch, fp32 1e-5), resume after 20 of 40 steps
 (losses 1e-6) and a branch from a saved state; the stats-step columns
 `entropy_<l>` and `log_z` (finite; `log_z` the explicit mean logsumexp
@@ -120,11 +120,12 @@ RERUN_NAMES = (
     'eps-headroom',
     'reference-run', 'ladder', 'inst-t2', 'reference-evals', 't1-evals',
     'ladder-evals',
-    'gemm-sweep', 'lowp-runs', 'cpt-t1', 'cpt-qwen-A', 'cpt-qwen-B',
-    'cpt-qwen-C', 'cpt-qwen-A2', 'cpt-qwen-evals', 'smollm3-0', 'smollm3-1',
+    'gemm-sweep', 'lowp-runs', 'lowp-blackwell', 'cpt-t1', 'cpt-qwen-A',
+    'cpt-qwen-B', 'cpt-qwen-C', 'cpt-qwen-A2', 'cpt-qwen-evals', 'smollm3-0', 'smollm3-1',
     'smollm3-2', 'smollm3-3', 'smollm3-4', 'smollm3-5', 'lc-t1',
-    'lc-zeroshot', 'lc-t2-pi', 'lc-t2-yarn', 'lc-t2-prog', 'lc-t2-evals',
-    'decode-rates')
+    'lc-zeroshot', 'lc-reference', 'lc-probe', 'lc-t2-pi', 'lc-t2-yarn',
+    'lc-t2-prog', 'lc-t2-pi-s1', 'lc-t2-pi-s2', 'lc-t2-yarn-s1',
+    'lc-t2-yarn-s2', 'lc-t2-evals', 'decode-rates')
 
 TOY = d2l.Arch(L=2, d=32, H=4, H_kv=2, d_h=8, f=64, vocab=512, T=32,
                rope_base=1e4, qk_norm=False, tie=True)
@@ -434,6 +435,27 @@ class PretrainTest(unittest.TestCase):
         self.assertIn('rms_W_q', log.columns)
         self.assertIn('max_logit_0', log.columns)
         self.assertTrue(log['rms_W_q'].iloc[[1, 3]].notna().all())
+
+    def test_probe_passes_step(self):
+        """The throughput probe hands pretrain_step its step, so a preset's
+        clip_from holds there too (fix lib review, nit 4)."""
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def step_stub(model, opt, micro, cfg, n, step=None):
+            seen.append(step)
+            if len(seen) == 2:
+                raise Stop
+            return {'loss': torch.tensor(1.0), 'grad_norm': torch.tensor(1.0)}
+        with mock.patch.object(d2l, 'pretrain_step', step_stub), \
+                mock.patch.object(torch.cuda, 'synchronize', lambda *a: None), \
+                mock.patch.object(torch.cuda, 'reset_peak_memory_stats',
+                                  lambda *a: None):
+            with self.assertRaises(Stop):
+                d2l._probe_one(toy_config(), self.shards, 0, 1, 'cpu', 2, 3)
+        self.assertEqual(seen, [0, 1])
 
     def test_entropy_and_log_z(self):
         log = self.run_toy(toy_config(steps=3, stats_every=1))
@@ -1298,6 +1320,12 @@ class MeasurementTest(unittest.TestCase):
         ref = bottom.lines[-1]
         self.assertEqual((list(ref.get_ydata()), ref.get_linestyle()),
                          ([0.1, 0.1], ':'))
+        self.assertEqual(top.get_legend()._loc, 0)  # default 'best'
+        d2l.plt.close('all')
+        d2l.plot_traces(traces, ['loss'], by='variant',
+                        legend=dict(loc='lower right', ncol=2))
+        leg = d2l.plt.gcf().axes[0].get_legend()
+        self.assertEqual((leg._loc, leg._ncols), (4, 2))
         d2l.plt.close('all')
         arms = pd.DataFrame([dict(variant=v, lr=lr, seed=s, loss=3 + lr + s,
                                   max_logit=10 * lr)
@@ -1458,8 +1486,8 @@ class ResultTest(unittest.TestCase):
         df = call()
         self.assertEqual(self.calls, 4)
         self.assertEqual(len(df), 8)
-        self.assertTrue(os.path.exists('../data/lm/rerun/lm-cpt-runs-v1'
-                                       '.json.gz'))
+        name = d2l.PRETRAIN_ARTIFACTS['cpt-runs'][0]
+        self.assertTrue(os.path.exists(f'../data/lm/rerun/{name}.json.gz'))
         os.environ['D2L_RERUN'] = ''
         with self.assertRaises(KeyError):
             call()
@@ -1469,7 +1497,8 @@ class ResultTest(unittest.TestCase):
         when the others' files appear while it computes (run A: smollm3-5
         started before smollm3-4 finished and left the merge pending)."""
         names = [f'smollm3-{i}' for i in range(3)]
-        d2l.DATA_HUB.pop('lm-smollm3-trajectory-v1', None)  # a copy
+        key = d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'][0]
+        d2l.DATA_HUB.pop(key, None)  # a copy
 
         def call(compute):
             parts = {n: (compute, dict(name=n)) for n in names}
@@ -1488,7 +1517,7 @@ class ResultTest(unittest.TestCase):
             return self.compute()
         os.environ['D2L_RERUN'] = 'smollm3-2'
         self.assertEqual(len(call(late)), 6)
-        merged = '../data/lm/rerun/lm-smollm3-trajectory-v1.json.gz'
+        merged = f'../data/lm/rerun/{key}.json.gz'
         self.assertTrue(os.path.exists(merged))
         os.remove(merged)
         # --merge: the named part's file exists, so nothing is computed

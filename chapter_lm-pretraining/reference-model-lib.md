@@ -917,7 +917,8 @@ def _probe_one(cfg, shards, rank, world, device, warmup, steps):
         torch.cuda.synchronize(device)
         t = time.perf_counter()
         _, micro, n = run.batch(step)
-        out = d2l.pretrain_step(run.model, run.optimizer, micro, cfg, n)
+        out = d2l.pretrain_step(run.model, run.optimizer, micro, cfg, n,
+                                step=step)
         loss, norm = out['loss'].item(), out['grad_norm'].item()
         torch.cuda.synchronize(device)
         return time.perf_counter() - t, loss, norm
@@ -1213,13 +1214,14 @@ def plot_run_log(log, cols, marks=(), figsize=(6, 7)):
 
 #@save
 def plot_traces(traces, cols, by, logy=(), steps=None, figsize=(5, 4),
-                dashed=(), refs=None):
+                dashed=(), refs=None, legend=None):
     """Stacked panels of per-step traces against step, one line per group
     of the columns by (named by their values): cols as in plot_run_log
     ('loss', 'grad_norm', 'max_logit', 'min_entropy') or any column; logy:
     the columns on a log scale; steps: the (first, last) step shown;
     dashed: the group names drawn dashed (a twin); refs: {column: value}
-    drawn as a dotted black line (a threshold)."""
+    drawn as a dotted black line (a threshold); legend: keyword arguments
+    of the top panel's legend (e.g. loc, ncol)."""
     d2l.use_svg_display()
     fig, axes = d2l.plt.subplots(len(cols), 1, sharex=True, figsize=figsize,
                                  squeeze=False)
@@ -1241,7 +1243,7 @@ def plot_traces(traces, cols, by, logy=(), steps=None, figsize=(5, 4),
             ax.set_yscale('log')
             d2l.set_log_ticks(ax.yaxis)
     if len(traces):
-        axes[0].legend(fontsize=7)
+        axes[0].legend(**{'fontsize': 7, **(legend or {})})
     axes[-1].set_xlabel('step')
     fig.align_ylabels()
 
@@ -1519,7 +1521,16 @@ def ladder_evals(ladder, log, tasks):
     """Full-validation loss (2^23 tokens) and per-item suite scores at the
     finished points (main run and its two branches) and the plateau points
     (the branches' starting states) of every ladder size and of the
-    reference run (log): LadderEvals(points, items, label)."""
+    reference run (log): LadderEvals(points, items, label).
+
+    A normal run reads the registered result. Regenerating it reads every
+    point from the job folders (_ladder_points): the three ladder runs, the
+    reference run's s6000 checkpoint, its plateau states s1275 and s2550 and
+    its branch checkpoints b1500-s1500 and b3000-s3000. The ladder folders,
+    the s6000 name and the states were removed after the result was
+    registered (the branch checkpoints follow), so the regeneration stops
+    with FileNotFoundError until the 'reference-run' and 'ladder'
+    regenerations have re-trained them (main runs and branches)."""
     logs = pd.concat([ladder, log], ignore_index=True)
     config = dict(jobs=sorted(set(logs['job'])) if 'job' in logs else [],
                   tasks=list(tasks))

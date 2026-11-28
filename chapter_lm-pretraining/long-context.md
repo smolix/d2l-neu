@@ -37,7 +37,7 @@ when the section is written.
 - Courses, tutorials and blogs: [SmolLM3 blog](https://huggingface.co/blog/smollm3) (a documented long-context extension stage with its data mixture).
 -->
 
-<!-- Placeholder (prose): opening. The reader has the reference model, trained at 4K, and the RoPE extension schemes of subsec_pos-context-extension. Scaled by interpolation, the model accepts 16K tokens; the cell shows the control (recall of a value stored 2K back inside the trained window), then the loss by position bucket at 16K and recall of a value stored 12K back. Opening question: extended from 4K to 16K with interpolation and with YaRN on long-dependency data, which scheme keeps more of the 4K accuracy, and does perplexity or recall say so first? -->
+<!-- Placeholder (prose): opening. The reader has the reference model, trained at 4K, and the RoPE extension schemes of subsec_pos-context-extension. Scaled by interpolation, the model accepts 16K tokens; the cell shows, unscaled at 4K, needle recall 128-256 tokens back against 2-4K back (claim 1b, the opening's contrast: the base retrieves near and not across its own trained window: lower Wilson bound 128-256 back at least 0.5, upper bound 2-4K back below 0.5; otherwise the opening uses the 16K contrast alone), then with PI at 16K the loss by position bucket, recall 128-256 back with the query at 16K (whether PI zero-shot still copies at short range at all) and recall 8-16K back. Opening question: extended from 4K to 16K with interpolation and with YaRN on long-dependency data, which scheme keeps more of the 4K accuracy, and does perplexity or recall say so first? The opening states claims 1 and 1b from this cell as measured; their readings are in the placeholder after it. -->
 
 ```{.python .input #long-context-imports}
 %%tab pytorch
@@ -56,29 +56,32 @@ import pandas as pd
 
 ```{.python .input #long-context-opening}
 %%tab pytorch
-model = d2l.lc_reference_model()  # trained at L = model.max_len tokens
-tok, L, s, depth = d2l.lc_tokenizer(), model.max_len, 4, 0.25
-control = d2l.make_recall_task(tok, L, depth=0.5, n_items=50)
-k = d2l.score_recall(model, tok, control).sum()
-print(f'control, trained window ({L / 1024:g}K, {L / 2048:g}K back): '
-      f'{k} / 50')
+model = d2l.load_reference_model(device=d2l.try_gpu())  # trained at 4K
+tok, L, s = d2l.lc_tokenizer(), model.max_len, 4
+pct = lambda b: f'{b.rate:.0%} [{b.lo:.0%}, {b.hi:.0%}]'  # Wilson 95%
+bins = d2l.recall_by_gap(d2l.needle_recall(
+    model, d2l.needle_windows(tok, L, 100)), L).set_index('gap_lo')
+print(f'trained window ({L // 1024}K): recall {pct(bins.loc[128])} '
+      f'128-256 back, {pct(bins.loc[L // 2])} 2-4K back (chance 12.5%)')
 d_head = model.blks[0].attention.head_dim
 model.set_rope(d2l.rope_inv_freq(d_head, scheme='pi', s=s, L=L),
                scheme='pi', scale=s)  # model.max_len is now s * L
 books = d2l.test_books(32, s * L)
 pos = d2l.nll_by_position(model, books, range(0, s * L + 1, L))
-print('loss by position (nats): ' + ', '.join(
+print('PI at 16K, no training: loss by position ' + ', '.join(
     f'{b} {v:.2f}' for b, v in zip(pos['bucket'], pos['nll'])))
-far = d2l.make_recall_task(tok, s * L, depth=depth, n_items=50)
-k = d2l.score_recall(model, tok, far).sum()
-print(f'recall {(1 - depth) * s * L / 1024:g}K back: {k} / 50 (chance 1/8)')
+bins = d2l.recall_by_gap(d2l.needle_recall(
+    model, d2l.needle_windows(tok, s * L, 100)), s * L).set_index('gap_lo')
+near, far = bins.loc[128], bins.loc[s * L // 2]
+print(f'recall at 128-256 back, query at 16K: {pct(near)}')
+print(f'recall at 8K-16K back: {pct(far)}')
 rising = (pos['lo'].iloc[1:] > pos['hi'].iloc[0]).any()
-above = d2l.wilson_ci(k, 50)[0] > 1 / 8
-print(f'reading: loss {"rising" if rising else "flat"} beyond {L / 1024:g}K,'
-      f' recall {"above" if above else "at"} chance')
+side = lambda b: 'above' if b.lo > 1 / 8 else 'at'
+print(f'reading: loss {"rising" if rising else "flat"} beyond 4K; recall '
+      f'{side(near)} chance 128-256 back, {side(far)} chance 8-16K back')
 ```
 
-<!-- Placeholder (prose): reading of the opening: the model accepts the long window and its loss beyond 4K stays flat (or rises; the cell decides from the bucket intervals), yet the value stored 12K back is recalled at chance while the control inside the trained window is recalled. Perplexity at a length is not use of that length. Roadmap of the section: the schemes without training, what training needs (schedule, data), three measurements, the trained arms. -->
+<!-- Placeholder (prose): reading of the opening: the window a model accepts, the window it was trained on and the distance it retrieves across are three numbers. Inside its trained window the base copies a value 128-256 tokens back and fails 2-4K back (as measured). With PI at 16K the loss beyond 4K stays flat (or rises; the cell decides from the bucket intervals); recall 128-256 back with the query at 16K says whether interpolation without training still copies at short range, and only if it does is chance-level recall 8-16K back a statement about distance (otherwise PI broke copying at every gap; state which, as measured). Perplexity at a length is not use of that length. Roadmap of the section: the schemes without training, what training needs (schedule, data), three measurements, the trained arms. Claims 1 and 1b, live half (cell 11 adds the paired interval of loss 12-16K minus 0-4K and 250-window recalls): claim 1 holds if the buckets are flat and recall 8-16K back is at chance, else "rises by x nats" or "above chance (k of n)"; claim 1b holds if the lower Wilson bound 128-256 back is at least 0.5 (reach, ruling (a)) and the upper bound 2-4K back is below 0.5 (resolved below reach), else "the base model retrieves across its window" if the 2-4K lower bound is at least 0.5, or "not resolved 2-4K back" if its interval contains 0.5, and the opening uses the 16K contrast alone. Word the 2-4K bin from its interval: "far below reach" (or "not detectable" if its lower bound is at most 0.25), and "at chance" only if the interval contains 12.5% (the smoke's lower bound sits just above it). -->
 
 ## Extension without Training
 
@@ -117,7 +120,7 @@ def yarn_mscale(s):
     return 0.1 * math.log(s) + 1.0 if s > 1 else 1.0
 ```
 
-<!-- Placeholder (prose): the checks below: scale 1 gives the base frequencies for every scheme; interpolation is division by s; the YaRN pair counts for the reference model's 32 pairs at L = 4,096 (derived in the text); the temperature; and agreement with Transformers' YaRN initialization (whose default truncate=True rounds the ramp edges to whole pairs). The plot shows each scheme's frequency ratio per pair. -->
+<!-- Placeholder (prose): the checks below: scale 1 gives the base frequencies for every scheme; interpolation is division by s; the YaRN pair counts for the reference model's 32 pairs at L = 4,096 (derived in the text); the temperature; and agreement with Transformers' YaRN initialization (whose default truncate=True rounds the ramp edges to whole pairs). The plot shows each scheme's frequency ratio per pair. Claim 2: the cell asserts the derived values (scale 1 and Transformers within 1e-6, interpolation exact, 9 / 12 / 11 pairs); there is no fallback. -->
 
 ```{.python .input #long-context-scheme-checks}
 %%tab pytorch
@@ -130,14 +133,16 @@ pi = d2l.rope_inv_freq(d_head, scheme='pi', s=4)
 print(f'PI equals θ/s: {torch.equal(pi, theta / 4)}')
 yarn = d2l.rope_inv_freq(d_head, scheme='yarn', s=4, L=L_r2)
 ratio = yarn / theta
-print(f'YaRN pairs: {(ratio == 1 / 4).sum()} interpolated, '
-      f'{((ratio > 1 / 4) & (ratio < 1)).sum()} blended, '
-      f'{(ratio == 1).sum()} untouched')
+pairs = [int(m.sum()) for m in (ratio == 1 / 4, (ratio > 1 / 4) & (ratio < 1),
+                                ratio == 1)]
+print('YaRN pairs: {} interpolated, {} blended, {} untouched'.format(*pairs))
 print(f'yarn_mscale(4) = {d2l.yarn_mscale(4):.4f}')
 hf, _ = d2l.transformers_yarn(d_head, s=4, L=L_r2, truncate=False)
 rounded, _ = d2l.transformers_yarn(d_head, s=4, L=L_r2, truncate=True)
 print(f'vs Transformers (truncate=False): {(yarn - hf).abs().max():.1e}; '
       f'truncate=True differs by {(yarn - rounded).abs().max():.1e}')
+assert same < 1e-6 and (yarn - hf).abs().max() < 1e-6  # as derived
+assert torch.equal(pi, theta / 4) and pairs == [9, 12, 11]
 ntk = d2l.rope_inv_freq(d_head, scheme='ntk', s=4)
 d2l.plot(torch.arange(d_head // 2), [pi / theta, ntk / theta, ratio],
          'pair index m', 'θ′ / θ', legend=['PI', 'NTK', 'YaRN'],
@@ -150,7 +155,7 @@ d2l.plot(torch.arange(d_head // 2), [pi / theta, ntk / theta, ratio],
 
 ### The Cost of Length
 
-<!-- Placeholder (prose): the attention share a(T) of F(T) = 6 N_mm + 12 L H d_h T for the reference model (the dense count of the attention scores; kernels that skip the masked causal half do about half of that work, printed beside it); the ×2.35 of a 16K window holds for windows without document masks (one long document, or unrelated documents attended across); a progressive schedule (a stage at 8K before 16K) saves compute as well as easing optimization; the learning-rate recipe for extension (a low constant rate, fresh optimizer moments, a short final decay). -->
+<!-- Placeholder (prose): the attention share a(T) of F(T) = 6 N_mm + 12 L H d_h T for the reference model (the dense count of the attention scores; kernels that skip the masked causal half do about half of that work, printed beside it); the ×2.35 of a 16K window holds for windows without document masks (one long document, or unrelated documents attended across); a progressive schedule (a stage at 8K before 16K) saves compute as well as easing optimization; the learning-rate recipe for extension (a low constant rate, fresh optimizer moments, a short final decay). Claim 3: the shares 0.45 / 0.62 / 0.77 and the 15% saving are exact arithmetic; the cell asserts the profiler ratio within 3%. Claim 10, cost half: the ×2.35 line. -->
 
 ```{.python .input #long-context-attention-share}
 %%tab pytorch
@@ -169,13 +174,14 @@ print(f'{stage / 1e6:.0f}M of {total / 1e6:.0f}M tokens at 8K: '
       f"{saving:+.0%} of the arm's compute")
 ratio = d2l.flop_counter_per_token(arch, 16_384) / cost[16_384]
 print(f'FlopCounterMode at 16K (dense scores as well): ratio {ratio:.3f}')
+assert abs(ratio - 1) < 0.03  # the count agrees with the profiler
 print('16K windows, no document mask: '
       f'×{cost[16_384] / cost[4096]:.2f} the FLOPs of 4K windows')
 ```
 
 ### Data with Long-Range Dependencies
 
-<!-- Placeholder (prose): books and long papers have dependencies across thousands of tokens; concatenated unrelated documents attended across (no document mask) cost 2.35 times the FLOPs per token of 4K windows and teach no long-range dependence (ProLong's finding, cited, not measured here). The arms mix half long data and half short replay under document masks, so the short-context skills keep being trained; fig_lm_length_schedule shows the two stages, the learning rate and the mixture. -->
+<!-- Placeholder (prose): books and long papers have dependencies across thousands of tokens; concatenated unrelated documents attended across (no document mask) cost 2.35 times the FLOPs per token of 4K windows and teach no long-range dependence (ProLong's finding, cited, not measured here). The arms mix half long data and half short replay under document masks, so the short-context skills keep being trained; fig_lm_length_schedule shows the two stages, the learning rate and the mixture. Claim 10, second half (unrelated documents teach no long-range dependence): cited, not measured. -->
 
 <!-- Figure (generator): fig_lm_length_schedule, img/mdl-lm-pretraining-length-schedule.svg (tools/gen_mdl_lm_pretraining_figures.py): the context-length staircase (8K at scale 2, then 16K at scale 4) against tokens, the learning rate beneath, and each stage's long/short mixture as a stacked bar. -->
 
@@ -183,59 +189,74 @@ print('16K windows, no document mask: '
 
 ### Recall over Length and Depth
 
-<!-- Placeholder (prose): a synthetic recall task in RULER's design: a haystack of key-value lines, one queried key whose line sits at a chosen depth, eight candidate values from the haystack. A model that uses its window recalls at every depth; one that only accepts it recalls near the end and at chance elsewhere. The task must have exactly one correct answer (keys and values are distinct). -->
+<!-- Placeholder (prose): the one-hop needle probe (rulings (a)-(c) of 2026-11-25; the recall proposal): eight lines `<key> <value>` of common single-token words inserted at line breaks of a held-out book; the query is a line break and one key, the answer the next token, chosen among the window's eight values (chance 1/8). Recall is indexed by the gap, the distance back from the query to the value, in octave bins, not by the window length and depth. Why one hop: the first build's template ("The value of <key> is") asked the model to find a two-word key and then copy a five-digit value several tokens long, a two-hop task that the reference model failed inside its trained window, so the probe failed for a reason other than context. Keys and values never occur in the book text of their window, and the needle positions are the same for every model of one tokenizer. -->
 
 ```{.python .input #long-context-recall-task}
 %%tab pytorch
 #@save
-def make_recall_task(tokenizer, length, depth, n_pairs=None, n_candidates=8,
-                     n_items=200, seed=0):
-    """Key-value recall items of at most length tokens for score_choices:
-    lines 'The value of <key> is <value>.' with distinct two-word keys and
-    five-digit values, the queried line at fraction depth of the prompt,
-    then the query 'The value of <key> is'; the choices are n_candidates
-    distinct values of the haystack, the gold value among them once."""
-    g = d2l.recall_generator(seed, length, depth)
-    out = dict(prompts=[], choices=[], gold=[], depth_actual=[])
-    for _ in range(n_items):
-        keys, values, lines, start = d2l.recall_haystack(
-            tokenizer, length, g, n_pairs, min_lines=n_candidates)
-        q = round(depth * (len(lines) - 1))  # the queried line
-        others = values[:q] + values[q + 1:]
-        picks = torch.randperm(len(others), generator=g)[:n_candidates - 1]
-        choices = [f' {values[q]}'] + [f' {others[i]}' for i in picks]
-        order = torch.randperm(n_candidates, generator=g).tolist()
-        out['prompts'].append(d2l.RECALL_HEAD + ''.join(lines)
-                              + f'The value of {keys[q]} is')
-        out['choices'].append([choices[j] for j in order])
-        out['gold'].append(order.index(0))
-        out['depth_actual'].append(start[q] / start[-1])
-    return out
+def needle_windows(tokenizer, L, n, seed=0, n_needles=8):
+    """n needle windows of L tokens: test-book text with n_needles lines
+    '<key> <value>' inserted after line breaks. The prefix holds the first
+    L - 2 tokens; the query of needle j is '\\n<key j>' at positions L - 2
+    and L - 1, its answer value j. A needle's gap runs from its value to
+    the query (L - 1), log-uniform in (32, L - 64]. Returns
+    Needles(prefix (n, L - 2), keys (n, k), values (n, k), gaps (n, k), nl)."""
+    nl, = d2l._encode(tokenizer, '\n')
+    key_pool, value_pool = d2l.needle_pools(tokenizer)
+    text = d2l.test_books(n, L - 3 - 3 * n_needles, seed, tokenizer)
+    ends, out = d2l._line_ends(tokenizer), ([], [], [], [])
+    for i, t in enumerate(text):
+        g = torch.Generator().manual_seed(seed * 1_000_003 + L * 1009 + i)
+        gaps, at = d2l._needle_slots(ends[t], L, n_needles, g)
+        words = d2l._text_words(tokenizer, t)
+        keys = d2l._needle_pick(key_pool, words, t, n_needles, g)
+        values = d2l._needle_pick(value_pool, words, t, n_needles, g)
+        lines = torch.tensor([[k, v, nl] for (_, k), (_, v) in
+                              zip(keys, values)])
+        parts, prev = [], 0
+        for j, a in enumerate(at.tolist()):  # after text token a
+            parts += [t[prev:a + 1], lines[j]]
+            prev = a + 1
+        for x, v in zip(out, (torch.cat(parts + [t[prev:]]), lines[:, 0],
+                              lines[:, 1], gaps)):
+            x.append(v)
+    return d2l.Needles(*map(torch.stack, out), nl)
 ```
 
-<!-- Placeholder (prose): before measuring a model, check the task: one item's size, and an oracle that copies the value stored under the queried key must score 100% at every length. -->
+<!-- Placeholder (prose): before measuring a model, check the probe: one window's shape and its gaps; the pilot's three checks of a miss (an oracle that copies the token after the last earlier occurrence of the queried key scores 100% at every length; every pool word is one token in the form the window uses, a key on its own after a line break, a value with its leading space; no key or value occurs in its window's text); and the octave bins of gap partition the queries. -->
 
 ```{.python .input #long-context-task-checks}
 %%tab pytorch
-N = 20  # items per length
-task = d2l.make_recall_task(tok, 16_384, depth=0.5, n_items=N)
-prompt, choices = task['prompts'][0], task['choices'][0]
-print(f'item: {len(tok(prompt)["input_ids"]):,} tokens, '
-      f'{prompt.count(" is "):,} pairs, query depth '
-      f'{task["depth_actual"][0]:.2f}, {len(choices)} candidates')
+nd = {n: d2l.needle_windows(tok, n, 20) for n in (4096, 16_384)}
+w, (keys, values) = nd[16_384], d2l.needle_pools(tok)
+print(f'window: {w.prefix.shape[1] + 2:,} tokens, {w.keys.shape[1]} '
+      f'needles, gaps {int(w.gaps.min()):,} to {int(w.gaps.max()):,}; '
+      f'{len(keys):,} keys, {len(values):,} values')
+oracle = {}
+for length, w in nd.items():
+    checks = d2l.needle_diagnostics(tok, w)
+    assert all(checks.values()), checks  # the pilot's checks of a miss
+    rec = d2l.needle_oracle(w)
+    assert d2l.recall_by_gap(rec, length)['n'].sum() == len(rec)  # bins
+    oracle[length] = rec['correct'].mean()
+print('oracle copier: ' + ', '.join(f'{h:.0%}' for h in oracle.values())
+      + ' at 4K, 16K; the pilot checks hold at both')
+```
 
-def copier(prompt, choices):  # the value stored under the queried key
-    key = prompt.rsplit('The value of ', 1)[1].removesuffix(' is')
-    value = prompt.split(f'The value of {key} is ', 1)[1].split('.', 1)[0]
-    return choices.index(' ' + value)
+<!-- Placeholder (prose): the format table: the first build's template against the one-hop needle on the same book windows of 1,024 tokens (item i of both formats: the same book, offset, relative line positions and candidate order; 200 items, the queried line at mid depth), each candidate scored by its summed log-probability, for the oracle copier, the t1 and r2 final checkpoints and Qwen3-0.6B-Base; the last column is template minus one-hop paired by item with its interval (claim 1c). State as measured whether the reference model fails the template and solves the one-hop needle inside its trained window, and whether Qwen3 solves both (it is the check that the template is solvable at all). Claim 1c: if Qwen3 scores below 90% on either format, "the reference scores x% on the one-hop format", as measured; the oracle copier is 100% on Qwen3's own items, so the shortfall is the model's, not the probe's. -->
 
-hits = {}
-for length in (4096, 8192, 16_384):
-    t = d2l.make_recall_task(tok, length, depth=0.5, n_items=N)
-    hits[length] = sum(copier(p, c) == g for p, c, g in
-                       zip(t['prompts'], t['choices'], t['gold'])) / N
-print('oracle copier: ' + ', '.join(f'{h:.0%}' for h in hits.values())
-      + ' at 4K, 8K, 16K')
+```{.python .input #long-context-format-table}
+%%tab pytorch
+probe = d2l.lc_probe_runs(t1_steps=(509, 1017, 1526),
+                          r2_steps=(500, 1000, 2000, 3000, 4000, 6000))
+d2l.show_lc_format(probe)
+```
+
+<!-- Placeholder (prose): reach during pretraining: recall by gap at the trained length for the committed checkpoints of t1 (at 1K) and r2 (at 4K). The steps between which copying appears (from a checkpoint whose 32-64 interval contains chance, 1/8, to the first with a lower 95% bound above 0.25; 'by step b' alone when the checkpoint before is already above chance), r2's reach at each checkpoint from step 1,000 to step 6,000 and whether it is non-decreasing (within one bin), and its recall 256-1K back at step 6,000 minus at step 1,000, paired by query (claim 11, fixed steps), as measured; the induction-head literature (cited) places the onset early in training. Claim 12 is an observation on two runs, not a law in steps: copying appears between steps 500 and 1,000 in each run, stated per model as measured. Claim 11's fallback: "reach was x at step 1,000 and y at the end". -->
+
+```{.python .input #long-context-reach-train}
+%%tab pytorch
+d2l.show_reach_train(probe)
 ```
 
 ### Loss by Position and the Long-Context Gain
@@ -283,8 +304,9 @@ def long_context_gain(model, windows, short_len, long_len, min_gap,
 edges = range(0, s * L + 1, L)
 parts = d2l.nll_by_position(model, books[:4], edges)
 whole = d2l.nll_by_position(model, books[:4], [0, s * L])
-print('bucket means average to the total: |Δ| '
-      f'{abs(parts["nll"].mean() - whole["nll"][0]):.1e}')
+gap = abs(parts['nll'].mean() - whole['nll'][0])
+print(f'bucket means average to the total: |Δ| {gap:.1e}')
+assert gap < 1e-6
 V, T, short = 2048, 2048, 256  # vocabulary, window, short context
 torch.manual_seed(0)
 x = torch.stack([torch.randperm(V)[:T // 2] for _ in range(8)])
@@ -296,11 +318,12 @@ gain = {name: d2l.long_context_gain(
                         ('unigram', d2l.UnigramModel(V)))}
 print(f'long-context gain: oracle {gain["oracle"]:+.2f} nats, '
       f'unigram {gain["unigram"]:.3f}')
+assert gain['oracle'] > 0.99 * math.log(V) and abs(gain['unigram']) < 1e-3
 ```
 
 ### The Test Data and the Zero-Shot Baseline
 
-<!-- Placeholder (prose): the long half (PG-19 books in file order, then peS2o papers of at least 8,192 tokens; licences), the short replay (a FineWeb-Edu shard the reference run never read) and the 64 held-out PG-19 test books cut to 16,385 tokens (the table counts their EOS as well, 16,386). -->
+<!-- Placeholder (prose): the long half (PG-19 books in file order, then peS2o papers of at least 8,192 tokens; licences), the short replay (a FineWeb-Edu shard the reference run never read) and the 100 held-out PG-19 test books, whole (their EOS counted), from which every evaluation cuts windows at seeded random offsets, the same for every model of one tokenizer. -->
 
 ```{.python .input #long-context-data}
 %%tab pytorch
@@ -310,14 +333,14 @@ print(long.table.to_string(index=False, formatters={
     'median length': '{:,.0f}'.format}))
 ```
 
-<!-- Placeholder (prose): every scheme at scale 4 without training: loss per position bucket on 64 test books and recall at 4K, 8K and 16K (five depths, 100 items each). The none row's recall at 4K is the control: the task is solved inside the trained window before recall at 16K measures anything. The mscale = 1 row: YaRN's alpha and beta were tuned for head dimension 128, the reference model has 32 pairs. -->
+<!-- Placeholder (prose): every scheme at scale 4 without training: the losses of the first and last position buckets on 64 test windows of 16K and their difference on the same windows (window-bootstrap interval; claim 1 for PI), needle recall at 16K in the gap bin 128-256 and in the top octave 8-16K (250 windows, ± half the 95% Wilson interval) and the reach. The line under the table is the control, the unscaled base at 4K, with its two recalls as Wilson intervals [lo, hi] (claim 1b is read on the bounds against 0.5): its recall 128-256 back shows the probe solved inside the trained window before recall at 16K measures anything; its top octave (2-4K back) shows how far the base's own copying reaches, which need not be the whole trained window (claim 1b). The two lines after it compare YaRN with PI and with NTK on the same windows (loss 0-4K paired by window, near recall over gaps 32-512 paired by query, window-resampled 95% intervals; claim 4): state the order as measured, and "not resolved" where the paired interval contains 0. The mscale = 1 row: YaRN's alpha and beta were tuned for head dimension 128, the reference model has 32 pairs. -->
 
 ```{.python .input #long-context-zeroshot}
 %%tab pytorch
 SCHEMES = {'none': dict(scheme='none', s=4), 'PI': dict(scheme='pi', s=4),
            'NTK': dict(scheme='ntk', s=4), 'YaRN': dict(scheme='yarn', s=4),
            'YaRN, mscale 1': dict(scheme='yarn', s=4, mscale=1.0)}
-zs = d2l.lc_zeroshot('r2', schemes=SCHEMES, lengths=(4096, 8192, 16_384))
+zs = d2l.lc_zeroshot('r2', schemes=SCHEMES, lengths=(4096, 16_384))
 d2l.show_lc_zeroshot(zs)
 ```
 
@@ -325,27 +348,27 @@ d2l.show_lc_zeroshot(zs)
 
 ### The Length Schedule
 
-<!-- Placeholder (prose): three arms of 100M tokens each from the reference model's final checkpoint: interpolation and YaRN one-shot at 16K, and YaRN progressive (40M tokens at 8K with scale 2, then 60M at 16K with scale 4). Peak rate 1e-4, warmup 20 steps, constant, linear decay over the final 15%; fresh AdamW moments; half long data, half replay. -->
+<!-- Placeholder (prose): three arms of 100M tokens each from the reference model's final checkpoint: interpolation and YaRN one-shot at 16K (three seeds of the data order each), and YaRN progressive (40M tokens at 8K with scale 2, then 60M at 16K with scale 4; one seed). Peak rate 1e-4, warmup 20 steps, constant, linear decay over the final 15%; fresh AdamW moments; half long data, half replay. -->
 
 ```{.python .input #long-context-schedule}
 %%tab pytorch
 ARMS = {  # stages: (window T, RoPE scale s, share of the tokens)
-    'PI': dict(scheme='pi', stages=((16_384, 4, 1.0),)),
-    'YaRN': dict(scheme='yarn', stages=((16_384, 4, 1.0),)),
+    'PI': dict(scheme='pi', stages=((16_384, 4, 1.0),), seeds=(0, 1, 2)),
+    'YaRN': dict(scheme='yarn', stages=((16_384, 4, 1.0),), seeds=(0, 1, 2)),
     'YaRN-prog': dict(scheme='yarn', stages=((8_192, 2, 0.4),
-                                             (16_384, 4, 0.6)))}
+                                             (16_384, 4, 0.6)), seeds=(0,))}
 TOKENS = 100_000_000
-print(f'{"arm":<10} {"stage 1":<20} {"stage 2":<20} tokens')
+print(f'{"arm":<10} {"stage 1":<20} {"stage 2":<20} {"tokens":<7} seeds')
 for arm, a in ARMS.items():
     stages = [f'{T // 1024}K × {share * TOKENS / 1e6:.0f}M, s = {sc}'
               for T, sc, share in a['stages']] + ['-']
     print(f'{arm:<10} {stages[0]:<20} {stages[1]:<20} '
-          f'{TOKENS / 1e6:.0f}M')
+          f'{TOKENS / 1e6:<7.0f} {len(a["seeds"])}')
 ```
 
 ### Three Arms at 16K
 
-<!-- Placeholder (prose): the result table: val loss at 4K (and its change from the base), loss in the last position bucket, recall at 16K with its Wilson interval (one run per arm: a single run), and the effective context. The plot shows the training loss; the dotted line marks the progressive arm's switch to 16K. -->
+<!-- Placeholder (prose): the result table (seeds averaged): val loss at 4K (and its change from the base), loss in the last position bucket, the loss of the second half of each window with the whole 16K window minus with its last 4K [95% CI], near recall (gaps 32-512) and far recall (4-16K back) at 16K, the reach (every octave bin up to it has a lower 95% Wilson bound of at least 0.5) and the detectable range (above 0.25). Each arm's row is the mean over the seeds named beside it (PI and YaRN three, YaRN-prog one). The base row is the zero-shot PI model at 16K with the base's own val loss; the Qwen3-0.6B-Base row (trained to 32K) has recall only, its losses are in its own tokens. The line under the table compares progressive and one-shot YaRN at seed 0 of each (paired by window and query), a single-seed comparison (claim 7); its bounds get extra decimals where they would round to 0, so a difference below the printed precision shows as such. The plot shows the training loss of each arm's first seed; the dotted line marks the progressive arm's switch to 16K. Claim 6b reads the ctx column (16K minus 4K on the same target tokens): an interval below 0 after training, against the base row's zero-shot value; else "no measurable benefit from context beyond 4K". Claim 13 also reads the Qwen3 row. -->
 
 ```{.python .input #long-context-arms}
 %%tab pytorch
@@ -356,23 +379,31 @@ d2l.show_lc_table(lc)
 d2l.plot_lc_train(lc.logs)
 ```
 
-<!-- Placeholder (prose): loss by position bucket, the zero-shot PI and YaRN models against the three trained arms. -->
+<!-- Placeholder (prose): left, loss by position bucket, the zero-shot PI and YaRN models against the three trained arms; right, the loss against the context given (each target of the second half sees c / 2 to c tokens back, minus its loss given 256), in bits per byte so that Qwen3's other tokenizer is comparable. A flat right panel means the extra context is accepted, not used. -->
 
 ```{.python .input #long-context-position}
 %%tab pytorch
-d2l.show_lc_position(lc)
+d2l.show_lc_loss(lc)
 ```
 
-<!-- Placeholder (prose): recall over the length-by-depth grid (100 items per cell); the effective context is the largest length whose recall, pooled over depths, has a lower 95% bound of at least 0.5 and whose long-context gain at gaps (L/2, L] is positive. Both thresholds are protocol parameters, not another model's. -->
+<!-- Placeholder (prose): recall against the gap (octave bins, 500 windows per length, seeds pooled per query, Wilson bands; dashed chance, dotted 0.5 and 0.25), at 16K and inside the trained window at 4K, with Qwen3-0.6B-Base in grey. Reach is the upper edge of the largest bin up to which every bin's lower 95% Wilson bound is at least 0.5; "detectable to" uses 0.25. Both thresholds are protocol parameters, not another model's; the lines below are seed 0's. Each arm's line adds its far recall (4-16K back) minus the unscaled base's recall in its own top bin (2-4K back at 4K), an unpaired difference with a window-resampled interval (claim 8); then Qwen3-0.6B-Base's recall per bin at 16K with Wilson intervals (claim 13: per-bin recall as measured; the pilot found the fallback likely, so say "the reference falls to x% at gaps beyond y" from lc-reference's 250 windows and never call Qwen3 a 90% ceiling). The per-bin Wilson bands treat queries as independent and do not account for the eight queries of a window sharing its text or windows from one book overlapping; the differences resample whole windows. Claim 8's fallback: if far recall stays at chance, "extension made 16K positions usable and left reach at x". -->
 
 ```{.python .input #long-context-recall-grid}
 %%tab pytorch
-THRESHOLD = 0.5  # lower 95% bound of recall (the effective-context rule)
-effective = d2l.effective_context(lc.recall, lc.gain, threshold=THRESHOLD)
-d2l.show_lc_recall(lc, effective, threshold=THRESHOLD)
+#@save
+def reach(bins, lo=0.5, strict=False):
+    """The upper edge of the largest octave bin of gap up to which every
+    bin's lower 95% Wilson bound is at least lo (above lo if strict); 0
+    when the first bin fails."""
+    b = bins.sort_values('gap_lo')
+    ok = (b['lo'] > lo if strict else b['lo'] >= lo).to_numpy()
+    k = len(ok) if ok.all() else int(ok.argmin())  # bins that pass
+    return int(b['gap_hi'].iloc[k - 1]) if k else 0
+
+d2l.show_lc_recall(lc, reach)
 ```
 
-<!-- Placeholder (prose): the long-context gain per gap bucket: how much the distant occurrence of a rare token lowers its loss. -->
+<!-- Placeholder (prose): the long-context gain per octave of gap from 256 (the needle's axis): how much the distant occurrence of a rare token lowers its loss, against a sliding context of 256 tokens; seeds pooled per window. -->
 
 ```{.python .input #long-context-gain}
 %%tab pytorch
@@ -381,17 +412,17 @@ d2l.show_lc_gain(lc)
 
 ### Which Measure Moves First
 
-<!-- Placeholder (prose): from the arms' periodic evaluations (every 64 steps, 16 books, 250 recall items at 16K): the first step at which the loss in the last bucket comes within MARGIN of the base's loss on its trained window, recall at 16K clears the rule, and the gain at the longest gaps is positive. State the order per arm as measured; 'perplexity first' only if it holds in every arm. -->
+<!-- Placeholder (prose): from the periodic needle evaluations of the seed-1 and seed-2 arms (every 64 steps and before the first: 50 needle windows at 16K, 16 test windows; the evaluation draws nothing from the training generators, so these seeds train as seed 0's recipe would): the first tokens at which the loss in the last bucket comes within MARGIN of the base's loss on its trained window (the same 16 windows), near recall has a lower Wilson bound of 0.5, far recall (4-16K back) one above 0.25, and the gain beyond 4K is positive. Seed 0 and the progressive arm were trained before this evaluation existed and have no timeline (were they re-trained, a progressive arm's first-stage evaluations run at its 8K window and are not counted here). The cell names those arms on its `no timeline:` line without a reason; the prose gives it. A criterion met at the evaluation before the first step prints `at start`: it is not a move made by training, so claim 6 orders only the criteria met after training starts, and the prose says which ones held at the start. State the order per arm as measured; 'perplexity first' only if it holds in every arm and seed. -->
 
 ```{.python .input #long-context-first-steps}
 %%tab pytorch
 MARGIN = 0.05  # nats above the base's loss on its trained window
-d2l.show_lc_first_steps(lc, margin=MARGIN, threshold=THRESHOLD)
+d2l.show_lc_first_steps(lc, margin=MARGIN)
 ```
 
 ### The Cost at Short Context
 
-<!-- Placeholder (prose): what the extension costs at short context: the val loss at 4K and the suite mean (five tasks, 2,000 items each) minus the base's, with intervals paired by window and by item. -->
+<!-- Placeholder (prose): what the extension costs at short context: the val loss at 4K, the suite mean (five tasks, 2,000 items each) and near recall at 4K minus the base's, with intervals paired by window, item and query (seeds averaged). Claim 9: a cost is stated where a paired interval excludes 0; else "no measurable cost". -->
 
 ```{.python .input #long-context-short-cost}
 %%tab pytorch
@@ -400,26 +431,19 @@ d2l.show_lc_short(lc)
 
 ### Seeds at Small Scale
 
-<!-- Placeholder (prose): one run per arm cannot separate a scheme difference from run-to-run noise; the T1 configuration repeats the comparison on the t1 checkpoint (trained at 1K) extended to 4K with three seeds of the data order (16M tokens per arm). The base row's recall at 1K is the control. -->
+<!-- Placeholder (prose): three seeds at T2 bound a scheme difference only loosely; the T1 configuration repeats the comparison on the t1 checkpoint (trained at 1K) extended to 4K with five seeds of the data order (16M tokens per arm). Each arm's row is the mean over the seeds named beside it. The base row's val loss is the base's own at 1K; its 4K columns are the base scaled by PI without training (250 needle windows). The last column is recall 32-64 back at 1K, descriptive: the base's row is the 1K control (how well the base copies inside its trained window, as measured), the arms' rows show what extension to 4K left of that short-range copying, each row with its own interval, so the rows are not a paired comparison; the paired short-context cost (claim 9) is the previous cell's. Then the scheme difference YaRN minus PI per seed, at T1 (five seeds) and at T2 (three): the loss in the last bucket, near and far recall. Every seed is scored on the same evaluation windows, so a t interval over the seeds measures only how much training seeds vary on these windows; the line prints for each measure the wider of that interval and the interval from resampling the windows (seeds held fixed), named in parentheses (seeds or windows). A direction is claimed only where both intervals exclude zero; otherwise 'differ by less than x' (claim 5). A bound printed with more decimals than the others is nonzero but smaller than the usual precision; its sign decides whether the interval excludes zero. -->
 
 ```{.python .input #long-context-t1}
 %%tab pytorch
 ARMS_T1 = {  # the t1 checkpoint (trained at 1K) to 4K; seeds: data order
-    'PI': dict(scheme='pi', stages=((4096, 4, 1.0),), seeds=(0, 1, 2)),
-    'YaRN': dict(scheme='yarn', stages=((4096, 4, 1.0),), seeds=(0, 1, 2)),
+    'PI': dict(scheme='pi', stages=((4096, 4, 1.0),), seeds=(0, 1, 2, 3, 4)),
+    'YaRN': dict(scheme='yarn', stages=((4096, 4, 1.0),),
+                 seeds=(0, 1, 2, 3, 4)),
     'YaRN-prog': dict(scheme='yarn', stages=((2048, 2, 0.4),
                                              (4096, 4, 0.6)), seeds=(0,))}
 t1 = d2l.lc_arms(ARMS_T1, base='t1', tokens=16_000_000, seq_len=4096,
                  batch_tokens=65_536)
-d2l.show_lc_table(t1)
-```
-
-<!-- Placeholder (prose): the scheme difference YaRN minus PI with intervals: at T1 a t interval over the three seeds, at T2 a paired resampling of items and books within the single run (labelled so). A direction is claimed only where the T1 interval excludes zero; the T2 single run is never the only evidence. -->
-
-```{.python .input #long-context-scheme-difference}
-%%tab pytorch
-for tier, runs in (('T1', t1), ('T2', lc)):  # T2 never uses the stand-in
-    d2l.show_scheme_difference(runs, tier, 'YaRN', 'PI')
+d2l.show_lc_seeds(t1, lc, 'YaRN', 'PI')  # T2 never uses the stand-in
 ```
 
 ## Toward a Million Tokens

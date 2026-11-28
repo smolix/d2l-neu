@@ -89,7 +89,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-temperature-1.svg",
           "bytes": 52783,
-          "sha256": "sha256:b882f30314b96ecc11c7a29209d91b937802c0741762d32a4451dc1af8460bbc"
+          "sha256": "sha256:8873f0c662eb80abade0a61c6123ba51d6f1cb2515ef411eb84f4007f3ea411c"
         }
       ]
     },
@@ -183,7 +183,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-opening-plot-1.svg",
           "bytes": 32398,
-          "sha256": "sha256:abd7a3e5052a9dffbc0fde9737d87149be30219103417b7b07e1c489ca3164c0"
+          "sha256": "sha256:306598365bb5408be5fb0f591a7314d043d9c28a039bbdc69d4c4e8f7263266b"
         }
       ]
     },
@@ -211,7 +211,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-regression-1.svg",
           "bytes": 73142,
-          "sha256": "sha256:6817006d8098ec397f279566a87938c5eef9bdc2925161641773db9d5da6dbe8"
+          "sha256": "sha256:176fa196db4a49c11305eb339556e0359aea587e6099fc88d0d8d4ca78499a8f"
         }
       ]
     },
@@ -272,7 +272,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-arms-1.svg",
           "bytes": 26334,
-          "sha256": "sha256:3d078ebcc5e532e14ef864d4357bcac3c5a28fb440a12238159b1e400ceeee66"
+          "sha256": "sha256:c3e9156a8f8f93c4617b8d5ad3439931aa266aa60824021f7eb71c2fc028fcef"
         }
       ]
     },
@@ -290,7 +290,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-staged-1.svg",
           "bytes": 57875,
-          "sha256": "sha256:00c621afde341d40becdca2443db633b448da23dea303f04ad4fa2a8157d3553"
+          "sha256": "sha256:9a1fd8801acfa84ffa9bfce9f4ddb40ef14a1126bfe7ad4136b985e9a7ca0e0e"
         }
       ]
     },

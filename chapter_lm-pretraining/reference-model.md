@@ -1113,7 +1113,7 @@ else:
                            'loss − QK-norm'],
                     by='variant', logy=['max_logit', 'grad_norm'],
                     dashed=['qk_norm'], refs={'loss − QK-norm': 0.1},
-                    figsize=(5, 5))
+                    figsize=(5, 5), legend=dict(loc='lower right', ncol=2))
 ```
 
 <!-- Placeholder (prose): claim 6b as measured (F11 review findings 1-3). The loss crossed first, but the printed control line shows the same loss rule firing at rates whose entropy never fell below 0.1 nats (QK-norm trains faster early at every rate from 2e-3 up), so the loss crossing does not warn of collapse; of the four monitors only the entropy and the logit are specific. The last panel is that rule's series, the 20-step mean of baseline − QK-norm with the 0.1 line. The grad norm cannot be read here: every collapsed cell departs before or inside the detector's reference window (steps 76-275), and the detector searches only from step 276. 4e-3 is a borderline first collapsed rate (seed 0 at 0.068, seed 1 at 0.1002); its paired gap is no larger than at the uncollapsed 2e-3, and 8e-3 is where the loss first fails clearly. -->
@@ -1170,7 +1170,7 @@ elif held.any():  # the full transfer ran
     fit = logit_fit(runs[~held], at=N)
     assert np.allclose(fit.to_numpy(float),  # the prediction stored before
                        xfer.fit[fit.columns].to_numpy(float))  # r2 ran
-    print(f'{"lr":>6} {"slope ± 95%":>11} '
+    print(f'{"lr":>6} {"slope ± 95%":>12} '
           f'{f"logit at {N / 1e6:.1f}M, predicted [95%]":>32} '
           f'{"measured":>9}')
     for lr, g in runs.groupby('lr'):

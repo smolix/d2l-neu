@@ -563,8 +563,10 @@ axes = d2l.plot_intervals(leak.layer + 1,
 axes.set_ylim(bottom=0)
 uniform = leak.uniform.iloc[0]
 below = (leak.layer[leak.hi < uniform] + 1).tolist()  # 95% interval below
+run = len(below) > 1 and below == list(range(below[0], below[-1] + 1))
+names = f'{below[0]}–{below[-1]}' if run else ', '.join(map(str, below))
 print(f'uniform-attention share {uniform:.2f}; leak below it in '
-      f'{len(below)} of {len(leak)} blocks {below}')
+      f'{len(below)} of {len(leak)} blocks' + (f' ({names})' if below else ''))
 print('leak / uniform share, block 1 to {}: {}'.format(
     len(leak), ' '.join(f'{x:.2f}' for x in leak.leak / uniform)))
 ```

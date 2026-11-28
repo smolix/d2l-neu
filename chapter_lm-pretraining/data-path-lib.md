@@ -132,12 +132,15 @@ PRETRAIN_RERUN_NAMES = (  # every regeneration name of the chapter
     'inst-t1-softcap', 'inst-t1-clip', 'inst-t1-warmup', 'size-xfer-pilot',
     'size-xfer', 'spike-replay', 'eps-headroom', 'reference-run', 'ladder',
     'inst-t2', 'reference-evals', 't1-evals', 'ladder-evals',
-    'gemm-sweep', 'lowp-runs',
+    'gemm-sweep', 'lowp-runs', 'lowp-blackwell',
     'cpt-t1', 'cpt-qwen-A', 'cpt-qwen-B', 'cpt-qwen-C', 'cpt-qwen-A2',
     'cpt-qwen-evals', 'smollm3-0', 'smollm3-1', 'smollm3-2', 'smollm3-3',
-    'smollm3-4', 'smollm3-5',
-    'lc-t1', 'lc-zeroshot', 'lc-t2-pi', 'lc-t2-yarn', 'lc-t2-prog',
-    'lc-t2-evals',
+    'smollm3-4', 'smollm3-5',  # smollm3-symbolic joins here (and in
+    # _RERUN_ARTIFACT, PRETRAIN_JOBS) if 21.4's full GSM8K rules it in
+    # (_SMOLLM3_RUNGS)
+    'lc-t1', 'lc-zeroshot', 'lc-reference', 'lc-probe', 'lc-t2-pi',
+    'lc-t2-yarn', 'lc-t2-prog', 'lc-t2-pi-s1', 'lc-t2-pi-s2',
+    'lc-t2-yarn-s1', 'lc-t2-yarn-s2', 'lc-t2-evals',
     'decode-rates')
 
 #@save
@@ -153,13 +156,17 @@ _RERUN_ARTIFACT = {  # regeneration name: the load name of what it writes
     'reference-run': 'reference-run-log', 'ladder': 'ladder-logs',
     'inst-t2': 'instability-t2', 'reference-evals': 'reference-evals',
     't1-evals': 't1-evals', 'ladder-evals': 'ladder-evals', 'gemm-sweep': 'gemm-sweep',
-    'lowp-runs': 'lowp-runs', 'cpt-t1': 'cpt-t1', 'cpt-qwen-A': 'cpt-runs',
+    'lowp-runs': 'lowp-runs', 'lowp-blackwell': 'lowp-blackwell',
+    'cpt-t1': 'cpt-t1', 'cpt-qwen-A': 'cpt-runs',
     'cpt-qwen-B': 'cpt-runs', 'cpt-qwen-C': 'cpt-runs',
     'cpt-qwen-A2': 'cpt-runs', 'cpt-qwen-evals': 'cpt-runs',
     **{f'smollm3-{i}': 'smollm3-trajectory' for i in range(6)},
-    'lc-t1': 'lc-t1', 'lc-zeroshot': 'lc-zeroshot', 'lc-t2-pi': 'lc-evals',
-    'lc-t2-yarn': 'lc-evals', 'lc-t2-prog': 'lc-evals',
-    'lc-t2-evals': 'lc-evals', 'decode-rates': 'decode-rates'}
+    'lc-t1': 'lc-t1', 'lc-zeroshot': 'lc-zeroshot',
+    'lc-reference': 'lc-reference', 'lc-probe': 'lc-probe',
+    **{n: 'lc-evals' for n in ('lc-t2-pi', 'lc-t2-yarn', 'lc-t2-prog',
+                               'lc-t2-pi-s1', 'lc-t2-pi-s2', 'lc-t2-yarn-s1',
+                               'lc-t2-yarn-s2', 'lc-t2-evals')},
+    'decode-rates': 'decode-rates'}
 ```
 
 21.1's committed results (the `DATA_HUB` entries follow the uploads).
@@ -383,13 +390,19 @@ def load_artifact(name):
 def _pending_result(name, fallback=None):
     """What a pending result shows: the fallback result labelled as such
     (keeping its own label, such as 't1 preset'), or an empty table
-    labelled '<name> pending'."""
+    labelled '<name> pending'. fallback is a result name or (name, config);
+    with a config, the fallback's stored configuration must equal it."""
     if fallback is not None:
+        fallback, config = (fallback if isinstance(fallback, tuple)
+                            else (fallback, None))
         try:
             result = load_artifact(fallback)
         except KeyError:
             result = None
         if result is not None:
+            if config is not None:
+                _check_config(result, config,
+                              d2l.PRETRAIN_ARTIFACTS[fallback][0])
             own = _label_of(result)
             label = 'T2 run pending; showing the T1 configuration'
             return _with_label(result, f'{label} ({own})' if own else label)

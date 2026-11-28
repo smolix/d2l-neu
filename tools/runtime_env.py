@@ -381,6 +381,12 @@ FULL_CARD_NOTEBOOKS = {
     # visible card (a whole 24 GB card apiece), and are launched by hand with
     # CUDA_VISIBLE_DEVICES set, not through the scheduler.
     "chapter_lm-encoders/rag.ipynb": 1,
+    # 21.4's live cell generates with SmolLM3-3B in bf16 (5.7 GiB of
+    # weights) at the committed batch of 32 with a 4,096-token chat budget:
+    # 16.1 GiB allocated and 20.9 GiB reserved with expandable segments (F27
+    # smoke, 2026-11-28, RTX 4090), above two slots' 15 GiB; the cell takes
+    # about 10.5 of the notebook's 11 minutes.
+    "chapter_lm-pretraining/continued-pretraining.ipynb": 1,
     # 19.6 reads the recorded answers in a normal build, but times retrieval
     # and reranking for the text, and its regeneration runs
     # (D2L_RERUN=rag-gen-stages, rag-gen-fix) load the same generator.
@@ -468,8 +474,13 @@ HEAVY_GPU_NOTEBOOKS = {
     # in the extension runs) takes a whole card: run it on a card masked for
     # it alone.
     ("pytorch", "chapter_lm-data/tokenizers.ipynb"): 2,
-    # 21.5 runs the reference model at 16K tokens (32 books, 50 recall items
-    # through the cached scorer: about 8 GiB).
+    # 21.4 takes a whole card (FULL_CARD_NOTEBOOKS: its live cell reserves
+    # 20.9 GiB).
+    # 21.5 runs the reference model at 4K and 16K tokens (100 needle windows
+    # each, one prefill and eight two-token queries; 32 test windows of 16K):
+    # 4.2 GiB allocated; 15.0 GiB reserved with the default allocator, 4.2
+    # GiB with expandable segments (NOTEBOOK_ENV; F36 timed runs, 2026-11-28,
+    # 4.0 min). One slot would hold that; two stay until a scheduler run.
     ("pytorch", "chapter_lm-pretraining/long-context.ipynb"): 2,
 }
 
@@ -577,16 +588,21 @@ NOTEBOOK_ENV = {
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     },
     # 21.4: the Hub's "unauthenticated requests" warning on the first
-    # load_qwen3 of a fresh environment (as 21.5 and 21.6).
+    # load_qwen3 of a fresh environment (as 21.5 and 21.6); the live cell's
+    # SmolLM3 generation grows its KV cache batch by batch (as 19.5).
     ("pytorch", "chapter_lm-pretraining/continued-pretraining.ipynb"): {
         "HF_HUB_VERBOSITY": "error",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     },
     # 21.5: the Hub's X-HF-Warning (as 18.6; the regeneration's suite
     # reads). The 16K-token prompts use d2l.lc_tokenizer, whose raised
-    # model_max_length leaves Transformers nothing to warn about.
+    # model_max_length leaves Transformers nothing to warn about. Expandable
+    # segments: the 16K forwards leave the default allocator 15.0 GiB
+    # reserved for 4.2 GiB allocated, the whole of the two slots.
     ("pytorch", "chapter_lm-pretraining/long-context.ipynb"): {
         "HF_HUB_VERBOSITY": "error",
         "OMP_NUM_THREADS": "8",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     },
     # 21.6: the Hub's X-HF-Warning on the Qwen3 config reads; the bootstrap
     # refits run on the notebook's 8 threads.

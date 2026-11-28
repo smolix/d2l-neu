@@ -39,7 +39,7 @@ when the section is written.
 - Courses, tutorials and blogs: [SmolLM3 blog](https://huggingface.co/blog/smollm3) (the documented three-stage recipe whose checkpoints the cell reads); [SmolLM3 training logs](https://wandb.ai/huggingface/SmolLM3-training-logs) (the run's public logs); [Olmo 3 release post](https://allenai.org/blog/olmo3) (the model flow with every stage public).
 -->
 
-<!-- Placeholder (prose): opening. The reader has a pretrained base model (Qwen3-0.6B-Base) and a domain it barely knows (scientific prose and this book). Continue its training for a few million tokens and the domain loss falls, while the loss on general web text rises and the suite moves; the cell below shows arm A of this section's runs at its first evaluation (15 steps). The reader knows warmup and decay (sec_scheduler); here the schedule restarts on a model that has already decayed, with cold optimizer moments. Opening question: with and without replay, how do domain loss, general loss and the suite move, and what does a released model's sequence of stages look like from outside? -->
+<!-- Placeholder (prose): opening. The reader has a pretrained base model (Qwen3-0.6B-Base) and a target domain: reasoning traces, a question followed by a long think-aloud solution in chat markers (the base already predicts them better than web text, about 1.3 against 2.5 nats/token in the fix-pass probe; quote the arms' own step-0 numbers. The probe scored each conversation's first 2,048 tokens, question in view; the held-out trace set scores higher for the base, about 1.67 in the F22 pilot, because its documents run up to about 17K tokens and are cut into 2,048-token windows, so most windows start mid-trace with neither the question nor the earlier reasoning in view: say that the campaign's trace loss is mostly a no-context mid-trace loss, F22 review finding 2) (ruling 2026-11-25 ~16:30: traces, which every reader can read; the book is no longer trained, only evaluated). Continue its training for a few million tokens and the held-out trace loss falls, while the loss on general web text rises and the suite moves; the cell below shows arm A of this section's runs at its first suite evaluation (15 steps, 3.9M tokens). The reader knows warmup and decay (sec_scheduler); here the schedule restarts on a model that has already decayed, with cold optimizer moments. Opening question: with and without replay, how do domain loss, general loss and the suite move, and what does a released model's sequence of stages look like from outside? -->
 
 ```{.python .input #continued-pretraining-imports}
 %%tab pytorch
@@ -61,9 +61,9 @@ import pandas as pd
 runs = d2l.cpt_qwen_runs()
 look = runs.logs.set_index(['arm', 'step']).reindex([('base', 0), ('A', 15)])
 suite = d2l.suite_mean(runs.items).reindex([('base', 0), ('A', 15)])
-book, web = look['book_loss'].to_numpy(), look['general_loss'].to_numpy()
-print(f'after {look["tokens"].iloc[1] / 1e6:.1f}M tokens (arm A): held-out '
-      f'book loss {book[0]:.2f} → {book[1]:.2f} nats/token')
+trace, web = look['domain_loss'].to_numpy(), look['general_loss'].to_numpy()
+print(f'after {look["tokens"].iloc[1] / 1e6:.1f}M trace tokens (arm A): '
+      f'held-out trace loss {trace[0]:.2f} → {trace[1]:.2f} nats/token')
 print(f'general web text: {web[0]:.2f} → {web[1]:.2f}')
 print(f'suite ({len(d2l.CPT_TASKS)} tasks, mean accuracy): '
       f'{100 * suite.iloc[0]:.1f}% → {100 * suite.iloc[1]:.1f}%')
@@ -179,6 +179,8 @@ print(f'resumed at step 4,321: next 100 batches '
 assert abs(share - 0.25) < 3 * se and same
 ```
 
+<!-- Placeholder (prose): claim 2: read the two lines at their printed precision (the realized share within three standard errors of 0.25; the resumed stream identical for 100 batches), and say why it matters for the arms: B's replay share is exact at every step, not on average, and a run that stops and resumes reads the batches it would have read. -->
+
 ### Measuring Gain and Forgetting
 
 <!-- Placeholder (prose): the two numbers per arm: domain gain = base loss minus arm loss on the domain validation set, forgetting = arm loss minus base loss on the general set, both in nats per token. Each is a ratio (summed NLL over scored tokens), and tokens within a document are correlated, so the interval resamples whole documents; base and arms share each set's resamples, which makes the differences paired. -->
@@ -269,7 +271,7 @@ print(data.table.rename(columns=dict(tokens='tokens (Qwen)')).to_string(
 
 ### The Arms
 
-<!-- Placeholder (prose): the arm protocol as a markdown table (T = 2,048; 128 x 2,048 = 262,144 tokens per step; 305 steps = 79,953,920 tokens; AdamW (0.9, 0.95), eps 1e-8, weight decay 0.1, clip 1.0; no z-loss, since the base was not trained with the book's z-loss; bf16 autocast with fp32 master weights; loss chunk 2,048; document masks; warmup 10 steps then cosine to 10% of the peak; fresh AdamW moments). Arms: A peak 1e-4 without replay; B peak 1e-4 with 25% replay; C peak 1e-5 without replay; A′ is A under another data seed, the yardstick for "not resolved". Evaluations: every 3 steps for the first 30 (the bump), then every 15 on 0.5M tokens of each validation set; at the end the full sets (2M tokens each) and the suite with full item sets. Runtime on the 4090s and the A100 package (the campaign's measured numbers). -->
+<!-- Placeholder (prose): the arm protocol as a markdown table (T = 2,048; 128 x 2,048 = 262,144 tokens per step; 305 steps = 79,953,920 tokens; AdamW (0.9, 0.95), eps 1e-8, weight decay 0.1, clip 1.0; no z-loss, since the base was not trained with the book's z-loss; bf16 autocast with fp32 master weights; loss chunk 2,048; document masks; warmup 10 steps then cosine to 10% of the peak; fresh AdamW moments). Arms: A peak 1e-4 without replay; B peak 1e-4 with 25% replay; C peak 1e-5 without replay; A′ is A under another data seed, the yardstick for "not resolved". Evaluations: every 3 steps for the first 30 (the bump), then every 15 on 0.5M tokens of each validation set; at the end the full sets (2M tokens each), the suite with full item sets and GSM8K in two formats (500 items each, base and every arm). The domain stream is the reasoning traces alone, mixed with replay in the shares (1 − r, r); the book is never trained. Each arm's job folder records its configuration, its base and its data (the manifest's layout hashes), so a folder trained on another corpus is refused. Runtime on the 4090s and the A100 package (the campaign's measured numbers). -->
 
 ```{.python .input #continued-pretraining-arms}
 %%tab pytorch
@@ -280,27 +282,45 @@ ARMS = {'A': dict(peak_lr=1e-4, replay=0.0, data_seed=0),
 runs = d2l.cpt_arms(ARMS, base='Qwen/Qwen3-0.6B-Base', tokens=80_000_000,
                     seq_len=2048, batch_tokens=262_144, warmup=10,
                     final_frac=0.1)
-cols = {'arm': 'arm', 'domain_loss': 'domain loss',
-        'general_loss': 'general loss', 'book_loss': 'held-out book loss',
-        'suite': 'suite mean'}
+cols = {'arm': 'arm', 'domain_loss': 'trace loss',
+        'general_loss': 'general loss', 'book_loss': 'book loss',
+        'suite': 'suite mean', 'gsm8k_chat': 'GSM8K chat'}
+percent = lambda v: '–' if pd.isna(v) else f'{100 * v:.1f}%'
 print(runs.table[list(cols)].rename(columns=cols).to_string(
     index=False, float_format='{:.3f}'.format,
-    formatters={'suite mean': lambda v: f'{100 * v:.1f}%'}))
+    formatters={'suite mean': percent, 'GSM8K chat': percent}))
 d2l.plot_cpt_curves(runs)
 ```
 
-<!-- Placeholder (prose): read the table and the curves (claim 4): without replay the domain loss falls and the general loss rises, more at the higher rate (A against C); quote the differences only where they exceed the A/A′ spread, else "not resolved". The held-out book loss tracks the domain loss (or not: say which). -->
+<!-- Placeholder (prose): read the table and the curves (claim 4): without replay the held-out trace loss falls and the general loss rises, more at the higher rate (A against C); quote the differences only where they exceed the A/A′ spread, else "not resolved". The held-out book (never trained, old-domain English technical prose) is a second general set: say whether it moves with FineWeb-Edu. GSM8K is read in the next cell. -->
+
+### What the Arms Learned, on a Test Set
+
+<!-- Placeholder (prose): a lower loss on held-out traces is not yet a skill. GSM8K (chapter 18) asks the question directly, in two formats: the 8-shot completion format of a base model (chapter 18's gsm8k_cot, 256 new tokens) and one ChatML user turn with room to think (4,096 new tokens), the format of the traces; greedy, the same 500 items for every model; the answer is the boxed number (else the last number) after the reply's </think>, and a reply cut at the budget or one that never closes its think block counts as no answer (the pre-registered "chat" column). The "forced" column (budget forcing, s1, Muennighoff et al. 2025; F21 review finding 1) closes the think block of such a reply, adds "The final answer is \boxed{" and lets the model write the number (at most 32 tokens): every item then has an answer, and "cut" says how many needed the push. Which of the two chat columns claim 13 reads, and whether the budget stays at 4,096, is the author's ruling before F23 (pending). Most training traces stop at the dataset's generation cap without closing </think> (about two thirds), so an arm may learn to think past any budget: the columns "chat cut" and "chat no </think>" show it, and "8-shot chat tokens" shows chat markers leaking into the completion format (Olmo 3 §3.5.4). Claim 13: quote changes against the base only where the paired interval excludes 0; "no measurable change at 80M tokens" if none does; a chat drop that comes with more never-closed think blocks than the base's is a format effect of the truncated traces, not forgetting; a completion drop that comes with chat tokens is a format effect. Under the T1 fallback the cell prints one line (GSM8K is scored for the Qwen arms only). -->
+
+```{.python .input #continued-pretraining-gsm8k}
+%%tab pytorch
+tables = d2l.gsm8k_tables(runs.gsm8k)
+if tables is None:  # the T1 stand-in
+    print('GSM8K: scored for the Qwen arms only')
+else:
+    print(tables[0].to_string(index=False))
+    print('change against the base, points [95% CI, paired items]')
+    print(tables[1].to_string(index=False))
+```
 
 ### The Re-Warm Bump
 
 ```{.python .input #continued-pretraining-rewarm-bump}
 %%tab pytorch
-def rewarm_bump(runs, within=40):  #@save
+def rewarm_bump(runs, within=40, tol=0.01):  #@save
     """Per arm: the bump, the largest rise of the general loss over the
     arm's own loss at step 0 in the first `within` steps (nats per token);
     the step of that peak; and how much of it the end has healed (peak
-    minus final loss). A peak on the window's last evaluation is no
-    transient (the loss is still rising: forgetting) and has NaN bump."""
+    minus final loss; negative if the loss ends above the peak). The peak
+    is a transient only if the loss falls more than `tol` below it inside
+    the window; otherwise (still rising, or a flat top: forgetting) the
+    bump is NaN."""
     rows = []
     logs = runs.logs.dropna(subset=['general_loss'])
     for arm, g in logs[logs['arm'] != 'base'].groupby('arm', sort=False):
@@ -309,7 +329,7 @@ def rewarm_bump(runs, within=40):  #@save
         if 0 not in loss.index or len(early) < 2:
             continue
         peak = early.iloc[1:].idxmax()
-        rise = early.index[-1] > peak  # falls again inside the window
+        rise = loss[peak] - early.loc[peak:].min() > tol  # falls again
         rows.append(dict(arm=arm, step=peak,
                          bump=loss[peak] - loss[0] if rise else math.nan,
                          healed=loss[peak] - loss.iloc[-1] if rise
@@ -329,7 +349,7 @@ print(bump[list(cols)].rename(columns=cols).to_string(
     index=False, formatters={'peak lr': '{:.0e}'.format}))
 ```
 
-<!-- Placeholder (prose): claim 8, T2 half: each bump is measured from the arm's own loss at step 0 (the training model before its first update), so a start that differs from the base costs nothing here. The bump scales with the peak rate (A against C) and heals during the decay ("healed by the end" is the peak minus the final general loss); "no transient" marks an arm whose general loss is still rising at the window's end (forgetting, not a bump). Compare against the A/A′ spread; "no bump resolved" for arms inside it. -->
+<!-- Placeholder (prose): claim 8, T2 half: each bump is measured from the arm's own loss at step 0 (the training model before its first update), so a start that differs from the base costs nothing here. The bump scales with the peak rate (A against C) and heals during the decay ("healed by the end" is the peak minus the final general loss); "no transient" marks an arm whose general loss does not fall more than 0.01 nats below its peak inside the first 40 steps (still rising or flat: forgetting, not a bump); a negative "healed" means the loss ends above the peak. Compare against the A/A′ spread; "no bump resolved" for arms inside it. -->
 
 ### Replay on the Frontier
 
@@ -337,9 +357,10 @@ print(bump[list(cols)].rename(columns=cols).to_string(
 %%tab pytorch
 fg = d2l.forgetting_gain(runs.base_docs, runs.docs)
 ci = lambda r, k: f'{r[k]:.3f} [{r[k + "_lo"]:.3f}, {r[k + "_hi"]:.3f}]'
-print(f'{"arm":<4} {"gain [95% CI]":<23} forgetting [95% CI]')
+w = max([3, *map(len, fg['arm'])])  # the T1 stand-in has longer names
+print(f'{"arm":<{w}} {"gain [95% CI]":<23} forgetting [95% CI]')
 for r in fg.to_dict('records'):
-    print(f'{r["arm"]:<4} {ci(r, "gain"):<23} {ci(r, "forget")}')
+    print(f'{r["arm"]:<{w}} {ci(r, "gain"):<23} {ci(r, "forget")}')
 seed = fg.set_index('arm').reindex(['A', 'A′'])
 print(f'seed spread (A vs A′): gain {abs(seed.gain.diff().iloc[-1]):.3f}, '
       f'forgetting {abs(seed.forget.diff().iloc[-1]):.3f}')
@@ -347,13 +368,27 @@ pct = lambda e: f'{e.value:.0%} [{e.lo:.0%}, {e.hi:.0%}]'
 kept, forgot = d2l.replay_fractions(fg, 'B', of='A')
 print(kept.note or f"B: {pct(kept)} of A's gain, {pct(forgot)} of A's "
       'forgetting')
-ex = d2l.frontier_excess(fg, 'B', through='C')
-print('B above the line from the base through C: ' + (
-    ex.note or f'{ex.value:.3f} [{ex.lo:.3f}, {ex.hi:.3f}]'))
-d2l.plot_tradeoff(fg)
+d2l.plot_tradeoff(fg, chord=('C', 'A'))
 ```
 
-<!-- Placeholder (prose): claims 5 and 6: B's forgetting as a fraction of A's and B's gain as a fraction of A's, as printed with their intervals (paired: the same document resamples); "most" only if the forgetting fraction's interval lies under 50%, "small cost" only if the kept-gain interval lies over 75%. B's position against the line from the base through C, with the interval of the excess. The test is one-sided: the frontier is concave (quadratic model: slope 1/sqrt(F) - 1), so the line through a low-forgetting arm lies above the frontier at B's larger forgetting; a positive excess shows B above the no-replay frontier, a negative or unresolved one shows nothing about it (say "not shown", never "below"). If the cell prints that C's forgetting is not resolved, the line is undefined: say so. Under the T1 fallback there is no arm C: the cell says so. Compare with the quadratic model's prediction. -->
+<!-- Placeholder (prose): claim 5: B's forgetting as a fraction of A's and B's gain as a fraction of A's, as printed with their intervals (paired: the same document resamples); "most" only if the forgetting fraction's interval lies under 50%, "small cost" only if the kept-gain interval lies over 75%; else the measured fractions. The plot: the dashed line from the base through C to A is the no-replay lower bound the next cell tests B against. Under the T1 fallback there is no arm C: the cell says so. -->
+
+<!-- Placeholder (prose): claim 6, the test (investigation of 2026-11-25: the line from the base through C, extended past C, lies above a concave frontier, so it tested nothing). Without replay the arms trace a frontier through the base that is concave (quadratic model: slope 1/sqrt(F) - 1), so the chord between two no-replay points lies on or under it: B, whose forgetting falls between C's and A's, is measured against the chord from C to A at its own forgetting. Pre-registered out-of-range cases: if B forgets less than C, the reference is the segment from the base to C (also a lower bound there); if B forgets more than A, nothing measured bounds the frontier and the cell says so, no verdict. If B does not forget at all (point estimate at or below 0), the segment's extension below 0 bounds the frontier from above, not below: no verdict either (F21 review finding 5). Wording (F21 review finding 4: the chord is a lower bound, so only "below" places B relative to the frontier itself): "above the measured no-replay frontier (the C → A chord)", or "beats every interpolation of the no-replay runs", only if the interval excludes 0 and the excess exceeds the A/A′ spread, never "above the no-replay frontier" plain; "on the chord within the seed spread" otherwise; "below the chord" if the interval lies under 0, and then the reading is "a no-replay run between C and A does at least as well" (not "C is the better trade-off": the run that beats B is the no-replay run at B's forgetting); never "above the line". The second line gives the seed spread and the excess against the chord to A′ instead (when B forgets less than C, both references are the base → C segment, and the line says there is no A′ chord). -->
+
+```{.python .input #continued-pretraining-frontier-chord}
+%%tab pytorch
+ex = d2l.frontier_excess(fg, 'B', chord=('C', 'A'))
+print(ex.note or f'B − no-replay reference ({ex.ref}): {ex.value:+.3f} '
+      f'[{ex.lo:+.3f}, {ex.hi:+.3f}] nats/token')
+alt = d2l.frontier_excess(fg, 'B', chord=('C', 'A′'))
+chord = (f'B − {alt.ref}: {alt.value:+.3f}' if 'chord' in alt.ref else
+         'C → A′ chord:' if alt.note else
+         'C → A′ chord: none, B forgets less than C')
+print(f'seed spread (A vs A′): gain {abs(seed.gain.diff().iloc[-1]):.3f}; '
+      + chord)
+if alt.note:
+    print(f'  {alt.note}')
+```
 
 ### Equal-Token Accounting
 
@@ -398,7 +433,7 @@ for arm in [a for a in ('A', 'B', 'C') if a in wide]:
 
 ### The Branch Point at T1
 
-<!-- Placeholder (prose): the same machinery on the reference model (sec_lm_reference_model) at T1: 12M tokens per arm at T = 1,024 from the hosted R2-tokenized slices: the same reasoning traces as plain text (User: … Assistant: …, no chat tokens; same question split) and FineWeb-Edu. Arm A under three data seeds (the spread that decides "not resolved"), B with 25% replay, the cold restart (the final checkpoint at the base run's own peak 6e-4, no warmup, fresh moments: the pitfall), and the branch from the plateau state at step 5,100 (lm-r2-s5100-state: weights and AdamW moments restored, the rate continuing at 6e-4 and decaying linearly to zero). This is also the configuration every claim of the T2 arms falls back to while they are pending. -->
+<!-- Placeholder (prose): the same machinery on the reference model (sec_lm_reference_model) at T1: 12M tokens per arm at T = 1,024 from the hosted R2-tokenized slices: the same reasoning traces as plain text (User: … Assistant: …, no chat tokens; same question split) and FineWeb-Edu. Arm A under three data seeds (the spread that decides "not resolved"), B with 25% replay, the cold restart (the final checkpoint at the base run's own peak 6e-4, no warmup, fresh moments: the pitfall), the branch from the plateau state at step 5,100 (lm-r2-s5100-state: weights and AdamW moments restored, the rate continuing at 6e-4 and decaying linearly to zero), and cold-plateau, the branch with fresh moments (same weights, rate and schedule; fix pass, so that the two differ only in the moments). This is also the configuration every claim of the T2 arms falls back to while they are pending. -->
 
 ```{.python .input #continued-pretraining-t1-arms}
 %%tab pytorch
@@ -408,82 +443,114 @@ ARMS_T1 = {'A': dict(peak_lr=3e-4, replay=0.0, data_seed=0),
            'B': dict(peak_lr=3e-4, replay=0.25, data_seed=0),
            # peak_lr None: the base run's own peak (6e-4)
            'cold': dict(peak_lr=None, replay=0.0, data_seed=0, warmup=0),
+           'cold-plateau': dict(peak_lr=None, replay=0.0, data_seed=0,
+                                warmup=0, start='plateau',
+                                schedule='linear', moments='fresh'),
            'branch': dict(peak_lr=None, replay=0.0, data_seed=0, warmup=0,
                           start='plateau', schedule='linear')}
 t1 = d2l.cpt_arms(ARMS_T1, base='r2', tokens=12_000_000, seq_len=1024,
                   batch_tokens=65_536)
 table = t1.table.merge(d2l.rewarm_bump(t1)[['arm', 'bump']], on='arm',
                        how='left')
-cols = dict(arm='arm', bump='bump', domain_loss='domain',
+cols = dict(arm='arm', bump='bump', domain_loss='trace',
             general_loss='general', book_loss='book')
-print('losses and bump in nats per token (–: no transient bump)')
 print(table[list(cols)].rename(columns=cols).to_string(
     index=False, na_rep='–', float_format='{:.3f}'.format))
+gaps = d2l.early_gaps(t1, [('cold-plateau', 'branch'), ('cold', 'A')],
+                      seeds=['A', 'A′', 'A″'])
+print('largest general-loss gap over steps 1-40 (nats/token)')
+print(gaps.to_string(index=False, float_format='{:.3f}'.format))
 ```
 
-<!-- Placeholder (prose): claim 8, T1 half: the cold restart spikes; the plateau branch (warm moments, no rate jump) shows no bump; the seeds of A give the spread every T1 comparison is read against. Branching from a plateau is the cheap way to continue a run that one controls; a released model ships no moments, which is the Qwen case. -->
+<!-- Placeholder (prose): the table's units (nats per token; "–" is an arm with no transient bump, or the base). Claims 8b and 8c are read from the second table (F21 review finding 3: on traces the arms' general loss may still rise at step 40, so the bump is "–" and a bump difference undefined; the gaps are defined either way). Claim 8c (fix pass: run B compared the branch with A at another rate, which tested nothing): branch and cold-plateau start from the same plateau weights with the same data order, rate and schedule and differ only in the AdamW moments, restored against fresh, so forgetting cancels in their paired curves; the statistic is the largest gap cold-plateau − branch in general loss over steps 1-40, against the yardstick, the largest gap between A's three seeds over the same steps ("the restored moments removed / reduced the early rise by x" if the gap exceeds the yardstick; "no difference resolved" otherwise). Mechanism for the prose: the s5100 moments were estimated at 128 x 4,096 = 524K tokens per step, the branch steps at 64 x 1,024 = 65K, so its gradient noise is larger than the restored second moments expect and it takes larger steps until v adapts (beta2 = 0.95, about 20 steps); run B's branch bump of 0.195 fits that. Claim 8b: the cold restart (final checkpoint, fresh moments, the base run's peak 6e-4 with no warmup) against A at matched steps, the largest gap cold − A over steps 1-40 against the same yardstick ("no spike resolved" if inside it; the gap includes cold's doubled peak rate, so a resolved gap reads "the cold restart's general loss rose faster", and "spike" only if cold's bump is a transient in the first table). Branching from a plateau is the cheap way to continue a run that one controls; a released model ships no moments, which is the Qwen case. -->
 
 ## Mid-Training Stages and the SmolLM3 Trajectory
 
-<!-- Placeholder (prose): production runs continue pretraining in stages before post-training: a decay on high-quality data (Llama 3's annealing, OLMo's two-stage recipe), reasoning and code mixtures, long context. The stage table tab_lm_cpt_stages (markdown): Olmo 3, SmolLM3 (the exemplar row), Llama 3, Qwen3, with each stage's tokens, data emphasis and context length. SmolLM3-3B publishes a checkpoint at the end of every stage (HuggingFaceTB/SmolLM3-3B-checkpoints), its stage configurations (smollm3-configs) and its training logs; token counts come from the configuration files (2,359,296 tokens per step) and the blog. The post-training branches (it-SFT, it-soup-APO, it-LC-expert) are the stages that follow; this cell scores the base-model branches. -->
+<!-- Placeholder (prose): production runs continue pretraining in stages before post-training. "Mid-training" names two operations (proposal §3): a late stage on a better mixture that still holds general text (the rate decays; Llama 3's annealing, OLMo 2's stage 2, Qwen3's S2, Olmo 3's stage 2, SmolLM3's stage 3), and a change of format and task before supervised fine-tuning (SmolLM3's reasoning stage: 35B tokens of OpenThoughts3-1.2M and Llama-Nemotron traces, four epochs, about 140B tokens, ChatML with wrapped packing, no general text; the authors call the result "a pure reasoning model" and evaluate it only with the chat template, at temperature 0.6 with a 32,768-token budget). The definition that serves the reader is the operation this section taught: continue next-token training from a trained checkpoint on a shifted mixture with a re-set schedule; the stage table carries the two properties that decide what a stage costs. DeepSeek-V3 has no such stage (pretraining, two context-extension phases of 1,000 steps, reasoning distilled from R1 in post-training): one clause, no row. SmolLM3-3B publishes a checkpoint at the end of every stage (HuggingFaceTB/SmolLM3-3B-checkpoints), its stage configurations (smollm3-configs) and its training logs; token counts come from the configuration files (2,359,296 tokens per step) and the blog. The post-training branches (it-SFT, it-soup-APO, it-LC-expert) are the stages that follow; this cell scores the base-model branches. The section's own arms are the causal evidence for what replay does; the table links SmolLM3 to them without claiming that replay would have prevented SmolLM3's loss. -->
+
+<!-- Table (prose): tab_lm_cpt_stages, a markdown table with columns stage / tokens / general text in the mixture / chat special tokens, every entry cited (S/investigate/smollm3/proposal.md §3, sources §10): Llama 3 annealing experiments, 8B (40B; 70% default mix; no; Llama 3 paper §3.1.3, §3.4); OLMo 2 stage 2 (50B-300B per run; mostly high-quality web; no; OLMo 2 paper §2.3); Qwen3 S2 (about 5T; not published; not published; Qwen3 report §3.2); Olmo 3 stage 2 (100B; 27.5% web + 5% PDFs; no: tested and removed, GSM8K 49.43 → 0 with chat tokens in the data; Olmo 3 paper Table 5, §3.5.4); SmolLM3 stage 3 (about 1.1T; 63% web; not stated; SmolLM3 blog); SmolLM3 reasoning stage (140B = 4 × 35B; none; yes: ChatML; SmolLM3 blog). Not claimed: that the stage's cost is the price of reasoning in general (Olmo 3 Table 10: 8% thinking traces in a mixture with a third general text raise the base average 48.8 → 50.7; cite as the published counterexample). -->
 
 ```{.python .input #continued-pretraining-smollm3}
 %%tab pytorch
 SMOLLM3_STAGES = ('stage1', 'stage2', 'stage3', 'lc32k', 'lc64k', 'mid')
 traj = d2l.smollm3_trajectory(SMOLLM3_STAGES)
-short = dict(hellaswag='hswag', arc_easy='arc-e', arc_challenge='arc-c',
-             winogrande='wino')
-print(traj.table.rename(columns=short).to_string(
-    index=False, float_format=lambda v: f'{100 * v:.1f}'))
-print(traj.bpb.to_string(index=False, float_format='{:.3f}'.format))
-d2l.plot_smollm3(traj)
+pct = lambda v: f'{100 * v:.0f}'
+cols = {'cloze': lambda v: f'{100 * v:.1f}',
+        **dict.fromkeys(['8-shot', 'chat', 'forced', 'cut'], pct),
+        **dict.fromkeys(['web', 'science', 'book', 'traces'], '{:.3f}'.format)}
+if len(traj.table):  # nothing but the label while the result is pending
+    print(traj.table.to_string(index=False, formatters=cols))
+    d2l.plot_smollm3(traj)
 ```
 
-<!-- Placeholder (prose): read the two tables and the plot. The token counts are reconstructions from the stage configurations (smollm3-configs: 2,359,296 tokens per step; the stage-end steps) and the SmolLM3 blog (stages end at 8T, 10T and 11.1T; two long-context stages of about 50B tokens each; mid-training 140B): cite both, and quote them as the blog rounds them. The next cell gives the changes between adjacent checkpoints with intervals. -->
+<!-- Placeholder (prose): read the table and the plot. Four instruments per checkpoint: the cloze suite (its mean over six tasks; per-task scores only as the plot's thin lines), GSM8K in two formats (8-shot completion, the base-model format, 256 new tokens; one ChatML user turn with thinking, the reasoning stage's own format, 4,096 new tokens, greedy, the answer after </think>; "cut" is the share of chat replies stopped at the budget, which count as no answer, as in chapter 18; "forced" is the chat accuracy with budget forcing, as in the Qwen arms' GSM8K cell: a cut reply's think block is closed and the model writes its number, so every item has an answer; a cut reply scores 0 in "chat", so chat / (1 − cut) is the accuracy of the replies that were not cut), and bits per byte on web, science and held-out book text and on reasoning traces. "traces" are 500 held-out OpenThoughts3 conversations, whose dataset SmolLM3's reasoning stage trained on four times: the column is "traces (seen)", an upper bound on the gain in fit; the capability reading rests on GSM8K, a test set. Bits per byte now put no token before a document (SmolLM3 trained with document masks and no BOS, so the first token, which has no context, goes unscored with its bytes); the previous version's <|begin_of_text|> inflated mid-training's book number by about 5% (investigation report §3). One prompt per format for all six checkpoints: the mid-training tokenizer's chat template is plain ChatML and the base checkpoints ship none; LC 64K already answers a ChatML user turn with a complete <think> block (pilot), so the chat format is not foreign to the base checkpoints. The token counts are reconstructions from the stage configurations (smollm3-configs: 2,359,296 tokens per step; the stage-end steps) and the SmolLM3 blog (stages end at 8T, 10T and 11.1T; two long-context stages of about 50B tokens each; mid-training 140B): cite both, and quote them as the blog rounds them. Units: cloze, 8-shot, chat, forced and cut are percentages (cloze to 0.1, the others whole points: 500 items give a 95% half-width of about 4 points), bits per byte to 0.001. Accuracies to the nearest 5 points for GSM8K. The harder rung did not run: a pre-registered gate on the first 100 items (MATH-500 only if either chat accuracy were above 85% or the two within 5 points) found neither condition on the chat column; on the gate's items that column was limited by the 4,096-token budget for mid-training (its replies were cut far more often than LC 64K's, and almost every reply that was not cut was right), so the gate's outcome is a budget effect, not GSM8K separating the two checkpoints. One clause, no gate numbers and no MATH-500 numbers (the page's own 500-item columns carry the budget reading, claim 10e). Contingent on the author's chat-budget ruling, pending together with claim 13's: if the ruling reads forced answers or raises the budget, the rule is applied again to that column and the rung may return. Report the GSM-Symbolic check here if it ran (the contamination line; d2l.symbolic_check gives both chat gains with intervals). The next cell gives the changes between adjacent checkpoints with intervals. -->
 
 ```{.python .input #continued-pretraining-stage-deltas}
 %%tab pytorch
 deltas = d2l.stage_deltas(traj)
-ci = lambda r, k: f'{r[k]:+.1f} [{r[k + "_lo"]:+.1f}, {r[k + "_hi"]:+.1f}]'
-domains = ('web', 'science', 'book')
-row = lambda name, cells: f'{name:<14}' + ''.join(
-    f'{c:<22}' for c in cells).rstrip()
-print(row('transition', ['Δ suite mean, points [95% CI]']))
+ci = lambda r, k, d: (f'{r[k]:+.{d}f} [{r[k + "_lo"]:+.{d}f}, '
+                     f'{r[k + "_hi"]:+.{d}f}]')
+star = lambda r, k: f'{r[k]:+.1f}' + ('*' if r[k + '_lo'] > 0
+                                      or r[k + '_hi'] < 0 else '')
+row = lambda name, cells, ws: f'{name:<14}' + ''.join(
+    f'{c:<{w}}' for c, w in zip(cells, ws)).rstrip()
+gsm = ('gsm8k_completion', 'gsm8k_chat', 'gsm8k_forced')
+ws = (21, 15, 15, 15)  # cloze to 0.1 points, GSM8K whole points
+print(row('Δ points', ['cloze [95% CI]', 'GSM8K 8-shot', 'GSM8K chat',
+                       'chat, forced'], ws))
 for r in deltas.to_dict('records'):
-    print(row(r['transition'], [ci(r, 'suite')]))
-print(row('transition', [f'Δ BPB {d}, %' for d in domains]))
+    print(row(r['transition'], [ci(r, 'cloze', 1)]
+              + [ci(r, k, 0) for k in gsm], ws))
+domains = ('web', 'science', 'book', 'traces')
+print(row('Δ BPB, %', domains, (10,) * 4))
 for r in deltas.to_dict('records'):
-    print(row(r['transition'], [ci(r, d) for d in domains]))
+    print(row(r['transition'], [star(r, d) for d in domains], (10,) * 4))
+print('* the 95% interval excludes 0 (documents paired; points: items)')
 ```
 
-<!-- Placeholder (prose): claim 10: what each stage moves. Quote only changes between adjacent checkpoints whose interval excludes 0 (suite: items paired, every task weighing the same; bits per byte: relative change, documents paired); the rest "unchanged within the interval". Expected reading (verify against the tables): the decay and mid-training stages move the suite more than their BPB change suggests; the long-context stages change short-context scores little. -->
+<!-- Placeholder (prose): claims 10a-10f, what each stage moves. Quote only changes whose interval excludes 0 (points: items paired, every cloze task weighing the same; bits per byte: relative change, documents paired; the starred entries); the rest "unchanged within the interval". 10a: stage 3 (decay, 63% web) raises the cloze mean and lowers bits per byte on web, science and book. 10b: the long-context stages leave short-context scores unchanged within the interval (quote the exceptions as they are). 10c: the reasoning stage lowers the cloze mean (quote the mean with its interval; "every task falls" from the plot's thin lines, with the per-task paired changes of d2l.cloze_task_deltas, which the claims step reads from the artifact) and raises bits per byte by about 30% on web and science and about 75% on book text (quote "about"). 10d: the reasoning stage lowers bits per byte on traces (seen); if it does not, that is a scoring fault to find before writing. 10e, 10f: GSM8K chat and 8-shot, mid-training against LC 64K, two-sided and open; the readings of the 2 × 2 (proposal §5): chat up with completion unchanged or up = reasoning that survives a change of format, paid for in general-text fit; chat up with completion down = a gain tied to the format; no gain in either format = state the two measured facts (the cost on general text, the better fit to traces) and cite the authors' own evaluation (extended thinking on AIME 2025, LiveCodeBench, GPQA for the released model), never "the stage improved reasoning". Read 10e from the page's 500 items only, never from the gate's 100: the table's chat, forced and cut columns (accuracy of the replies not cut = chat / (1 − cut)) and the next cell's "GSM8K chat" and "chat, forced" changes with their intervals. Mid-training's chat replies run long, so say what the budget does (the share cut, the accuracy when not cut, the forced change against the scored one), and give the verdict on the column the author's chat-budget ruling names (pending, shared with claim 13: forced answers, a larger budget, or 4,096 with the chat column read as thinking length). Earlier stages: stage 2 raises the math share from 3% to 10% and stage 3 to 13%; say whether 8-shot GSM8K registers it. Contamination: if the GSM-Symbolic check ran and its chat gain is under half the GSM8K gain, report GSM-Symbolic and say why. -->
 
-<!-- Placeholder (prose): two checkpoints re-scored live on 500 items per task (seed 0) against the committed full-set values: the committed table is what the run measured, and the reader can check it on one GPU. -->
+<!-- Placeholder (prose): calibration as the mechanism. Restate temperature in one sentence (the logits divided by T before the softmax). A model is calibrated on a text when its entropy equals its loss and its best temperature is 1. The table: for LC 64K and mid-training on web, book and traces, the loss (nats per token), the mean entropy, the top-1 accuracy, the temperature on the grid {0.8, 1, 1.25, 1.5, 2} with the lowest loss, the loss there, and "recovered", the share of the loss's rise over the previous checkpoint that the best temperature takes back. -->
+
+```{.python .input #continued-pretraining-smollm3-calibration}
+%%tab pytorch
+calib = d2l.smollm3_calibration(traj)
+show = calib[calib['checkpoint'].isin(['LC 64K', 'mid-training'])
+             & calib['domain'].isin(['web', 'book', 'traces'])]
+three = '{:.3f}'.format
+if len(show):  # empty while the trajectory is pending
+    print(show.to_string(index=False, na_rep='–', formatters={
+        'loss': three, 'entropy': three, 'top-1': three,
+        'best T': '{:g}'.format, 'loss at best T': three,
+        'recovered': lambda v: f'{100 * v:.0f}%'}))
+    d2l.plot_smollm3_calibration(calib)
+```
+
+<!-- Placeholder (prose): claim 10g. Base checkpoints are calibrated on general text: entropy about equal to loss, best temperature 1 (quote LC 64K's rows; the plot shows all five base checkpoints on the diagonal). After the reasoning stage the model is overconfident on general text: entropy well below the loss (0.7-1.4 nats in the investigation), best temperature 1.25-1.5, which recovers about a third of the rise; the rest is lost ranking (top-1 accuracy lower), which no temperature repairs. On the traces (seen) the prediction is a low loss with entropy matching it: the model learned the confidence that is right for the text it trained on, far more predictable than web text, and carries it to text where it is wrong. If mid-training is overconfident on the traces too, the cause stated is repetition (four epochs), not the domain. The traces are seen documents: "calibrated on its training text", not "on new traces". The diagnostic transfers to any fine-tuned model: entropy against loss and the best temperature tell a confidence problem that one scalar repairs from a loss of knowledge. -->
+
+<!-- Placeholder (prose): two checkpoints re-scored live: LC 64K and mid-training on the first 32 of the 500 GSM8K items in both formats (greedy, the committed budgets and batch sizes, no forced answers), against the committed accuracies, on the same 32 items and on all 500. Why 32 in one batch (the cell's comment): greedy decoding in bf16 is not batch-invariant, because the kernels' reduction order depends on the batch shape, and over thousands of generated tokens one changed argmax changes the rest of the reply. The committed run batched 32 replies, so the live cell batches the same 32: on the same GPU type it reproduces them token for token (measured on mid-training: 32 of 32 replies equal), whereas 25 items in a batch of 25 changed every reply and 7 of the 25 chat scores (16 correct to 11). One chat batch takes about 5 minutes (mid-training's replies often run to the 4,096-token budget), so two batches per checkpoint would take the normal run past 15 minutes. With 32 items the live interval (Wilson, 95%) is wide, up to about ±16 points, so the 500-item check almost cannot fail; the same-items column is the reproduction check. -->
 
 ```{.python .input #continued-pretraining-smollm3-live}
 %%tab pytorch
-live = d2l.smollm3_trajectory(['stage3', 'mid'], n=500)
-acc = traj.table.set_index('checkpoint')[list(d2l.SMOLLM3_TASKS)]
-full = acc.mean(axis=1)
-print(f'{"checkpoint":<14}{"live suite mean (n = 500) [95% CI]":<38}'
-      'committed')
-for name, g in live.items.groupby('checkpoint', sort=False):
-    w = 1 / g.groupby('task')['score'].transform('size')
-    r = d2l.bootstrap_ci(g['score'] * w / w.mean())
-    ci = f'{100 * r.mean:.1f} [{100 * r.ci[0]:.1f}, {100 * r.ci[1]:.1f}]'
-    print(f'{name:<14}{ci:<38}{100 * full.get(name, math.nan):.1f}')
+# 32 items in one batch, as the committed run batched them (greedy decoding
+# in bf16 depends on the batch); two batches would take over 15 minutes
+live = d2l.smollm3_gsm8k(['lc64k', 'mid'], n=32)
+gsm = traj.answers[traj.answers['task'] == 'gsm8k']
+mean = lambda d: d.groupby(['checkpoint', 'format'])['score'].mean()
+same = mean(gsm[gsm['item_id'].isin(set(live['item_id']))])
+committed, n = mean(gsm), live['item_id'].nunique()
+pc = lambda v: '–' if math.isnan(v) else f'{100 * v:.0f}%'  # – : pending
+print(f'{"checkpoint":<14}{"format":<8}{f"live (n = {n}) [95% CI]":<24}'
+      f'{"committed: same items":<23}all items')
+for (name, fmt), g in live.groupby(['checkpoint', 'format'], sort=False):
+    lo, hi = d2l.wilson_ci(g['score'].sum(), len(g))
+    now = f'{100 * g["score"].mean():.0f}% [{100 * lo:.0f}, {100 * hi:.0f}]'
+    then = [pc(c.get((name, fmt), math.nan)) for c in (same, committed)]
+    label = {'completion': '8-shot'}.get(fmt, fmt)
+    print(f'{name:<14}{label:<8}{now:<24}{then[0]:<23}{then[1]}')
 ```
 
-<!-- Placeholder (prose): claim 11: the committed value lies inside the live interval (or report the difference and its cause: batch drift, see score_choices). Then the capability-against-BPB reading. -->
-
-```{.python .input #continued-pretraining-capability-bpb}
-%%tab pytorch
-ref = d2l.reference_evals(d2l.REFERENCE_STEPS, tasks=(
-    'hellaswag', 'arc_easy', 'piqa', 'sciq', 'winogrande'))
-d2l.plot_capability_bpb(ref, traj)
-```
-
-<!-- Placeholder (prose): claim 12: the reference model's checkpoints and SmolLM3's lie on offset curves of capability against bits per byte; this is not an ablation, since things differ (name them: parameters, tokenizer, data mixture, tokens seen, context length), and a sixth: SmolLM3's web BPB is measured on FineWeb-Edu validation documents, and FineWeb-Edu is part of SmolLM3's pretraining mix, so these documents or near-duplicates are probably its training data, while the reference model's validation set is disjoint from its training data. The two BPBs are also measured differently: the reference model on the first 2^21 tokens in packed windows, SmolLM3 on the first 500 documents, each scored on its own at a context of 2,048. Likewise for the arms: Qwen3-0.6B-Base may have seen FineWeb-Edu text (the general loss) and older d2l.ai text (the held-out book), which can inflate forgetting on memorized documents. Hand-off: the long-context stages are what sec_lm_long_context trains. -->
+<!-- Placeholder (prose): claim 11: the live score equals the committed score on the same 32 items exactly (the same batch on the same GPU type; on another GPU the replies may differ, which is the batch-invariance point above), and each 500-item value lies inside its live interval (else report the difference and its cause). Hand-off: the long-context stages are what sec_lm_long_context trains; SmolLM3's authors report that the reasoning stage cost long-context recall on RULER and merged the released model 0.9/0.1 with a mid-training checkpoint to recover it (one sentence, cited). -->
 
 ## Summary
 

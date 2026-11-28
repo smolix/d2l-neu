@@ -2549,22 +2549,26 @@ class TestCommittedClaims(unittest.TestCase):
 
     def test_cross_check_21_6(self):
         """The Qwen3-0.6B decode points at L = 1,024 within 1.5x of 21.6's
-        decode table at b = 1, 8, 32, 128 (tokens/s)."""
-        if not (d2l.hw_registered('box-workloads')
-                and 'lm-decode-rates-v1' in d2l.DATA_HUB):
-            self.skipTest('box-workloads or lm-decode-rates-v1 not registered')
+        decode table at b = 1, 8, 32, 128 (tokens/s). 21.6's result is the
+        key PRETRAIN_ARTIFACTS['decode-rates'] names (a Tables of rates,
+        stacks, box, label; lm-decode-rates-v3 since 2026-11-28); it must be
+        registered, so a renamed key fails here instead of skipping."""
+        if not d2l.hw_registered('box-workloads'):
+            self.skipTest('box-workloads not registered')
+        key = d2l.PRETRAIN_ARTIFACTS['decode-rates'][0]
+        self.assertIn(key, d2l.DATA_HUB)
         grid = d2l.hw_box_log('box-workloads', 'grid-box')
         ours = grid[(grid.series == 'cross')].set_index('b')
         with quiet():
             rates = d2l.load_artifact('decode-rates')
-        rates = pd.DataFrame(rates)
-        cols = set(rates.columns)
-        b_col = 'batch' if 'batch' in cols else 'b'
-        tps = next(c for c in ('tokens_per_s', 'tok_s', 'tps') if c in cols)
-        rows = rates[rates.model.astype(str).str.contains('0.6B')]
+        self.assertEqual(rates._fields, ('rates', 'stacks', 'box', 'label'))
+        rates = pd.DataFrame(rates.rates)
+        rows = rates[rates.model.astype(str) == 'Qwen/Qwen3-0.6B']
+        self.assertEqual(sorted(rows.batch), [1, 8, 32, 128])
         for b in (1, 8, 32, 128):
-            theirs = float(rows[rows[b_col] == b][tps].iloc[0])
+            theirs = float(rows[rows.batch == b].tok_s.iloc[0])
             mine = b * 1e3 / ours.ms[b]
+            self.assertTrue(np.isfinite(theirs), b)
             self.assertLessEqual(max(mine / theirs, theirs / mine), 1.5, b)
 
 

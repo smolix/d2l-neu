@@ -35792,7 +35792,17 @@ _HW_SHEET_ROWS = (  # quantity, datasheet column, (entry, key) of the measuremen
     ('FP8 (TFLOP/s)', 'p8_tflops', ('dtypes', 'fp8')),
     ('DRAM read (GB/s)', 'mem_bw_tbs', ('ladder', 'dram')),
     ('L2 read (GB/s)', None, ('ladder', 'l2')),
-    ('L1 loads (TB/s)*', None, ('smem', 'tbs')))
+    ('L1 loads (TB/s)*', None, ('smem', 'tbs')),
+    ('FP4 (TFLOP/s)', 'p4_tflops', ('fp4', 'nvfp4')))  # chips with an FP4 figure
+
+def _hw_sheet_rows(row):
+    """The _HW_SHEET_ROWS of a chip row: the FP4 row only when the row has
+    an FP4 datasheet figure.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    has = lambda c: c != 'p4_tflops' or bool(np.isfinite(pd.to_numeric(
+        pd.Series([row.get(c)], dtype=object), errors='coerce').iloc[0]))
+    return [r for r in _HW_SHEET_ROWS if has(r[1])]
 
 def _hw_measured(entries, entry, key):
     """One measured number of a {'ladder', 'dtypes', 'smem'} dict.
@@ -35801,7 +35811,7 @@ def _hw_measured(entries, entry, key):
     r = entries.get(entry)
     if r is None or len(r) == 0:
         return math.nan
-    if entry == 'dtypes':
+    if entry in ('dtypes', 'fp4'):
         rows = r.set_index('format')
         return float(rows.loc[key, 'tflops']) if key in rows.index else math.nan
     if entry == 'ladder':
@@ -35810,14 +35820,14 @@ def _hw_measured(entries, entry, key):
     return float(r.get(key, math.nan))
 
 def _hw_entries(measured):
-    """The {'ladder', 'dtypes', 'smem'} dict of datasheet_vs_measured's
-    arguments; {} for a pending campaign log.
+    """The {'ladder', 'dtypes', 'smem'[, 'fp4']} dict of
+    datasheet_vs_measured's arguments; {} for a pending campaign log.
 
     Defined in :numref:`sec_lm_accelerator_design`"""
     if len(measured) == 1:
         return {} if isinstance(measured[0], CampaignPending) else dict(
             measured[0])
-    return dict(zip(('ladder', 'dtypes', 'smem'), measured))
+    return dict(zip(('ladder', 'dtypes', 'smem', 'fp4'), measured))
 
 def _hw_measured_gpu(entries):
     """(device name, memory in bytes) the entries were measured on.
@@ -35831,13 +35841,14 @@ def _hw_measured_gpu(entries):
     return smem.get('gpu'), smem.get('mem_bytes')
 
 def _hw_sheet_table(row, entries):
-    """Datasheet, measured and their fraction for the eight quantities of
-    the chip row; the L1 reference is the bound n_SM x 128 B/clk x the
-    measured SM clock, not a datasheet figure.
+    """Datasheet, measured and their fraction for the quantities of the
+    chip row (_hw_sheet_rows: eight, nine with an FP4 figure); the L1
+    reference is the bound n_SM x 128 B/clk x the measured SM clock, not a
+    datasheet figure.
 
     Defined in :numref:`sec_lm_accelerator_design`"""
     rows = []
-    for quantity, column, (entry, key) in _HW_SHEET_ROWS:
+    for quantity, column, (entry, key) in _hw_sheet_rows(row):
         sheet = math.nan if column is None else float(row[column])
         if column == 'mem_bw_tbs':
             sheet *= 1000
@@ -35850,9 +35861,10 @@ def _hw_sheet_table(row, entries):
     return table
 
 def datasheet_vs_measured(row, *measured):
-    """Print datasheet, measured and their fraction for the eight quantities
-    of the chip row: measured is (ladder, dtypes, smem) or one committed
-    campaign log (a dict of those entries). Measurements from a GPU that is
+    """Print datasheet, measured and their fraction for the quantities of
+    the chip row (eight; nine for a chip with an FP4 figure): measured is
+    (ladder, dtypes, smem[, fp4]), fp4 hw_fp4_matmul's live table, or one
+    committed campaign log (a dict of those entries). Measurements from a GPU that is
     not this row print one line instead; a pending campaign log prints its
     status and the datasheet column only.
 
@@ -35875,7 +35887,7 @@ def datasheet_vs_measured(row, *measured):
         'datasheet': table.datasheet,
         'measured': ['none' if e == 'dtypes' and key in skipped
                      else _hw_sig(x) for (_, _, (e, key)), x in zip(
-                         _HW_SHEET_ROWS, table.measured)],
+                         _hw_sheet_rows(row), table.measured)],
         'fraction': [f'{f:.0%}' if f == f else '' for f in table.fraction]
     }, index=table.index))
     smem = entries.get('smem') or {}
@@ -35980,6 +35992,68 @@ def hw_dtype_ladder(n, formats):
                       dict(n=n, formats=formats), entry='dtypes',
                       live_check=_dtype_live, show=_show_dtypes,
                       live_label='matmul')
+
+_HW_FP4_FORMATS = {'nvfp4': 'e4m3', 'mxfp4': 'pow2'}  # chapter 21's scale kinds
+
+def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
+                  device='cuda'):
+    """TFLOP/s of the n x n x n product in each 4-bit format on FP4 tensor
+    cores, against the chip row's FP4 datasheet peak, where chapter 21's
+    check selects the native path (a Blackwell GPU whose probe GEMM agrees
+    with the simulator, d2l._fp4_why_not). The operands are the simulator's
+    quantization of random matrices, encoded once before the timing by
+    chapter 21's _fp4_operand and multiplied by its _fp4_scaled_mm, so the
+    rate is the tensor cores' (no encoding inside the timed product). On
+    any other GPU it prints why not and times nothing. A live rate, never
+    committed: a DataFrame (format, tflops, ms, mad, peak, fraction),
+    shown when not empty.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    cols = ['format', 'tflops', 'ms', 'mad', 'peak', 'fraction']
+    dev = torch.device(device)
+    cap = (torch.cuda.get_device_capability(dev) if dev.type == 'cuda'
+           else None)
+    gpu = _gpu_short(d2l.device_name(dev))
+    if cap not in d2l._FP4_CAPABILITIES:
+        where = gpu + (' (sm_{}{})'.format(*cap) if cap else '')
+        print(f'{where}: no FP4 tensor cores, no 4-bit rate to measure')
+        print(f"{', '.join(f.upper() for f in formats)}: simulated here; "
+              'timed natively on sm_100 / sm_120')
+        return pd.DataFrame(columns=cols)
+    specs = d2l.chip_specs()
+    chip = _hw_chip_row(d2l.device_name(dev),
+                        torch.cuda.get_device_properties(dev).total_memory,
+                        specs)
+    peak = (math.nan if chip is None else
+            float(pd.to_numeric(specs.loc[chip, 'p4_tflops'],
+                                errors='coerce')))
+    rows = []
+    for f in formats:
+        scale = _HW_FP4_FORMATS[f]
+        why = d2l._fp4_why_not(dev, scale)
+        if why is not None:  # chapter 21's one-line reason
+            print(f'{f.upper()}: simulated here ({why})'[:80])
+            continue
+        block = d2l._FP4_HW[scale][1]
+        g = torch.Generator(device=dev).manual_seed(0)
+        A = torch.randn(n, n, device=dev, generator=g)
+        B = torch.randn(n, n, device=dev, generator=g)
+        a = d2l._fp4_operand(d2l.fake_quant_fp4(A, block, scale), A, block,
+                             scale)
+        b = d2l._fp4_operand(d2l.fake_quant_fp4(B, block, scale, dim=0).T,
+                             B.T, block, scale)
+        fn = lambda: d2l._fp4_scaled_mm(a[0], b[0].T, a[1], b[1])
+        ms, mad = d2l._hw_stats(d2l._hw_time(fn, repeats))
+        tflops = 2 * n ** 3 / ms / 1e9
+        rows.append(dict(format=f, tflops=tflops, ms=ms, mad=mad, peak=peak,
+                         fraction=tflops / peak))
+        del A, B, a, b
+    df = pd.DataFrame(rows, columns=cols)
+    if len(df):
+        print(f'{gpu}: FP4 tensor cores, a live rate (n = {n})')
+        show_table(df.assign(fraction=[f'{x:.0%}' if x == x else ''
+                                       for x in df.fraction]), digits=3)
+    return df
 
 _HW_TIERS = {'box': 'T1', 't2': 'T2'}
 
@@ -38053,6 +38127,18 @@ def _bound_call(fn, *args, threads=8, gpu=False):
         raise RuntimeError(f'bound {fn} failed: {tail[0]}')
     return json.loads(out.stdout.strip().splitlines()[-1])
 
+def _too_few_cpus(k):
+    """None if this process may run k threads one per CPU, else the live
+    line saying why not (a notebook kernel the scheduler pinned to fewer
+    CPUs cannot repeat a committed run of k bound threads).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    n = len(os.sched_getaffinity(0))
+    if n >= k:
+        return None
+    return (f'not comparable: {n} CPUs visible here, the committed run '
+            f'bound {k} threads one per core')
+
 def _storage_spread():
     """box-storage's between-process spreads of its dict and scalar
     results (entry 'spread', from v2 on), or {} for a result without it.
@@ -38179,6 +38265,8 @@ def hw_host_mem_bench(threads=(8, 16, 32), nbytes=2**31):
 
     def live(r, same):
         k, n = _dram_live_config(r)
+        if _too_few_cpus(k):
+            return _too_few_cpus(k)
         x = _bound_call('_stream_kernels', k, n, threads=k)
         spread = _storage_spread().get('dram_by_threads', {}).get(str(k), 0)
         return d2l._hw_agreement([('triad', r['by_threads'][str(k)]['triad'],
@@ -38691,6 +38779,8 @@ def hw_cpu_adam_bench(threads=8, n_params=10**8):
 
     Defined in :numref:`sec_lm_memory_tiers`"""
     def live(r, same):
+        if _too_few_cpus(threads):
+            return _too_few_cpus(threads)
         x = _bound_call('_adam_seconds', n_params, threads, threads=threads,
                         gpu=True)
         noise = max(0.05, _storage_spread().get('cpu-adam', 0.0))
@@ -43005,6 +43095,7 @@ def _power_limits():
     Defined in :numref:`sec_lm_energy_cost`"""
     lim = _hw_gpu_limits()
     return dict(power_limit_w=lim.get('power_limit'),
+                power_default_limit_w=lim.get('power_default_limit'),
                 max_sm_mhz=lim.get('clocks_max_sm'))
 
 def _profile_compute(workloads, seconds):
@@ -43552,6 +43643,31 @@ def _cap_sweep(caps, workloads, seconds=10):
         smi.reset()
     return rows
 
+def _power_at_default(when):
+    """Make sure visible GPU 0 runs at its default power limit (the cap
+    arm, before the default rows and after the caps): restore it if not,
+    then raise unless the limit reads the default. Returns the default
+    (W).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    lim = _hw_gpu_limits()
+    default = lim.get('power_default_limit')
+    if not default:
+        raise RuntimeError(f'{when}: the default power limit is unknown')
+    default = float(default)
+    at = lambda l: l.get('power_limit') is not None and math.fabs(
+        float(l['power_limit']) - default) < 0.5
+    if not at(lim):
+        print(f'{when}: power limit {lim.get("power_limit")} W, not the '
+              f'default {default:g} W: restoring it')
+        hw_smi_card(0, default_limit=default).restore('-pl', f'{default:g}')
+        lim = _hw_gpu_limits()
+        if not at(lim):
+            raise RuntimeError(f'{when}: the power limit reads '
+                               f'{lim.get("power_limit")} W, not the default '
+                               f'{default:g} W')
+    return default
+
 def _least_energy_lock(log):
     """The locked clock (MHz) at which the matrix product used the least
     energy per unit of work (W / rate), or None without such rows.
@@ -43833,11 +43949,21 @@ def clock_effect(log, train='train-8192', decode='decode-b1'):
     if (log.kind == 'cap').any():
         caps = _effect_table(log, 'cap', train, decode)[0]
         d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
-        top = log.attrs.get('power_limit_w') or caps['cap W'].max()
+        top = float(log.attrs.get('power_default_limit_w')
+                    or log.attrs.get('power_limit_w') or caps['cap W'].max())
         cap = _decode_floor(caps, 'cap W', top, decode)
-        caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, float(top)
+        caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, top
         print(f'caps at the default clocks; x against the default '
               f'({top:.0f} W)')
+        at = caps[caps['cap W'] == int(round(top))]
+        if len(at):  # the default limit, measured next to the caps: drift
+            r = at.iloc[0]
+            drift = bool(math.fabs(r['train x'] - 1) <= r['train noise'] and
+                         math.fabs(r['decode x'] - 1) <= r['decode noise'])
+            caps.attrs['drift_ok'] = drift
+            print(f'{top:.0f} W cap (the default limit, run with the caps): '
+                  f'training {r["train x"]:.3f}x, decode {r["decode x"]:.3f}x,'
+                  f' {"within" if drift else "beyond"} noise')
         if cap is None:
             print('decode at b = 1 slows beyond its noise under every '
                   'lowered cap')
@@ -44222,6 +44348,8 @@ def _clock_sweep_compute(cfg):
     if smi.restore('-rgc').refused:
         raise PermissionError('the driver refused to reset the SM clock: run '
                               'tools/hw_clock_sweep.sh')
+    if cfg['caps']:  # a cap left by a killed job would skew every row
+        _power_at_default('before the sweep')
     rows = _sweep_rows('default', math.nan, work, smi)
     rows += d2l.hw_clock_sweep(list(cfg['clocks']), work).to_dict('records')
     edge = _clock_edge(rows, cfg['clocks'], cfg['edge'])
@@ -44229,6 +44357,7 @@ def _clock_sweep_compute(cfg):
         rows += d2l.hw_clock_sweep(edge, work).to_dict('records')
     if cfg['caps']:
         rows += _cap_sweep(cfg['caps'], work)
+        _power_at_default('after the cap arm')
     df = _hw_frame(rows)
     df.attrs.update(edge=bool(edge), field='power.draw (NVML, 1 s average)',
                     hz=_HW_POWER['hz'], **_power_limits(),
@@ -44248,8 +44377,9 @@ def hw_clock_regen_prepare(folder, n):
              for i in range(n)]
     parts = [d2l._hw_read(p) for p in paths]
     procs = [dict(smi=t.attrs.pop('smi', []), guard=t.attrs.pop('guard', []),
-                  **{k: t.attrs.get(k) for k in ('power_limit_w',
-                                                 'max_sm_mhz')})
+                  **{k: t.attrs.get(k) for k in (
+                      'power_limit_w', 'power_default_limit_w',
+                      'max_sm_mhz')})
              for t, _ in parts]
     same = all(len(t) == len(parts[0][0]) for t, _ in parts)
     total = (np.sum([t.discarded.to_numpy() for t, _ in parts], axis=0)

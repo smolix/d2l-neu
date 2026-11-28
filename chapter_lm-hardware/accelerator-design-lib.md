@@ -1703,7 +1703,16 @@ _HW_SHEET_ROWS = (  # quantity, datasheet column, (entry, key) of the measuremen
     ('FP8 (TFLOP/s)', 'p8_tflops', ('dtypes', 'fp8')),
     ('DRAM read (GB/s)', 'mem_bw_tbs', ('ladder', 'dram')),
     ('L2 read (GB/s)', None, ('ladder', 'l2')),
-    ('L1 loads (TB/s)*', None, ('smem', 'tbs')))
+    ('L1 loads (TB/s)*', None, ('smem', 'tbs')),
+    ('FP4 (TFLOP/s)', 'p4_tflops', ('fp4', 'nvfp4')))  # chips with an FP4 figure
+
+#@save
+def _hw_sheet_rows(row):
+    """The _HW_SHEET_ROWS of a chip row: the FP4 row only when the row has
+    an FP4 datasheet figure."""
+    has = lambda c: c != 'p4_tflops' or bool(np.isfinite(pd.to_numeric(
+        pd.Series([row.get(c)], dtype=object), errors='coerce').iloc[0]))
+    return [r for r in _HW_SHEET_ROWS if has(r[1])]
 
 #@save
 def _hw_measured(entries, entry, key):
@@ -1711,7 +1720,7 @@ def _hw_measured(entries, entry, key):
     r = entries.get(entry)
     if r is None or len(r) == 0:
         return math.nan
-    if entry == 'dtypes':
+    if entry in ('dtypes', 'fp4'):
         rows = r.set_index('format')
         return float(rows.loc[key, 'tflops']) if key in rows.index else math.nan
     if entry == 'ladder':
@@ -1721,12 +1730,12 @@ def _hw_measured(entries, entry, key):
 
 #@save
 def _hw_entries(measured):
-    """The {'ladder', 'dtypes', 'smem'} dict of datasheet_vs_measured's
-    arguments; {} for a pending campaign log."""
+    """The {'ladder', 'dtypes', 'smem'[, 'fp4']} dict of
+    datasheet_vs_measured's arguments; {} for a pending campaign log."""
     if len(measured) == 1:
         return {} if isinstance(measured[0], CampaignPending) else dict(
             measured[0])
-    return dict(zip(('ladder', 'dtypes', 'smem'), measured))
+    return dict(zip(('ladder', 'dtypes', 'smem', 'fp4'), measured))
 
 #@save
 def _hw_measured_gpu(entries):
@@ -1740,11 +1749,12 @@ def _hw_measured_gpu(entries):
 
 #@save
 def _hw_sheet_table(row, entries):
-    """Datasheet, measured and their fraction for the eight quantities of
-    the chip row; the L1 reference is the bound n_SM x 128 B/clk x the
-    measured SM clock, not a datasheet figure."""
+    """Datasheet, measured and their fraction for the quantities of the
+    chip row (_hw_sheet_rows: eight, nine with an FP4 figure); the L1
+    reference is the bound n_SM x 128 B/clk x the measured SM clock, not a
+    datasheet figure."""
     rows = []
-    for quantity, column, (entry, key) in _HW_SHEET_ROWS:
+    for quantity, column, (entry, key) in _hw_sheet_rows(row):
         sheet = math.nan if column is None else float(row[column])
         if column == 'mem_bw_tbs':
             sheet *= 1000
@@ -1758,9 +1768,10 @@ def _hw_sheet_table(row, entries):
 
 #@save
 def datasheet_vs_measured(row, *measured):
-    """Print datasheet, measured and their fraction for the eight quantities
-    of the chip row: measured is (ladder, dtypes, smem) or one committed
-    campaign log (a dict of those entries). Measurements from a GPU that is
+    """Print datasheet, measured and their fraction for the quantities of
+    the chip row (eight; nine for a chip with an FP4 figure): measured is
+    (ladder, dtypes, smem[, fp4]), fp4 hw_fp4_matmul's live table, or one
+    committed campaign log (a dict of those entries). Measurements from a GPU that is
     not this row print one line instead; a pending campaign log prints its
     status and the datasheet column only."""
     entries = _hw_entries(measured)
@@ -1781,7 +1792,7 @@ def datasheet_vs_measured(row, *measured):
         'datasheet': table.datasheet,
         'measured': ['none' if e == 'dtypes' and key in skipped
                      else _hw_sig(x) for (_, _, (e, key)), x in zip(
-                         _HW_SHEET_ROWS, table.measured)],
+                         _hw_sheet_rows(row), table.measured)],
         'fraction': [f'{f:.0%}' if f == f else '' for f in table.fraction]
     }, index=table.index))
     smem = entries.get('smem') or {}
@@ -1897,6 +1908,68 @@ def hw_dtype_ladder(n, formats):
                       dict(n=n, formats=formats), entry='dtypes',
                       live_check=_dtype_live, show=_show_dtypes,
                       live_label='matmul')
+
+#@save
+_HW_FP4_FORMATS = {'nvfp4': 'e4m3', 'mxfp4': 'pow2'}  # chapter 21's scale kinds
+
+#@save
+def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
+                  device='cuda'):
+    """TFLOP/s of the n x n x n product in each 4-bit format on FP4 tensor
+    cores, against the chip row's FP4 datasheet peak, where chapter 21's
+    check selects the native path (a Blackwell GPU whose probe GEMM agrees
+    with the simulator, d2l._fp4_why_not). The operands are the simulator's
+    quantization of random matrices, encoded once before the timing by
+    chapter 21's _fp4_operand and multiplied by its _fp4_scaled_mm, so the
+    rate is the tensor cores' (no encoding inside the timed product). On
+    any other GPU it prints why not and times nothing. A live rate, never
+    committed: a DataFrame (format, tflops, ms, mad, peak, fraction),
+    shown when not empty."""
+    cols = ['format', 'tflops', 'ms', 'mad', 'peak', 'fraction']
+    dev = torch.device(device)
+    cap = (torch.cuda.get_device_capability(dev) if dev.type == 'cuda'
+           else None)
+    gpu = _gpu_short(d2l.device_name(dev))
+    if cap not in d2l._FP4_CAPABILITIES:
+        where = gpu + (' (sm_{}{})'.format(*cap) if cap else '')
+        print(f'{where}: no FP4 tensor cores, no 4-bit rate to measure')
+        print(f"{', '.join(f.upper() for f in formats)}: simulated here; "
+              'timed natively on sm_100 / sm_120')
+        return pd.DataFrame(columns=cols)
+    specs = d2l.chip_specs()
+    chip = _hw_chip_row(d2l.device_name(dev),
+                        torch.cuda.get_device_properties(dev).total_memory,
+                        specs)
+    peak = (math.nan if chip is None else
+            float(pd.to_numeric(specs.loc[chip, 'p4_tflops'],
+                                errors='coerce')))
+    rows = []
+    for f in formats:
+        scale = _HW_FP4_FORMATS[f]
+        why = d2l._fp4_why_not(dev, scale)
+        if why is not None:  # chapter 21's one-line reason
+            print(f'{f.upper()}: simulated here ({why})'[:80])
+            continue
+        block = d2l._FP4_HW[scale][1]
+        g = torch.Generator(device=dev).manual_seed(0)
+        A = torch.randn(n, n, device=dev, generator=g)
+        B = torch.randn(n, n, device=dev, generator=g)
+        a = d2l._fp4_operand(d2l.fake_quant_fp4(A, block, scale), A, block,
+                             scale)
+        b = d2l._fp4_operand(d2l.fake_quant_fp4(B, block, scale, dim=0).T,
+                             B.T, block, scale)
+        fn = lambda: d2l._fp4_scaled_mm(a[0], b[0].T, a[1], b[1])
+        ms, mad = d2l._hw_stats(d2l._hw_time(fn, repeats))
+        tflops = 2 * n ** 3 / ms / 1e9
+        rows.append(dict(format=f, tflops=tflops, ms=ms, mad=mad, peak=peak,
+                         fraction=tflops / peak))
+        del A, B, a, b
+    df = pd.DataFrame(rows, columns=cols)
+    if len(df):
+        print(f'{gpu}: FP4 tensor cores, a live rate (n = {n})')
+        show_table(df.assign(fraction=[f'{x:.0%}' if x == x else ''
+                                       for x in df.fraction]), digits=3)
+    return df
 ```
 
 ## The Regeneration Driver

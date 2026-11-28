@@ -773,6 +773,17 @@ def _bound_call(fn, *args, threads=8, gpu=False):
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 #@save
+def _too_few_cpus(k):
+    """None if this process may run k threads one per CPU, else the live
+    line saying why not (a notebook kernel the scheduler pinned to fewer
+    CPUs cannot repeat a committed run of k bound threads)."""
+    n = len(os.sched_getaffinity(0))
+    if n >= k:
+        return None
+    return (f'not comparable: {n} CPUs visible here, the committed run '
+            f'bound {k} threads one per core')
+
+#@save
 def _storage_spread():
     """box-storage's between-process spreads of its dict and scalar
     results (entry 'spread', from v2 on), or {} for a result without it."""
@@ -891,6 +902,8 @@ def hw_host_mem_bench(threads=(8, 16, 32), nbytes=2**31):
 
     def live(r, same):
         k, n = _dram_live_config(r)
+        if _too_few_cpus(k):
+            return _too_few_cpus(k)
         x = _bound_call('_stream_kernels', k, n, threads=k)
         spread = _storage_spread().get('dram_by_threads', {}).get(str(k), 0)
         return d2l._hw_agreement([('triad', r['by_threads'][str(k)]['triad'],
@@ -1425,6 +1438,8 @@ def hw_cpu_adam_bench(threads=8, n_params=10**8):
     before the live check runs), its noise the larger of 5% and the
     spread between the committed processes."""
     def live(r, same):
+        if _too_few_cpus(threads):
+            return _too_few_cpus(threads)
         x = _bound_call('_adam_seconds', n_params, threads, threads=threads,
                         gpu=True)
         noise = max(0.05, _storage_spread().get('cpu-adam', 0.0))

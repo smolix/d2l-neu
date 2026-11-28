@@ -15,7 +15,10 @@
 # The EXIT trap resets again and records the card's clocks (and power, with the cap arm) in the
 # log; it also covers a `sudo nvidia-smi -lgc` still in flight when the job stopped. A kill -9 of
 # this script skips its traps, and nothing here or in the GPU-lock helper resets the card then:
-# whoever ran it issues one `sudo -n nvidia-smi -rgc -i <uuid>` by hand once the job's PID is gone.
+# whoever ran it issues `sudo -n nvidia-smi -rgc -i <uuid>` and, with the cap arm,
+# `sudo -n nvidia-smi -pl <default> -i <uuid>` by hand once the job's PID is gone. (With the cap
+# arm, this script resets the card once before the job, and the library checks the limit reads
+# its default before the default rows and after the caps.)
 #
 # D2L_HW_GPU_LOCK_DIR=<dir> (the GPU-lock helper's lock folder): refuse to start unless
 # <dir>/gpu<gpu>.lock is held (by the helper that runs this script), as ruling H1 requires.
@@ -100,6 +103,7 @@ on_signal() {
 }
 trap on_exit EXIT
 trap on_signal INT TERM HUP
+[ -z "$DEFAULT_PL" ] || reset  # a cap left behind by a killed job
 
 export D2L_HW_SUDO=1 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$UUID"
 ARGS=(tools/hw_regen.py box-clocksweep --processes "$PROCESSES" --config "$CONFIG")

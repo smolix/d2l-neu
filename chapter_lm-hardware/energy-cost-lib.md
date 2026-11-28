@@ -301,6 +301,7 @@ def _power_limits():
     """The card's power limit (W) and top SM clock (MHz)."""
     lim = _hw_gpu_limits()
     return dict(power_limit_w=lim.get('power_limit'),
+                power_default_limit_w=lim.get('power_default_limit'),
                 max_sm_mhz=lim.get('clocks_max_sm'))
 
 #@save
@@ -918,6 +919,30 @@ def _cap_sweep(caps, workloads, seconds=10):
     return rows
 
 #@save
+def _power_at_default(when):
+    """Make sure visible GPU 0 runs at its default power limit (the cap
+    arm, before the default rows and after the caps): restore it if not,
+    then raise unless the limit reads the default. Returns the default
+    (W)."""
+    lim = _hw_gpu_limits()
+    default = lim.get('power_default_limit')
+    if not default:
+        raise RuntimeError(f'{when}: the default power limit is unknown')
+    default = float(default)
+    at = lambda l: l.get('power_limit') is not None and math.fabs(
+        float(l['power_limit']) - default) < 0.5
+    if not at(lim):
+        print(f'{when}: power limit {lim.get("power_limit")} W, not the '
+              f'default {default:g} W: restoring it')
+        hw_smi_card(0, default_limit=default).restore('-pl', f'{default:g}')
+        lim = _hw_gpu_limits()
+        if not at(lim):
+            raise RuntimeError(f'{when}: the power limit reads '
+                               f'{lim.get("power_limit")} W, not the default '
+                               f'{default:g} W')
+    return default
+
+#@save
 def _least_energy_lock(log):
     """The locked clock (MHz) at which the matrix product used the least
     energy per unit of work (W / rate), or None without such rows."""
@@ -1191,11 +1216,21 @@ def clock_effect(log, train='train-8192', decode='decode-b1'):
     if (log.kind == 'cap').any():
         caps = _effect_table(log, 'cap', train, decode)[0]
         d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
-        top = log.attrs.get('power_limit_w') or caps['cap W'].max()
+        top = float(log.attrs.get('power_default_limit_w')
+                    or log.attrs.get('power_limit_w') or caps['cap W'].max())
         cap = _decode_floor(caps, 'cap W', top, decode)
-        caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, float(top)
+        caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, top
         print(f'caps at the default clocks; x against the default '
               f'({top:.0f} W)')
+        at = caps[caps['cap W'] == int(round(top))]
+        if len(at):  # the default limit, measured next to the caps: drift
+            r = at.iloc[0]
+            drift = bool(math.fabs(r['train x'] - 1) <= r['train noise'] and
+                         math.fabs(r['decode x'] - 1) <= r['decode noise'])
+            caps.attrs['drift_ok'] = drift
+            print(f'{top:.0f} W cap (the default limit, run with the caps): '
+                  f'training {r["train x"]:.3f}x, decode {r["decode x"]:.3f}x,'
+                  f' {"within" if drift else "beyond"} noise')
         if cap is None:
             print('decode at b = 1 slows beyond its noise under every '
                   'lowered cap')
@@ -1627,6 +1662,8 @@ def _clock_sweep_compute(cfg):
     if smi.restore('-rgc').refused:
         raise PermissionError('the driver refused to reset the SM clock: run '
                               'tools/hw_clock_sweep.sh')
+    if cfg['caps']:  # a cap left by a killed job would skew every row
+        _power_at_default('before the sweep')
     rows = _sweep_rows('default', math.nan, work, smi)
     rows += d2l.hw_clock_sweep(list(cfg['clocks']), work).to_dict('records')
     edge = _clock_edge(rows, cfg['clocks'], cfg['edge'])
@@ -1634,6 +1671,7 @@ def _clock_sweep_compute(cfg):
         rows += d2l.hw_clock_sweep(edge, work).to_dict('records')
     if cfg['caps']:
         rows += _cap_sweep(cfg['caps'], work)
+        _power_at_default('after the cap arm')
     df = _hw_frame(rows)
     df.attrs.update(edge=bool(edge), field='power.draw (NVML, 1 s average)',
                     hz=_HW_POWER['hz'], **_power_limits(),
@@ -1652,8 +1690,9 @@ def hw_clock_regen_prepare(folder, n):
              for i in range(n)]
     parts = [d2l._hw_read(p) for p in paths]
     procs = [dict(smi=t.attrs.pop('smi', []), guard=t.attrs.pop('guard', []),
-                  **{k: t.attrs.get(k) for k in ('power_limit_w',
-                                                 'max_sm_mhz')})
+                  **{k: t.attrs.get(k) for k in (
+                      'power_limit_w', 'power_default_limit_w',
+                      'max_sm_mhz')})
              for t, _ in parts]
     same = all(len(t) == len(parts[0][0]) for t, _ in parts)
     total = (np.sum([t.discarded.to_numpy() for t, _ in parts], axis=0)

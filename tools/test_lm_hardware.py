@@ -1095,6 +1095,105 @@ class TestDisplays(unittest.TestCase):
         d2l.plt.close('all')
 
 
+class TestFp4Cell(unittest.TestCase):
+    """hw_fp4_matmul (ruling D3, fix F9 on chapter 21's F40). The native
+    branch cannot run on the build box (no FP4 tensor cores): it is tested
+    here with the capability and the device mocked, chapter 21's probe,
+    encoder and GEMM patched to recorders."""
+
+    def run_cell(self, cap, name='NVIDIA B200', mem=180 * 2**30, why=None):
+        calls = dict(time=0, mm=[], operand=[])
+        class Gen:
+            def __init__(self, device=None):
+                pass
+            def manual_seed(self, s):
+                return self
+        def operand(q, x, block, scale, tiles=False):
+            calls['operand'].append((tuple(q.shape), block, scale))
+            return q, torch.ones(1), torch.ones(())
+        def scaled_mm(a, b, sa, sb):
+            calls['mm'].append((tuple(a.shape), tuple(b.shape)))
+            return a @ b
+        def timer(fn, repeats=20, graph=True, **k):
+            calls['time'] += 1
+            fn()
+            return np.full(repeats, 2.0)
+        why = why or {}
+        props = mock.Mock(total_memory=mem)
+        with contextlib.ExitStack() as st:
+            for target, attr, value in [
+                    (torch.cuda, 'get_device_capability', lambda d=None: cap),
+                    (torch.cuda, 'get_device_properties', lambda d=None: props),
+                    (torch, 'Generator', Gen),
+                    (torch, 'randn', lambda *s, device=None, generator=None:
+                     torch.ones(*s)),
+                    (d2l, 'device_name', lambda d=None: name),
+                    (d2l, '_fp4_why_not', lambda d, s: why.get(s)),
+                    (d2l, '_fp4_operand', operand),
+                    (d2l, '_fp4_scaled_mm', scaled_mm),
+                    (d2l, 'fake_quant_fp4', lambda x, *a, **k: x),
+                    (d2l, '_hw_time', timer)]:
+                st.enter_context(mock.patch.object(target, attr, value))
+            st.enter_context(specs_patch())
+            buf = st.enter_context(quiet())
+            df = d2l.hw_fp4_matmul(n=64, formats=('nvfp4', 'mxfp4'))
+        lines = buf.getvalue().splitlines()
+        self.assertLessEqual(max(map(len, lines)), 80)
+        return df, lines, calls
+
+    def test_no_fp4_cores(self):
+        for cap in ((8, 9), (9, 0), (8, 0)):
+            df, lines, calls = self.run_cell(cap, 'NVIDIA GeForce RTX 4090',
+                                             24 * 2**30)
+            self.assertEqual(lines, [
+                f'RTX 4090 (sm_{cap[0]}{cap[1]}): no FP4 tensor cores, no '
+                '4-bit rate to measure',
+                'NVFP4, MXFP4: simulated here; timed natively on sm_100 / '
+                'sm_120'])
+            self.assertEqual(len(df), 0)
+            self.assertEqual((calls['time'], calls['mm']), (0, []))
+
+    def test_native(self):
+        for cap in d2l._FP4_CAPABILITIES:
+            df, lines, calls = self.run_cell(cap)
+            self.assertEqual(list(df.format), ['nvfp4', 'mxfp4'])
+            self.assertEqual(calls['time'], 2)
+            # NVFP4 blocks of 16 (E4M3 scales), MXFP4 of 32 (E8M0); B as (N, K)
+            self.assertEqual([c[1:] for c in calls['operand']],
+                             [(16, 'e4m3'), (16, 'e4m3'), (32, 'pow2'),
+                              (32, 'pow2')])
+            self.assertEqual(calls['mm'][0], ((64, 64), (64, 64)))
+            tflops = 2 * 64 ** 3 / 2.0 / 1e9
+            np.testing.assert_allclose(df.tflops, tflops)
+            np.testing.assert_allclose(df.peak, 9000.0)  # B200's FP4 figure
+            np.testing.assert_allclose(df.fraction, tflops / 9000)
+            self.assertTrue(lines[0].startswith('B200: FP4 tensor cores'))
+
+    def test_failed_probe(self):
+        df, lines, calls = self.run_cell(
+            (12, 0), 'NVIDIA GeForce RTX 5090', 32 * 2**30,
+            why={'pow2': 'the probe GEMM failed: RuntimeError: Invalid'})
+        self.assertEqual(list(df.format), ['nvfp4'])
+        self.assertIn('MXFP4: simulated here (the probe GEMM failed: '
+                      'RuntimeError: Invalid)', lines)
+        np.testing.assert_allclose(df.peak, 1676.0)  # RTX 5090's FP4 figure
+        df, lines, calls = self.run_cell(
+            (10, 0), why={'e4m3': 'x' * 200, 'pow2': 'y'})
+        self.assertEqual(len(df), 0)
+        self.assertEqual(calls['time'], 0)
+
+    def test_sheet_fp4_row(self):
+        specs = committed_specs()
+        self.assertEqual([r[0] for r in d2l._hw_sheet_rows(
+            specs.loc['RTX 4090'])], [r[0] for r in d2l._HW_SHEET_ROWS[:-1]])
+        fp4 = pd.DataFrame({'format': ['nvfp4'], 'tflops': [4500.0]})
+        t = d2l._hw_sheet_table(specs.loc['B200'], dict(fp4=fp4))
+        self.assertEqual(len(t), 9)
+        self.assertAlmostEqual(t.loc['FP4 (TFLOP/s)', 'fraction'], 0.5)
+        t = d2l._hw_sheet_table(specs.loc['B200'], {})
+        self.assertTrue(np.isnan(t.loc['FP4 (TFLOP/s)', 'measured']))
+
+
 class TestBenchLog(unittest.TestCase):
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -2008,10 +2107,41 @@ class TestLiveConfigs(unittest.TestCase):
         def bench(threads, nbytes, repeats=5):
             calls.append((threads, nbytes, repeats))
             return dict(triad=r['by_threads'][str(threads)]['triad'])
-        with mock.patch.object(d2l, '_stream_kernels', bench):
+        bound = []
+
+        def call(fn, *args, threads=8, gpu=False):  # in process, recorded
+            bound.append((fn, args, threads, gpu))
+            return getattr(d2l, fn)(*args)
+        with mock.patch.object(d2l, '_stream_kernels', bench), \
+                mock.patch.object(d2l, '_bound_call', call), \
+                mock.patch.object(os, 'sched_getaffinity',
+                                  lambda pid: set(range(64))):
             self.run_page(meta, d2l.hw_host_mem_bench, threads=(8, 16, 32))
         self.assertEqual(calls, [(k, cfg['nbytes'], 5)])
+        self.assertEqual(bound, [('_stream_kernels', (k, cfg['nbytes']), k,
+                                  False)])
         self.assertEqual(r['by_threads'][str(k)]['triad'], r['triad'])
+        # the spread between processes is the live noise when it is larger
+        spread, seen = {'dram_by_threads': {str(k): 1e3}}, []
+
+        def agree(rows, same, unit):
+            seen.extend(rows)
+            return 'largest difference 0%'
+        with mock.patch.object(d2l, '_stream_kernels', bench), \
+                mock.patch.object(d2l, '_bound_call', call), \
+                mock.patch.object(d2l, '_storage_spread', lambda: spread), \
+                mock.patch.object(d2l, '_hw_agreement', agree), \
+                mock.patch.object(os, 'sched_getaffinity',
+                                  lambda pid: set(range(64))):
+            self.run_page(meta, d2l.hw_host_mem_bench, threads=(8, 16, 32))
+        self.assertEqual(seen[0][3], 1e3)
+        # a kernel pinned to fewer CPUs than the committed threads compares
+        # nothing
+        with mock.patch.object(os, 'sched_getaffinity',
+                               lambda pid: set(range(k - 1))):
+            self.assertTrue(d2l._too_few_cpus(k).startswith(
+                f'not comparable: {k - 1} CPUs visible'))
+        self.assertIsNone(d2l._too_few_cpus(1))
 
     def test_cpu_adam(self):
         r, meta = self.committed('box-storage', 'cpu-adam')
@@ -2020,10 +2150,22 @@ class TestLiveConfigs(unittest.TestCase):
         def bench(*args, **kwargs):
             calls.append((args, kwargs))
             return r
-        with mock.patch.object(d2l, '_adam_seconds', bench):
+        bound = []
+
+        def call(fn, *args, threads=8, gpu=False):  # in process: no GPU
+            bound.append((fn, args, threads, gpu))
+            return getattr(d2l, fn)(*args)
+        with mock.patch.object(d2l, '_adam_seconds', bench), \
+                mock.patch.object(d2l, '_bound_call', call), \
+                mock.patch.object(d2l, '_storage_spread', lambda: {}), \
+                mock.patch.object(os, 'sched_getaffinity',
+                                  lambda pid: set(range(64))):
             self.run_page(meta, d2l.hw_cpu_adam_bench, threads=8)
         # the compute's own call: the committed size, threads and repeats
         self.assertEqual(calls, [((cfg['n_params'], cfg['threads']), {})])
+        self.assertEqual(bound, [('_adam_seconds', (cfg['n_params'],
+                                                    cfg['threads']),
+                                  cfg['threads'], True)])
 
     def test_offload(self):
         r, meta = self.committed('box-storage', 'offload')
@@ -2746,6 +2888,9 @@ class TestMemoryTiers(unittest.TestCase):
         # a result without the entry (box-storage v1) has no spread
         with mock.patch.object(d2l, '_hw_box_file', return_value=None):
             self.assertEqual(d2l._storage_spread(), {})
+        # tools/hw_regen.py finds the hook by the driver's name
+        self.assertIs(getattr(d2l, d2l.HW_JOBS['box-storage'][0] +
+                              '_prepare'), d2l.regen_storage_prepare)
 
     def test_parse_stream(self):
         text = read(os.path.join(SAMPLES, 'box_stream_16t.txt'))
@@ -4491,11 +4636,13 @@ def clock_log(lowest=600, cap=2.5, decode_knee=1.2, caps=False,
     add('default', math.nan, cap)
     for lock in range(lowest, 3001, 300):
         add('clock', float(lock), min(lock / 1e3, cap))
-    if caps:
-        for w in (300.0, 450.0):
-            add('cap', w, cap * (w / 450) ** (1 / 3))
+    if caps:  # the box configuration's caps
+        for w in d2l._HW_CLOCK_CONFIGS['box']['caps']:
+            add('cap', float(w), cap * (w / 450) ** (1 / 3))
     df = pd.DataFrame(rows)
     df.attrs.update(gpu='RTX 4090', n_proc=3)
+    if caps:
+        df.attrs.update(power_limit_w=450.0, power_default_limit_w=450.0)
     return df
 
 
@@ -4794,7 +4941,23 @@ class TestEnergyCost(unittest.TestCase):
             d2l.clock_effect(gap)
         # the power-cap arm, if it ever runs, gets its own table
         width, lines, t = max_width(d2l.clock_effect, clock_log(caps=True))
-        self.assertEqual(list(t.attrs['caps']['cap W']), [450, 300])
+        self.assertEqual(list(t.attrs['caps']['cap W']),
+                         [450, 375, 300, 225, 150])
+        self.assertTrue(t.attrs['caps'].attrs['drift_ok'])
+        self.assertIn('450 W cap (the default limit, run with the caps): '
+                      'training 1.000x, decode 1.000x, within noise', lines)
+        # the reference is the default limit, not the limit read at the end
+        late = clock_log(caps=True)
+        late.attrs.update(power_limit_w=300.0)
+        with quiet():
+            self.assertEqual(d2l.clock_effect(late).attrs['caps'].attrs[
+                'default_w'], 450.0)
+        drift = clock_log(caps=True)
+        at = (drift.kind == 'cap') & (drift.setting == 450)
+        drift.loc[at & (drift.workload == 'decode-b1'), 'step_ms'] *= 1.2
+        with quiet():
+            self.assertFalse(d2l.clock_effect(drift).attrs['caps'].attrs[
+                'drift_ok'])
         self.assertLessEqual(width, 100)
         log = clock_log()
         with self.assertRaisesRegex(ValueError, 'no train-8192 rows'):
@@ -4809,6 +4972,8 @@ class TestEnergyCost(unittest.TestCase):
                            'energy-cost-clock-sweep-def')}
         log = clock_log(caps=True)
         log.attrs.update(source='committed sweep', a100=None)
+        low = (log.kind == 'cap') & (log.setting < 300)  # decode slows below
+        log.loc[low & (log.workload == 'decode-b1'), 'step_ms'] *= 1.1
         scope = dict(d2l=d2l, np=np, pd=pd)
 
         def run(cell, sweep):
@@ -4847,12 +5012,13 @@ class TestEnergyCost(unittest.TestCase):
         # E5's fallback: decode slowing beyond its noise under every lowered
         # cap passes and says so (stated as measured) ...
         slow = clock_log(caps=True)
-        capped = (slow.kind == 'cap') & (slow.setting == 300)
-        slow.loc[capped & (slow.workload == 'decode-b1'), 'step_ms'] *= 1.1
+        lowered = (slow.kind == 'cap') & (slow.setting < 450)
+        slow.loc[lowered & (slow.workload == 'decode-b1'), 'step_ms'] *= 1.1
         out = run('energy-cost-cap-effect', slow)
         self.assertIn('slows beyond its noise under every lowered cap', out)
         # ... and a cap that keeps decode but leaves training unslowed fails
-        free = clock_log(caps=True)
+        free = log.copy()
+        capped = (free.kind == 'cap') & (free.setting == 300)
         t = free.workload == 'train-8192'
         free.loc[capped & t, 'step_ms'] = free.loc[
             (free.kind == 'default') & t, 'step_ms'].iloc[0]
@@ -4920,6 +5086,38 @@ class TestEnergyCost(unittest.TestCase):
         self.assertEqual(calls, [['-pl', '300'], ['-rgc'], ['-pl', '450']])
         self.assertIn('-pl 450 failed', buf.getvalue())  # one line each
         self.assertEqual(len(buf.getvalue().splitlines()), 2)
+
+    def test_power_at_default(self):
+        """The cap arm checks the limit reads its default before the default
+        rows and after the caps: a left-over cap is restored, a limit that
+        stays off (or an unknown default) raises."""
+        limits = [dict(power_limit=300.0, power_default_limit=450.0),
+                  dict(power_limit=450.0, power_default_limit=450.0)]
+        calls = []
+
+        def run(cmd, timeout_s, **kw):
+            calls.append(cmd[3:])
+            return d2l.HWRun(cmd, 0, '', '', 0.0, None)
+        uuids = mock.patch.object(d2l, '_hw_visible_uuids', lambda: ['GPU-x'])
+        with mock.patch.object(d2l, 'hw_run', run), uuids, \
+                mock.patch.object(d2l, '_hw_gpu_limits',
+                                  lambda: limits.pop(0)), quiet():
+            self.assertEqual(d2l._power_at_default('before'), 450.0)
+        self.assertEqual(calls, [['-pl', '450']])
+        stuck = lambda: dict(power_limit=300.0, power_default_limit=450.0)
+        with mock.patch.object(d2l, 'hw_run', run), uuids, \
+                mock.patch.object(d2l, '_hw_gpu_limits', stuck), quiet(), \
+                self.assertRaisesRegex(RuntimeError, 'reads 300.0 W'):
+            d2l._power_at_default('after the cap arm')
+        with mock.patch.object(d2l, '_hw_gpu_limits', dict), \
+                self.assertRaisesRegex(RuntimeError, 'unknown'):
+            d2l._power_at_default('before')
+        calls.clear()
+        at = lambda: dict(power_limit=450.0, power_default_limit=450.0)
+        with mock.patch.object(d2l, 'hw_run', run), \
+                mock.patch.object(d2l, '_hw_gpu_limits', at):
+            d2l._power_at_default('before')
+        self.assertEqual(calls, [])  # nothing to restore
 
     def test_decode_slopes_and_display(self):
         e = decode_frame()
@@ -5407,7 +5605,9 @@ with mock.patch.object(d2l, 'hw_run', run), \\
         mock.patch.object(d2l, '_card_pids', lambda u: set()), \\
         mock.patch.object(d2l, 'lm_free', lambda: None), \\
         mock.patch.object(d2l, '_hw_env', dict), \\
-        mock.patch.object(d2l, '_hw_contention', lambda: (0, 0)):
+        mock.patch.object(d2l, '_hw_contention', lambda: (0, 0)), \\
+        mock.patch.object(d2l, '_hw_gpu_limits', lambda: dict(
+            power_limit=450.0, power_default_limit=450.0)):
     log.write('start\\n')
     d2l.hw_clock_regen('box')
 '''
@@ -5450,12 +5650,15 @@ with mock.patch.object(d2l, 'hw_run', run), \\
             with open(smi, 'w') as f:
                 f.write('#!/bin/bash\ncase "$*" in\n'
                         '  *--query-gpu=uuid*) echo GPU-fake ;;\n'
+                        '  *power.default_limit*)'
+                        ' echo "${DEFAULT_PL-450.00}" ;;\n'
                         '  *--query-compute-apps*)'
                         ' cat "$BUSY" 2>/dev/null; true ;;\n'
                         '  *) echo "smi $*" ;;\nesac\n')
             with open(py, 'w') as f:
                 f.write('#!/bin/bash\nif [ "$1" = - ]; then cat >/dev/null; '
-                        'echo 0; exit 0; fi\necho "job: $*"\n'
+                        '[ "$2" = box ] && echo 5 || echo 0; exit 0; fi\n'
+                        'echo "job: $*"\n'
                         '[ -n "$LOOP" ] || exit 0\n'
                         'trap \'echo "job: TERM"; exit 143\' TERM\n'
                         'while true; do sleep 0.05; done\n')
@@ -5477,6 +5680,19 @@ with mock.patch.object(d2l, 'hw_run', run), \\
             r = subprocess.run(['bash', wrapper, '0'], env=env, text=True,
                                capture_output=True, timeout=60)
             self.assertIn('--processes 3 --config box', r.stdout)
+            # the box configuration has caps: the default limit is restored
+            # before the job (a cap a killed job left) and on exit
+            pl = '+ sudo -n nvidia-smi -pl 450.00 -i GPU-fake'
+            self.assertIn('caps arm: on, default 450.00 W', r.stdout)
+            self.assertLess(r.stdout.index(pl), r.stdout.index('job: tools'))
+            self.assertIn(pl, r.stdout[r.stdout.index('job: tools'):])
+            self.assertIn('smi -q -d POWER -i GPU-fake', r.stdout)
+            r = subprocess.run(['bash', wrapper, '0'], text=True,
+                               env=dict(env, DEFAULT_PL=''),
+                               capture_output=True, timeout=60)
+            self.assertEqual(r.returncode, 2)  # no way back: refused
+            self.assertIn('default power limit unknown', r.stderr)
+            self.assertNotIn('job:', r.stdout)
             with open(env['BUSY'], 'w') as f:
                 f.write('GPU-fake, 4242\n')
             r = subprocess.run(['bash', wrapper, '0'], env=env, text=True,
@@ -5496,8 +5712,11 @@ with mock.patch.object(d2l, 'hw_run', run), \\
             rest, _ = proc.communicate(timeout=60)
             out = ''.join(out) + rest
             self.assertEqual(proc.returncode, 143)
-            reset = out.index('+ sudo -n nvidia-smi -rgc -i GPU-fake')
+            start = out.index('job: tools')
+            reset = out.index('+ sudo -n nvidia-smi -rgc -i GPU-fake', start)
             self.assertLess(reset, out.index('job: TERM'))  # reset first
+            self.assertLess(out.index(pl, start), out.index('job: TERM'))
+            self.assertIn(pl, out[out.index('job: TERM'):])  # EXIT trap
             # D2L_HW_GPU_LOCK_DIR: the card's GPU lock must be held
             import fcntl
             locked = dict(env, D2L_HW_GPU_LOCK_DIR=tmp)

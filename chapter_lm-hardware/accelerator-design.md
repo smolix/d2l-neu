@@ -366,18 +366,20 @@ on every newer GPU; NVFP4 and MXFP4 are simulated on this Ada card through
 chapter 21 (cite :numref:`sec_lm_low_precision`) and native on Blackwell
 (the Blackwell capabilities chapter 21's check accepts; do not list
 architectures here); this section re-implements none of the packing or
-scales. CONDITIONAL: the 4-bit cell (accelerator-design-fp4,
-d2l.hw_fp4_matmul) and its tests are NOT written yet; they are held on
-chapter 21's native FP4 product (its fix F40; not on the ch21 branch as of
-2026-11-27). Only if cell accelerator-design-fp4 is on the page: on this box
-it prints two status lines and measures nothing (no FP4 tensor cores on
-sm_89); on a Blackwell card it times the native product against the chip
-row's FP4 peak, a live rate never quoted in the text; say that the native
-branch is unit-tested with the hardware detection mocked and cannot run
-here. If the cell is not on the page, say only that NVFP4/MXFP4 are
-simulated on Ada through chapter 21 and native on Blackwell, and describe
-no 4-bit cell, status line or test. The summary table gains an FP4 row only
+scales. The 4-bit cell below (d2l.hw_fp4_matmul, on chapter 21's native FP4
+product, its fix F40, merged 2026-11-28): on this box it prints two status
+lines and measures nothing (no FP4 tensor cores on sm_89); on a Blackwell
+card whose probe GEMM passes it times the native product (operands encoded
+once, outside the timing) against the chip row's FP4 peak, a live rate never
+quoted in the text; a format whose probe fails prints chapter 21's one-line
+reason. Say that the native branch is unit-tested with the hardware detection
+mocked and cannot run here. The summary table gains an FP4 row only
 for chips with an FP4 datasheet figure (the 4090 has none). -->
+
+```{.python .input #accelerator-design-the-format-ladder-1}
+%%tab pytorch
+fp4 = d2l.hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'))
+```
 
 ### Shared Memory and Latency
 
@@ -415,7 +417,7 @@ between processes, and never without the clock and power record. -->
 
 ```{.python .input #accelerator-design-datasheet-vs-measured}
 %%tab pytorch
-d2l.datasheet_vs_measured(specs.loc['RTX 4090'], ladder, dtypes, smem)
+d2l.datasheet_vs_measured(specs.loc['RTX 4090'], ladder, dtypes, smem, fp4)
 ```
 
 ### The A100 Twin

@@ -31152,7 +31152,7 @@ d2l.DATA_HUB['lm-decode-rates-v1'] = (
     '880e2466382e722c88cc880fb4cf2cf991cc62de')
 
 d2l.PRETRAIN_ARTIFACTS['decode-rates'] = (
-    'lm-decode-rates-v1', 'json-table')
+    'lm-decode-rates-v2', 'json-table')
 
 DECODE_LIMIT_GIB = 22.5  # a configuration above this is infeasible
 
@@ -31392,28 +31392,288 @@ def _graph(step, args):
         step(*args)
     return g.replay
 
+def _decode_state(model, batch, ctx, new_tokens):
+    """(token, ks, vs, pos) of a decode run: a cache of ctx + new_tokens
+    slots filled with random keys and values, the position at ctx.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    ks, vs = model.init_cache(batch, ctx + new_tokens)
+    ks.normal_(), vs.normal_()  # a step's time does not depend on them
+    token = torch.zeros(batch, 1, dtype=torch.long, device=ks.device)
+    return token, ks, vs, torch.tensor(ctx, device=ks.device)
+
+def _time_steps(run, pos, ctx, new_tokens, warmup=1, repeats=3):
+    """Milliseconds per call of run() (one decode step; median, first and
+    third quartile over the repeats), each repeat new_tokens calls with
+    the position reset to ctx.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    times = []
+    for _ in range(warmup + repeats):
+        pos.fill_(ctx)
+        t = d2l.Benchmark(lambda: [run() for _ in range(new_tokens)],
+                          0, 1).time
+        times.append(1e3 * t / new_tokens)
+    return np.percentile(times[warmup:], [50, 25, 75])
+
 def _time_decode(model, batch, ctx, new_tokens, warmup=1, repeats=3,
                  graph=True):
     """Milliseconds per decode step (median, first and third quartile over
     the repeats), each repeat new_tokens steps from position ctx.
 
     Defined in :numref:`sec_lm_budgets`"""
-    max_len = ctx + new_tokens
     with torch.inference_mode():
-        ks, vs = model.init_cache(batch, max_len)
-        ks.normal_(), vs.normal_()  # a step's time does not depend on them
-        token = torch.zeros(batch, 1, dtype=torch.long, device=ks.device)
-        pos = torch.tensor(ctx, device=ks.device)
-        step = _decode_step(model, max_len)
-        run = (_graph(step, (token, ks, vs, pos)) if graph else
-               lambda: step(token, ks, vs, pos))
-        times = []
-        for _ in range(warmup + repeats):
-            pos.fill_(ctx)
-            t = d2l.Benchmark(lambda: [run() for _ in range(new_tokens)],
-                              0, 1).time
-            times.append(1e3 * t / new_tokens)
-    return np.percentile(times[warmup:], [50, 25, 75])
+        args = _decode_state(model, batch, ctx, new_tokens)
+        step = _decode_step(model, ctx + new_tokens)
+        run = (_graph(step, args) if graph else lambda: step(*args))
+        return _time_steps(run, args[3], ctx, new_tokens, warmup, repeats)
+
+def _copy_gbs(buffer_bytes, seconds):
+    """GB/s of a device-to-device copy of buffer_bytes that took seconds:
+    a copy reads the buffer and writes it, so it moves 2 x buffer_bytes.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    return 2 * buffer_bytes / np.asarray(seconds, dtype=float) / 1e9
+
+def _event_seconds(fn, repeats):
+    """Seconds of each of repeats calls of fn(), timed with CUDA events.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    times = []
+    for _ in range(repeats):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        end.synchronize()
+        times.append(start.elapsed_time(end) / 1e3)
+    return np.array(times)
+
+_BOX_COLUMNS = ['gpu', 'copy_gib', 'copies', 'copy_gbs', 'copy_q1',
+                'copy_q3', 'tiny_kernels', 'kernel_us', 'kernel_q1',
+                'kernel_q3']
+
+def _decode_box(copy_gib=2, kernels=1000, repeats=20):
+    """The card's two constants of a decode step, as a one-row table: the
+    bandwidth of a device-to-device copy of copy_gib GiB (GB/s, counting
+    the bytes read and written) and the fixed cost of one kernel in a CUDA
+    graph (µs: a graph of `kernels` one-element additions, per kernel);
+    median and quartiles of repeats each, after warm-up.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    n = copy_gib * 2**30
+    src = torch.ones(n, dtype=torch.uint8, device='cuda')
+    dst = torch.empty_like(src)
+    for _ in range(3):
+        dst.copy_(src)
+    gbs = _copy_gbs(n, _event_seconds(lambda: dst.copy_(src), repeats))
+    del src, dst
+    d2l.lm_free()
+    x = torch.zeros(1, device='cuda')
+
+    def tiny():
+        for _ in range(kernels):
+            x.add_(1)
+    replay = _graph(tiny, ())
+    us = 1e6 * _event_seconds(replay, repeats) / kernels
+    (g, g1, g3), (u, u1, u3) = (np.percentile(v, [50, 25, 75])
+                                for v in (gbs, us))
+    return pd.DataFrame([dict(
+        gpu=torch.cuda.get_device_name(), copy_gib=copy_gib, copies=repeats,
+        copy_gbs=g, copy_q1=g1, copy_q3=g3, tiny_kernels=kernels,
+        kernel_us=u, kernel_q1=u1, kernel_q3=u3)])[_BOX_COLUMNS]
+
+_GPU_OPS = ('kernel', 'gpu_memcpy', 'gpu_memset')  # trace categories
+
+def _kernel_census(events):
+    """{category: count} of the GPU operations in a profiler trace (the
+    traceEvents of export_chrome_trace): kernels, device copies and
+    memsets, each a node with its own fixed cost in a CUDA graph. Only
+    complete events (ph 'X') count; launches, flows and CPU ops do not.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    counts = dict.fromkeys(_GPU_OPS, 0)
+    for e in events:
+        if e.get('ph') == 'X' and e.get('cat') in counts:
+            counts[e['cat']] += 1
+    return counts
+
+def _profile_ops(run):
+    """GPU operations of one call of run(), from a torch.profiler trace.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import tempfile
+    import warnings
+    from torch.profiler import ProfilerActivity, profile
+    with warnings.catch_warnings():  # its notes on cycles and storages
+        warnings.simplefilter('ignore')
+        with profile(activities=[ProfilerActivity.CPU,
+                                 ProfilerActivity.CUDA]) as prof:
+            run()
+            torch.cuda.synchronize()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'trace.json')
+            prof.export_chrome_trace(path)
+            with open(path) as f:
+                trace = json.load(f)
+    events = trace['traceEvents'] if isinstance(trace, dict) else trace
+    return sum(_kernel_census(events).values())
+
+def _decode_stacks(model, ctx, new_tokens, repeats=3):
+    """Batch 1: GPU operations per step of the eager step and of the
+    compiled one (torch.compile, max-autotune without its own CUDA graphs;
+    then captured as a CUDA graph like the eager step), and the compiled
+    step's milliseconds (median and quartiles).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import warnings
+    row = {}
+    with torch.inference_mode(), warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # inductor's autotuning notes
+        for kind in ('eager', 'compiled'):
+            args = _decode_state(model, 1, ctx, new_tokens)
+            step = _decode_step(model, ctx + new_tokens)
+            if kind == 'compiled':
+                step = torch.compile(step, mode='max-autotune-no-cudagraphs')
+            for _ in range(3):  # warm-up (and compilation)
+                step(*args)
+            args[3].fill_(ctx)
+            row[f'{kind}_ops'] = _profile_ops(lambda: step(*args))
+        args[3].fill_(ctx)
+        ms = _time_steps(_graph(step, args), args[3], ctx, new_tokens,
+                         repeats=repeats)
+    row.update(zip(('compiled_ms', 'compiled_q1', 'compiled_q3'), ms))
+    torch._dynamo.reset()
+    return row
+
+def _vllm_decode_script():
+    """The driver _dedicated_rows writes out and runs in vLLM's own
+    environment (no d2l there): batch-1 greedy decode of one model, CUDA
+    graphs on; ms per step as the time of a (1 + new_tokens)-token
+    generation less a 1-token one from the same random prompt of ctx
+    tokens, over new_tokens; median and quartiles of the repeats after one
+    warm-up. Usage: python <script> <spec.json> <out.json>.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import textwrap
+    return textwrap.dedent("""\
+        import json
+        import random
+        import sys
+        import time
+
+        import numpy as np
+        import vllm
+        from vllm import LLM, SamplingParams
+        from vllm.inputs import TokensPrompt
+
+        with open(sys.argv[1]) as f:
+            spec = json.load(f)
+        llm = LLM(model=spec['model'], revision=spec['revision'],
+                  dtype='bfloat16', seed=0,
+                  max_model_len=spec['ctx'] + spec['new_tokens'] + 8,
+                  max_num_seqs=1, gpu_memory_utilization=spec['memory'],
+                  enable_prefix_caching=False, skip_tokenizer_init=True)
+        rng = random.Random(0)
+        prompt = TokensPrompt(prompt_token_ids=[
+            rng.randrange(spec['vocab']) for _ in range(spec['ctx'])])
+
+
+        def run(n):
+            params = SamplingParams(temperature=0.0, max_tokens=n,
+                                    min_tokens=n, ignore_eos=True,
+                                    detokenize=False)
+            t = time.perf_counter()
+            out = llm.generate([prompt], params, use_tqdm=False)
+            assert len(out[0].outputs[0].token_ids) == n
+            return time.perf_counter() - t
+
+
+        ms = []
+        for k in range(1 + spec['repeats']):
+            t1, tn = run(1), run(1 + spec['new_tokens'])
+            if k:  # the first pair is the warm-up
+                ms.append(1e3 * (tn - t1) / spec['new_tokens'])
+        med, q1, q3 = np.percentile(ms, [50, 25, 75])
+        with open(sys.argv[2], 'w') as f:
+            json.dump(dict(ms=med, q1=q1, q3=q3, vllm=vllm.__version__), f)
+        """)
+
+def _vllm_python(vllm=None):
+    """The Python of vLLM's own environment (next to its vllm executable:
+    vllm, else D2L_VLLM, else `vllm` on the PATH), or None.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import shutil
+    exe = vllm or os.environ.get('D2L_VLLM') or shutil.which('vllm')
+    python = os.path.join(os.path.dirname(exe), 'python') if exe else None
+    return python if python and os.path.exists(python) else None
+
+_DEDICATED_COLUMNS = ['model', 'dedicated_ms', 'dedicated_q1',
+                      'dedicated_q3', 'dedicated']
+
+def _dedicated_rows(models, ctx, new_tokens, repeats=3, timeout=1800):
+    """Batch-1 milliseconds per step of a dedicated decoder (vLLM, one
+    engine per model in a subprocess of its own environment), with the
+    stack's name, or NaN and 'not measured (why)'.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import subprocess
+    import tempfile
+    python, rows = _vllm_python(), []
+    if python is None:
+        return pd.DataFrame([dict(model=m, dedicated='not measured (no vLLM '
+                                  'environment; set D2L_VLLM)')
+                             for m in models]).reindex(
+                                 columns=_DEDICATED_COLUMNS)
+    root = os.path.abspath(_rerun_dir())  # not /tmp: Triton's .so files
+    os.makedirs(root, exist_ok=True)      # must be executable
+    with tempfile.TemporaryDirectory(prefix='decode-rates-', dir=root) as tmp:
+        script = os.path.join(tmp, 'vllm_decode.py')
+        with open(script, 'w') as f:
+            f.write(_vllm_decode_script())
+        env = {k: v for k, v in os.environ.items() if k not in (
+            'PYTHONPATH', 'TORCHINDUCTOR_CACHE_DIR', 'TRITON_CACHE_DIR')}
+        env.update(HF_HUB_OFFLINE='1', TMPDIR=tmp,
+                   VLLM_CACHE_ROOT=os.path.join(tmp, 'vllm-cache'),
+                   TRITON_CACHE_DIR=os.path.join(tmp, 'triton'))
+        for name in models:
+            row = dict(model=name)
+            spec = dict(ctx=ctx, new_tokens=new_tokens, repeats=repeats,
+                        model=name, revision=d2l.HF_REVISIONS.get(name))
+            if name == 'r2':  # random weights, as the harness: the shapes
+                torch.manual_seed(0)
+                packed = d2l.PackedGPT.from_arch(d2l.r2_config('r2').arch)
+                spec.update(model=os.path.join(tmp, 'r2'), revision=None)
+                with d2l._quiet():
+                    d2l.packed_to_hf(packed.to(torch.bfloat16)
+                                     ).save_pretrained(spec['model'])
+                del packed
+            spec['vocab'] = _decode_config(name)[3].token_emb.weight.shape[0]
+            free, total = torch.cuda.mem_get_info()
+            spec['memory'] = round(min(0.85, (free - 1.5 * 2**30) / total), 3)
+            paths = [os.path.join(tmp, f'{x}.json') for x in ('spec', 'out')]
+            with open(paths[0], 'w') as f:
+                json.dump(spec, f)
+            r = subprocess.run([python, script, *paths], env=env, text=True,
+                               capture_output=True, timeout=timeout)
+            if r.returncode == 0:
+                with open(paths[1]) as f:
+                    out = json.load(f)
+                row.update(dedicated_ms=out['ms'], dedicated_q1=out['q1'],
+                           dedicated_q3=out['q3'],
+                           dedicated=f'vLLM {out["vllm"]}')
+                notes = [line for line in r.stderr.splitlines() if any(
+                    w in line.lower() for w in ('graph', 'async', 'compil'))]
+                print(f'vLLM ({name}):', *notes[-20:], sep='\n',
+                      file=sys.stderr)  # its graph mode, for the run's log
+            else:  # the reason in the run's log, the row says so
+                print(f'vLLM ({name}) exited {r.returncode}:\n'
+                      f'{r.stderr[-3000:]}', file=sys.stderr)
+                row['dedicated'] = f'not measured (vLLM exited {r.returncode})'
+            rows.append(row)
+    return pd.DataFrame(rows).reindex(columns=_DEDICATED_COLUMNS)
 
 def _hf_check_ms(name, ctx, new_tokens):
     """d2l.hf_decode_ms at batch 1 on the Hugging Face model (median ms).
@@ -31442,11 +31702,17 @@ def _decode_model(name):
             return model.to('cuda', torch.bfloat16).eval()
         return d2l.load_qwen3(name, device='cuda')
 
+_STACK_COLUMNS = ['model', 'eager_ops', 'compiled_ops', 'compiled_ms',
+                  'compiled_q1', 'compiled_q3', 'dedicated_ms',
+                  'dedicated_q1', 'dedicated_q3', 'dedicated']
+
 def _decode_rates(models, batches, ctx, new_tokens):
-    """Measure every (model, batch) on the current GPU.
+    """Measure every (model, batch) on the current GPU, and the anatomy
+    of the batch-1 step: {'rates', 'stacks', 'box'} (three tables).
 
     Defined in :numref:`sec_lm_budgets`"""
-    rows = []
+    box = _decode_box()  # on the empty card, before any model
+    rows, stacks = [], []
     for name, params, kv in decode_shapes(models).itertuples(index=False):
         model = _decode_model(name)
         vocab = model.token_emb.weight.shape[0]
@@ -31468,6 +31734,8 @@ def _decode_rates(models, batches, ctx, new_tokens):
                     pass
             d2l.lm_free()
             rows.append(row)
+        stacks.append(dict(model=name, **_decode_stacks(model, ctx,
+                                                        new_tokens)))
         del model
         d2l.lm_free()
         if name != 'r2':  # the Hugging Face eager rate at batch 1
@@ -31481,30 +31749,53 @@ def _decode_rates(models, batches, ctx, new_tokens):
     table = pd.DataFrame(rows)
     table['tok_s'] = np.where(table['feasible'],
                               1e3 * table['batch'] / table['ms'], np.nan)
-    return table[_DECODE_COLUMNS]
+    stacks = pd.DataFrame(stacks).merge(_dedicated_rows(
+        models, ctx, new_tokens), on='model', how='left')
+    return dict(rates=table[_DECODE_COLUMNS], stacks=stacks[_STACK_COLUMNS],
+                box=box)
 
 _DECODE_COLUMNS = ['model', 'params', 'kv_bytes', 'batch', 'tok_s', 'ms',
                    'ms_q1', 'ms_q3', 'peak_gib', 'stack', 'feasible',
                    'hf_ms']
 
+DecodeRates = collections.namedtuple('DecodeRates',
+                                     ['rates', 'stacks', 'box', 'label'])
+
 def decode_rates(models, batches, ctx, new_tokens):
-    """Greedy decode rates on one GPU: per model and batch the tokens per
-    second (tok_s; NaN where infeasible), milliseconds per step with
-    quartiles, peak GiB and the stack used, with each model's parameters
-    and key-value bytes per token. Measured only when D2L_RERUN names
-    'decode-rates' (one whole card); otherwise the committed result, or,
-    while pending, the shapes with empty rates, labelled.
+    """Greedy decode on one GPU as DecodeRates(rates, stacks, box, label).
+    rates: per model and batch the tokens per second (tok_s; NaN where
+    infeasible), milliseconds per step with quartiles, peak GiB and the
+    stack used, with each model's parameters and key-value bytes per token.
+    stacks: per model at batch 1, the GPU operations per eager and
+    compiled step, and the compiled and dedicated-decoder (vLLM) ms per
+    step. box: the card's copy bandwidth (GB/s, read + write bytes) and
+    fixed cost per kernel in a CUDA graph (µs). Measured only when
+    D2L_RERUN names 'decode-rates' (one whole card); otherwise the
+    committed result, or, while pending, the shapes with every measurement
+    missing, labelled.
 
     Defined in :numref:`sec_lm_budgets`"""
     config = dict(models=list(models), batches=list(batches), ctx=ctx,
                   new_tokens=new_tokens)
     res = d2l._pretrain_result('decode-rates', lambda: _decode_rates(
         models, batches, ctx, new_tokens), config)
-    if res.empty:  # pending: the shapes, every rate missing
+    if isinstance(res, pd.DataFrame):  # pending: every measurement missing
         rows = [dict(r, batch=b) for r in decode_shapes(models).to_dict(
             'records') for b in batches]
-        res = d2l._with_label(pd.DataFrame(rows).reindex(
-            columns=_DECODE_COLUMNS), d2l._label_of(res))
+        res = DecodeRates(
+            pd.DataFrame(rows).reindex(columns=_DECODE_COLUMNS),
+            pd.DataFrame(dict(model=list(models))).reindex(
+                columns=_STACK_COLUMNS),
+            pd.DataFrame([{}]).reindex(columns=_BOX_COLUMNS),
+            d2l._label_of(res))
+    else:  # measured in this run (a dict) or committed (a namedtuple)
+        parts = res if isinstance(res, dict) else res._asdict()
+        for k, text in (('stacks', ['model', 'dedicated']), ('box', ['gpu'])):
+            t = parts[k]  # JSON stores a missing number as null: NaN again
+            num = [c for c in t.columns if c not in text]
+            t[num] = t[num].astype(float)
+        res = DecodeRates(parts['rates'], parts['stacks'], parts['box'],
+                          d2l._label_of(res))
     return d2l._show_label(res)
 
 def _short(model):
@@ -31602,6 +31893,67 @@ def plot_decode(rates):
     ax.set_xlabel('batch'), ax.set_ylabel('tokens per second')
     ax.legend(fontsize=8, loc='center left', bbox_to_anchor=(1, 0.5))
     ax.grid(True)
+
+def _or_dash(x, width, fmt='.2f'):
+    """x formatted to width, or '—' when it is missing (NaN).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    return f'{x:{width}{fmt}}' if x == x else f'{"—":>{width}}'
+
+def show_decode_anatomy(anatomy, box, datasheet):
+    """The anatomy of a batch-1 decode step in 12 lines of at most 80
+    columns: the copy bandwidth (and its share of the datasheet bandwidth
+    datasheet, bytes/s) and the fixed cost per kernel; per model (anatomy,
+    indexed by model) the weights, GPU operations per step, the two terms,
+    their sum and the measured eager step; per model the eager, compiled
+    and dedicated steps. Times in ms; '—' where not measured.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    g, us = box['copy_gbs'], box['kernel_us']
+    print('copy bandwidth (read + write bytes): ' + (
+        f'{g:,.0f} GB/s ({g * 1e9 / datasheet:.0%} of the datasheet)'
+        if g == g else '—'))
+    print('fixed cost per kernel in a CUDA graph: '
+          + (f'{us:.2f} µs' if us == us else '—'))
+    print(f'{"model":>10} {"weights MB":>10} {"kernels":>7} {"bytes/bw":>8} '
+          f'{"n_k·c":>6} {"two-term":>8} {"eager":>6}  (ms)')
+    for m, r in anatomy.iterrows():
+        print(f'{_short(m):>10} {_or_dash(r["weights_mb"], 10, ",.0f")} '
+              f'{_or_dash(r["kernels"], 7, ",.0f")} '
+              f'{_or_dash(r["bytes_ms"], 8)} {_or_dash(r["fixed_ms"], 6)} '
+              f'{_or_dash(r["model_ms"], 8)} {_or_dash(r["eager"], 6)}')
+    names = [n for n in dict.fromkeys(anatomy['stack'].dropna())
+             if not n.startswith('not measured')]
+    print(f'{"model":>10} {"eager":>6} {"compiled":>8} {"dedicated":>9}  '
+          f'ms per step; dedicated: {", ".join(names) or "not measured"}')
+    for m, r in anatomy.iterrows():
+        print(f'{_short(m):>10} {_or_dash(r["eager"], 6)} '
+              f'{_or_dash(r["compiled"], 8)} {_or_dash(r["dedicated"], 9)}')
+
+def plot_decode_anatomy(anatomy):
+    """Per model, the two terms of the batch-1 step as stacked bars (the
+    bytes over the copy bandwidth, the kernels times the fixed cost) and
+    the measured eager, compiled and dedicated steps as markers, every
+    time as a share of the eager step.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    d2l.set_figsize((4.5, 3))
+    ax = d2l.plt.gca()
+    x, eager = np.arange(len(anatomy)), anatomy['eager'].to_numpy(float)
+    b = anatomy['bytes_ms'].to_numpy(float) / eager
+    f = anatomy['fixed_ms'].to_numpy(float) / eager
+    ax.bar(x, b, 0.6, color='C0', label='bytes ÷ bandwidth')
+    ax.bar(x, f, 0.6, bottom=b, color='C1', label='kernels × fixed cost')
+    for col, fmt, dx in (('eager', 'k_', 0), ('compiled', 'kv', -0.12),
+                         ('dedicated', 'kD', 0.12)):  # side by side
+        ax.plot(x + dx, anatomy[col].to_numpy(float) / eager, fmt,
+                ms=12 if col == 'eager' else 5, mew=2 if col == 'eager'
+                else 1, label=col, linestyle='none')
+    ax.set_xticks(x, [_short(m).replace('-', '\n', 1)
+                      for m in anatomy.index])
+    ax.set_ylabel('time ÷ eager step')
+    ax.legend(fontsize=8, loc='center left', bbox_to_anchor=(1, 0.5))
+    ax.grid(True, axis='y')
 
 def plot_ladder_fit(points, law, withheld, interval):
     """Finished ladder points (loss against tokens, one colour per size),

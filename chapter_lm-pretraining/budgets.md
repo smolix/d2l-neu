@@ -51,6 +51,7 @@ from d2l import torch as d2l
 
 ```{.python .input #budgets-imports-extra}
 %%tab pytorch
+import pandas as pd
 from scipy import optimize, special
 ```
 
@@ -231,23 +232,51 @@ print('roofline at batch 1, context 1,024 (tok/s): ' + ', '.join(
 
 ### Measured Decode Rates
 
-<!-- Placeholder (prose): the measured rates on one RTX 4090 against the roofline. At batch 1 the measured rate lands within 15% of the roofline (claim 6; a larger deviation is reported with the stack used: CUDA-graph replay of eager kernels, re-measured when the serving chapters' FastGenerator lands); at large batch the cache term and the compute time take over and the deviations grow (reported, not hidden). The roofline the rates are compared with counts the bytes a step of the harness reads: the whole cache buffer of 1,024 + 128 slots, the unwritten ones masked (a static step, so that it can be replayed as a CUDA graph); the batch-1 ratio moves by under 1% against a 1,024-slot roofline, the batch-128 one by about 12%. The Hugging Face eager rate at batch 1 is recorded with the table for reference (several times slower; the harness must beat it). Peak memory decides feasibility: the 4B model at batch 128 does not fit. -->
+<!-- Placeholder (prose): the measured rates on one RTX 4090 against the roofline (fix pass, ruling "teach the difference"; claim 6 is replaced by 6a-6e). The roofline is a bound, not a prediction: it is drawn at the bandwidth a large copy reaches on this card (measured in the next cell, against the 1,008 GB/s datasheet number, which is quoted once), and the batch-1 rates sit below it by an amount the next cell explains. At small batch decode is memory-bound: the batch-8 step costs about as much as the batch-1 step (claim 6e: within 20% for every model, or "the step time rose by x at batch 8"), so eight sequences come almost for free; at large batch the cache term and the compute time take over and the deviations grow (reported, not hidden). The roofline counts the bytes a step of the harness reads: the whole cache buffer of 1,024 + 128 slots, the unwritten ones masked (a static step, so that it can be replayed as a CUDA graph); the batch-1 ratio moves by under 1% against a 1,024-slot roofline, the batch-128 one by about 12%. The stack is CUDA-graph replay of eager kernels (re-measured when the serving chapters' FastGenerator lands); the Hugging Face eager rate at batch 1 is recorded with the table for reference (several times slower; the harness must beat it). Peak memory decides feasibility: the 4B model at batch 128 does not fit. -->
 
 ```{.python .input #budgets-decode-rates}
 %%tab pytorch
 NEW_TOKENS = 128  # decode steps per timed repeat
-rates = d2l.decode_rates(MODELS, batches=(1, 8, 32, 128), ctx=CTX,
-                         new_tokens=NEW_TOKENS)
+dec = d2l.decode_rates(MODELS, batches=(1, 8, 32, 128), ctx=CTX,
+                       new_tokens=NEW_TOKENS)
+rates, box = dec.rates, dec.box.iloc[0]  # box: the card's constants
+# The bandwidth a large copy reaches (next cell); the datasheet's if pending
+BW_ACH = BW if math.isnan(box['copy_gbs']) else box['copy_gbs'] * 1e9
+assert BW_ACH <= BW  # no kernel beats the datasheet
 # A step reads the whole cache buffer of CTX + NEW_TOKENS slots
 rates['roofline'] = decode_roofline(rates['params'], 2, rates['kv_bytes'],
-                                    CTX + NEW_TOKENS, rates['batch'])
+                                    CTX + NEW_TOKENS, rates['batch'],
+                                    bw=BW_ACH)
 d2l.show_decode_table(rates)
 d2l.plot_decode(rates)
 ```
 
+### Anatomy of a Batch-1 Step
+
+<!-- Placeholder (prose): why batch-1 decode sits below the roofline, measured (ruling "teach the difference"). A step's time is about t_step ≈ bytes / bw_ach + n_k · c: the bytes it reads (the weights once, the cache) over the bandwidth a kernel can reach, plus a fixed cost c for each of the n_k kernels it launches, which a CUDA graph lowers but does not remove (every kernel still ramps up, runs and drains). Two constants of the card: bw_ach from a device-to-device copy of a 2 GiB buffer, which reads and writes every byte, so it moves twice the buffer (claim 6a: a measured share of the datasheet, predicted 0.85-0.9; that share, not the datasheet, is the bandwidth term), and c from a CUDA graph of 1,000 one-element kernels. Per model the kernel count of one eager step comes from a profiler trace. The first table sets the two terms beside the measured eager step (claim 6b: within 20% for every model; otherwise "the model leaves x ms unexplained": real kernels cost more than an empty one). The fixed-cost share n_k · c ÷ t_step falls with size (claim 6c): the kernel count grows with depth, the bytes with depth × width². The second table runs the same step three ways: eager (generic unfused kernels, the measurement above), compiled (torch.compile fuses the element-wise kernels, fewer launches) and a dedicated decoder (vLLM, named with its version as one example, not ranked: fused kernels, one graph per step). Fusing and dedicated kernels move batch 1 toward the bandwidth bound, and the gap they close is largest for the smallest model (claim 6d); a "not measured" row says why. Chapter 22 owns the hardware story; this cell measures only what the cost model needs. -->
+
+```{.python .input #budgets-anatomy-of-a-batch-1-step}
+%%tab pytorch
+one = rates[rates['batch'] == 1].set_index('model')
+st = dec.stacks.set_index('model')
+assert one['params'].is_monotonic_increasing  # rows by model size
+step_bytes = 2 * one['params'] + (CTX + NEW_TOKENS) * one['kv_bytes']
+anatomy = pd.DataFrame(dict(
+    weights_mb=2 * one['params'] / 1e6,
+    kernels=st['eager_ops'],  # GPU operations of one eager step
+    bytes_ms=1e3 * step_bytes / BW_ACH,  # bytes over the copy bandwidth
+    fixed_ms=1e-3 * st['eager_ops'] * box['kernel_us']))  # n_k · c
+anatomy['model_ms'] = anatomy['bytes_ms'] + anatomy['fixed_ms']
+anatomy['eager'] = one['ms']  # measured: CUDA graph of the eager step
+anatomy['compiled'] = st['compiled_ms']  # fused by torch.compile
+anatomy['dedicated'], anatomy['stack'] = st['dedicated_ms'], st['dedicated']
+d2l.show_decode_anatomy(anatomy, box, BW)
+d2l.plot_decode_anatomy(anatomy)
+```
+
 ### The Optimum in GPU-Seconds
 
-<!-- Placeholder (prose): counted FLOPs price a decode token at a third of a training token; measured, a decode token at serving batch costs more GPU time per FLOP, because decode is memory-bound and training runs at the reference run's MFU. GPU-seconds per training token come from the reference run's measured throughput, scaled in proportion to N (a fixed MFU); GPU-seconds per generated token from the batch-32 roofline of an N-parameter model (the largest measured model's cache bytes per token) times η, the largest model's measured share of its roofline (η = 1 while the rates are pending). The optima lie beyond the largest measured model (4B), where decode at batch 32 is weight-bound; a power law fitted through the four measured rates would extrapolate the small models' cache-dominated slope and under-price decode there by about a quarter. Re-solving on the same contour moves the optimum further toward small models (claim 7), or, if the ratio stays within 5% of 1, the cell says no further shift at these demand levels. If the training log is a stand-in (the t1 run) or pending, the label says so. -->
+<!-- Placeholder (prose): counted FLOPs price a decode token at a third of a training token; measured, a decode token at serving batch costs more GPU time per FLOP, because decode is memory-bound and training runs at the reference run's MFU. GPU-seconds per training token come from the reference run's measured throughput, scaled in proportion to N (a fixed MFU); GPU-seconds per generated token from the batch-32 roofline of an N-parameter model (the largest measured model's cache bytes per token; drawn at the copy bandwidth of the anatomy cell, like the table above) times η, the largest model's measured share of that roofline (η = 1 while the rates are pending). Fix pass: claim 7 is re-read with the -v2 rates; the numbers below change with them. The optima lie beyond the largest measured model (4B), where decode at batch 32 is weight-bound; a power law fitted through the four measured rates would extrapolate the small models' cache-dominated slope and under-price decode there by about a quarter. Re-solving on the same contour moves the optimum further toward small models (claim 7), or, if the ratio stays within 5% of 1, the cell says no further shift at these demand levels. If the training log is a stand-in (the t1 run) or pending, the label says so. -->
 
 ```{.python .input #budgets-measured-optimum}
 %%tab pytorch
@@ -259,7 +288,7 @@ eta = big['tok_s'] / big['roofline'] if measured else 1.0  # its efficiency
 
 def decode_seconds(N):  # GPU-seconds per generated token at batch 32
     return 1 / (eta * decode_roofline(N, 2, big['kv_bytes'],
-                                      CTX + NEW_TOKENS, 32))
+                                      CTX + NEW_TOKENS, 32, bw=BW_ACH))
 
 def gpu_seconds(N, D, D_inf):  # lifetime GPU-seconds on one RTX 4090
     return D * train.seconds * N / train.N + D_inf * decode_seconds(N)

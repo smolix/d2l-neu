@@ -16,7 +16,14 @@ points is refused); `fmt_power` and `fmt_sig`; the decode harness stops
 when it is not faster than Hugging Face eager decode; the
 static decode step equals `forward_cached` (PackedGPT and Qwen3GPT with
 QK-norm); `decode_shapes` (r2's 18,432 cache bytes per token and
-138,440,448 parameters); the pending `decode_rates` table; the simulated
+138,440,448 parameters); the pending `decode_rates` result; the anatomy
+of a batch-1 step (fix pass F50): the copy bandwidth counts read and write
+bytes (2 x buffer) on fixed numbers, the page's two-term model on fixed
+numbers with its two tables (12 lines, at most 80 columns), the kernel
+census on a recorded profiler trace, the dedicated-decoder row `not
+measured` without a vLLM environment and its subprocess protocol (mocked),
+the vLLM driver compiles, and no page or artifact name reads the replaced
+`lm-decode-rates-v1`; the simulated
 ladder (the twelve planned points) and a committed ladder table;
 `training_rate` from a log and while pending; the regeneration job
 against the page's literals; the whole page on the pending path (output
@@ -345,11 +352,18 @@ class ShapesAndPendingTest(unittest.TestCase):
                     d2l, 'PRETRAIN_PENDING',
                     d2l.PRETRAIN_PENDING | {'decode-rates'}), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            r = d2l.decode_rates(['r2'], (1, 8), 1024, 128)
+            dec = d2l.decode_rates(['r2'], (1, 8), 1024, 128)
         self.assertEqual(out.getvalue().strip(), '[decode-rates pending]')
+        self.assertEqual(dec.label, 'decode-rates pending')
+        r = dec.rates
         self.assertEqual(list(r['batch']), [1, 8])
         self.assertTrue(r['tok_s'].isna().all())
         self.assertEqual(list(r.columns), d2l._DECODE_COLUMNS)
+        self.assertEqual(list(dec.stacks.columns), d2l._STACK_COLUMNS)
+        self.assertEqual(list(dec.stacks['model']), ['r2'])
+        self.assertEqual(list(dec.box.columns), d2l._BOX_COLUMNS)
+        self.assertEqual(len(dec.box), 1)
+        self.assertTrue(dec.box.iloc[0].isna().all())
         r['roofline'] = [1.0, 2.0]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             d2l.show_decode_table(r)
@@ -361,17 +375,32 @@ class ShapesAndPendingTest(unittest.TestCase):
                                    ms_q3=101.0, peak_gib=1.0,
                                    stack='eager + CUDA graph', feasible=True,
                                    hf_ms=math.nan)])
+        stacks = pd.DataFrame([dict(
+            model='r2', eager_ops=700, compiled_ops=300, compiled_ms=0.8,
+            compiled_q1=0.79, compiled_q3=0.81, dedicated_ms=math.nan,
+            dedicated_q1=math.nan, dedicated_q3=math.nan,
+            dedicated='not measured (vLLM exited 1)')])
+        box = pd.DataFrame([dict(
+            gpu='NVIDIA GeForce RTX 4090', copy_gib=2, copies=20,
+            copy_gbs=918.0, copy_q1=917.0, copy_q3=919.0, tiny_kernels=1000,
+            kernel_us=0.9, kernel_q1=0.89, kernel_q3=0.91)])
         with in_chapter(), mock.patch.object(d2l, '_rerun_dir',
                                              return_value=self.tmp):
-            path = os.path.join(self.tmp, 'lm-decode-rates-v1.json.gz')
-            d2l._write_result(path, 'json-table', table, dict(
+            path = os.path.join(self.tmp, 'lm-decode-rates-v2.json.gz')
+            d2l._write_result(path, 'json-table', dict(
+                rates=table, stacks=stacks, box=box), dict(
                 config=dict(models=['r2'], batches=[1], ctx=1024,
                             new_tokens=128), label=''))
-            hub = {'lm-decode-rates-v1': ('x', 'y')}
+            hub = {'lm-decode-rates-v2': ('x', 'y')}
             with mock.patch.dict(d2l.DATA_HUB, hub), mock.patch.object(
                     d2l, 'download_keyed', return_value=path):
-                r = d2l.decode_rates(['r2'], (1,), 1024, 128)
-                self.assertEqual(float(r['tok_s'][0]), 10.0)
+                dec = d2l.decode_rates(['r2'], (1,), 1024, 128)
+                self.assertIsInstance(dec, d2l.DecodeRates)
+                self.assertEqual(dec.label, '')
+                self.assertEqual(float(dec.rates['tok_s'][0]), 10.0)
+                self.assertEqual(int(dec.stacks['eager_ops'][0]), 700)
+                self.assertTrue(math.isnan(dec.stacks['dedicated_ms'][0]))
+                self.assertEqual(float(dec.box['copy_gbs'][0]), 918.0)
                 with self.assertRaises(ValueError):
                     d2l.decode_rates(['r2'], (1,), 2048, 128)
 
@@ -390,7 +419,19 @@ class HarnessCheckTest(unittest.TestCase):
                                     kv_bytes=4)])
         model = mock.Mock()
         model.token_emb.weight.shape = (97, 8)
+        empty_box = pd.DataFrame([{}]).reindex(columns=d2l._BOX_COLUMNS)
+        stack = dict(eager_ops=700, compiled_ops=300, compiled_ms=20.0,
+                     compiled_q1=19.0, compiled_q3=21.0)
+        dedicated = pd.DataFrame([dict(model='Qwen/Qwen3-0.6B',
+                                       dedicated_ms=10.0, dedicated_q1=9.0,
+                                       dedicated_q3=11.0,
+                                       dedicated='vLLM 0.33.0')])
         with mock.patch.object(d2l, 'decode_shapes', return_value=shapes), \
+                mock.patch.object(d2l, '_decode_box',
+                                  return_value=empty_box), \
+                mock.patch.object(d2l, '_decode_stacks', return_value=stack), \
+                mock.patch.object(d2l, '_dedicated_rows',
+                                  return_value=dedicated), \
                 mock.patch.object(d2l, '_decode_model', return_value=model), \
                 mock.patch.object(d2l, '_time_decode',
                                   return_value=(30.0, 29.0, 31.0)), \
@@ -401,8 +442,247 @@ class HarnessCheckTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 d2l._decode_rates(['Qwen/Qwen3-0.6B'], (1,), 16, 4)
             d2l._hf_check_ms.return_value = 60.0
-            table = d2l._decode_rates(['Qwen/Qwen3-0.6B'], (1,), 16, 4)
-        self.assertEqual(float(table['hf_ms'][0]), 60.0)
+            res = d2l._decode_rates(['Qwen/Qwen3-0.6B'], (1,), 16, 4)
+        self.assertEqual(sorted(res), ['box', 'rates', 'stacks'])
+        self.assertEqual(float(res['rates']['hf_ms'][0]), 60.0)
+        self.assertEqual(list(res['stacks'].columns), d2l._STACK_COLUMNS)
+        st = res['stacks'].iloc[0]
+        self.assertEqual((st['eager_ops'], st['dedicated']),
+                         (700, 'vLLM 0.33.0'))
+        self.assertEqual(float(st['compiled_ms']), 20.0)
+
+
+# Events of one eager r2 decode step, recorded with torch.profiler
+# (export_chrome_trace; S/fix/F50/probe, 2026-11-28; args trimmed): the
+# metadata, span, CPU-op, launch, flow and overhead events around two
+# kernels and a device copy. The full step held 768 kernels and 2 copies.
+RECORDED_TRACE = [
+    {'name': 'process_name', 'ph': 'M', 'pid': 63324, 'tid': 0,
+     'args': {'name': 'python'}},
+    {'ph': 'X', 'cat': 'Trace', 'pid': 'Spans', 'tid': 'PyTorch Profiler',
+     'name': 'PyTorch Profiler (0)', 'dur': 26402.468},
+    {'name': 'Iteration Start: PyTorch Profiler', 'ph': 'i', 's': 'g',
+     'pid': 'Traces', 'tid': 'Trace PyTorch Profiler'},
+    {'ph': 'X', 'cat': 'cpu_op', 'name': 'aten::to', 'pid': 63324,
+     'tid': 63324, 'dur': 2638.844},
+    {'ph': 'X', 'cat': 'overhead', 'name': 'Activity Buffer Request',
+     'pid': -1, 'tid': 0, 'dur': 2244.359},
+    {'ph': 'X', 'cat': 'cuda_runtime', 'name': 'cudaLaunchKernel',
+     'pid': 63324, 'tid': 63324, 'dur': 43.221,
+     'args': {'correlation': 10}},
+    {'ph': 's', 'id': 10, 'pid': 63324, 'tid': 63324, 'cat': 'ac2g',
+     'name': 'ac2g'},
+    {'ph': 'X', 'cat': 'kernel', 'name': 'void at::native::unrolled_'
+     'elementwise_kernel<at::native::direct_copy_kernel_cuda(...)>',
+     'pid': 0, 'tid': 7, 'dur': 1.6, 'args': {'correlation': 10}},
+    {'ph': 'f', 'id': 10, 'pid': 0, 'tid': 7, 'cat': 'ac2g',
+     'name': 'ac2g', 'bp': 'e'},
+    {'ph': 'X', 'cat': 'gpu_memcpy', 'name': 'Memcpy DtoD (Device -> '
+     'Device)', 'pid': 0, 'tid': 7, 'dur': 0.928,
+     'args': {'correlation': 79, 'bytes': 288}},
+    {'ph': 'X', 'cat': 'cuda_driver', 'name': 'cuLaunchKernel',
+     'pid': 63324, 'tid': 63324, 'dur': 8.31,
+     'args': {'correlation': 437}},
+    {'ph': 'X', 'cat': 'kernel', 'name': 'std::enable_if<!(false), void>'
+     '::type internal::gemvx::kernel<...>', 'pid': 0, 'tid': 7,
+     'dur': 3.2, 'args': {'correlation': 437}},
+]
+
+
+def fake_decode(params=(1e8, 6e8, 1.7e9, 4e9), ops=(800, 1200, 1500, 1900),
+                dedicated=True):
+    """A DecodeRates of fixed numbers for the page's four models."""
+    models = d2l._decode_call()['models']
+    rows = []
+    for m, n in zip(models, params):
+        for b in (1, 8, 32, 128):
+            ms = 2 * n / 900e9 * 1e3 + 1.0 * b / 128
+            rows.append(dict(model=m, params=n, kv_bytes=1000, batch=b,
+                             tok_s=1e3 * b / ms, ms=ms, ms_q1=ms, ms_q3=ms,
+                             peak_gib=1.0, stack='eager + CUDA graph',
+                             feasible=True, hf_ms=math.nan))
+    stacks = pd.DataFrame([dict(
+        model=m, eager_ops=k, compiled_ops=k // 3, compiled_ms=1.0,
+        compiled_q1=1.0, compiled_q3=1.0,
+        dedicated_ms=0.5 if dedicated else math.nan,
+        dedicated_q1=0.5 if dedicated else math.nan,
+        dedicated_q3=0.5 if dedicated else math.nan,
+        dedicated='vLLM 0.33.0' if dedicated else
+        'not measured (no vLLM environment; set D2L_VLLM)')
+        for m, k in zip(models, ops)])
+    box = pd.DataFrame([dict(
+        gpu='NVIDIA GeForce RTX 4090', copy_gib=2, copies=20, copy_gbs=900.0,
+        copy_q1=899.0, copy_q3=901.0, tiny_kernels=1000, kernel_us=1.0,
+        kernel_q1=0.99, kernel_q3=1.01)])
+    return d2l.DecodeRates(pd.DataFrame(rows), stacks, box, '')
+
+
+def anatomy_ns(dec):
+    """The page's namespace after the decode cells, on dec (mocked)."""
+    ns = math_ns()
+    shapes = pd.DataFrame(dict(model=list(d2l._decode_call()['models']),
+                               params=[1, 2, 3, 4],
+                               kv_bytes=[18_432, 1, 1, 1]))
+    with mock.patch.object(d2l, 'decode_shapes', return_value=shapes), \
+            mock.patch.object(d2l, 'decode_rates', return_value=dec):
+        out = run_cells(['budgets-decode-roofline', 'budgets-decode-rates'],
+                        ns)
+        cell = run_cells([ANATOMY], ns)
+    d2l.plt.close('all')
+    return ns, out, cell
+
+
+ANATOMY = 'budgets-anatomy-of-a-batch-1-step'  # spec cell 8b
+
+
+class DecodeAnatomyTest(unittest.TestCase):
+    def test_copy_counts_read_and_write(self):
+        # a 2 GiB copy in 4.68 ms moves 4 GiB: 918 GB/s, not 459
+        gbs = d2l._copy_gbs(2 * 2**30, 4.68e-3)
+        self.assertAlmostEqual(float(gbs), 2 * 2 * 2**30 / 4.68e-3 / 1e9)
+        self.assertAlmostEqual(float(gbs), 917.7, places=1)
+        np.testing.assert_allclose(d2l._copy_gbs(1e9, [1.0, 2.0]),
+                                   [2.0, 1.0])
+
+    def test_two_term_model(self):
+        dec = fake_decode()
+        ns, out, cell = anatomy_ns(dec)
+        self.assertEqual(ns['BW_ACH'], 900e9)
+        a = ns['anatomy']
+        n, ops = 1e8, 800  # the first model, at 900 GB/s and 1 µs
+        step_bytes = 2 * n + (1024 + 128) * 1000
+        self.assertAlmostEqual(a['bytes_ms'].iloc[0], 1e3 * step_bytes / 900e9)
+        self.assertAlmostEqual(a['fixed_ms'].iloc[0], ops * 1e-3)
+        self.assertAlmostEqual(a['model_ms'].iloc[0],
+                               1e3 * step_bytes / 900e9 + 0.8)
+        self.assertAlmostEqual(a['weights_mb'].iloc[0], 200.0)
+        self.assertEqual(list(a['compiled']), [1.0] * 4)
+        # the roofline of the decode table is drawn at the copy bandwidth
+        r = ns['rates']
+        first = r[(r['batch'] == 1)].iloc[0]
+        self.assertAlmostEqual(first['roofline'], 900e9 / step_bytes)
+        lines = cell.splitlines()
+        self.assertEqual(len(lines), 12)
+        for line in lines:
+            self.assertLessEqual(len(line), 80, line)
+        self.assertEqual(lines[0], 'copy bandwidth (read + write bytes): '
+                                   '900 GB/s (89% of the datasheet)')
+        self.assertEqual(lines[1],
+                         'fixed cost per kernel in a CUDA graph: 1.00 µs')
+        self.assertIn('dedicated: vLLM 0.33.0', lines[7])
+        self.assertEqual(lines[8].split(), ['r2', f'{a["eager"].iloc[0]:.2f}',
+                                            '1.00', '0.50'])
+        self.assertNotIn('—', cell)
+
+    def test_rows_must_be_by_size(self):
+        dec = fake_decode(params=(6e8, 1e8, 1.7e9, 4e9))
+        with self.assertRaises(AssertionError):
+            anatomy_ns(dec)
+
+    def test_dedicated_not_measured_display(self):
+        _, _, cell = anatomy_ns(fake_decode(dedicated=False))
+        lines = cell.splitlines()
+        self.assertTrue(lines[7].endswith('dedicated: not measured'))
+        self.assertEqual(lines[8].split()[-1], '—')
+        for line in lines:
+            self.assertLessEqual(len(line), 80, line)
+
+    def test_kernel_census(self):
+        self.assertEqual(d2l._kernel_census(RECORDED_TRACE),
+                         {'kernel': 2, 'gpu_memcpy': 1, 'gpu_memset': 0})
+        self.assertEqual(d2l._kernel_census([]),
+                         {'kernel': 0, 'gpu_memcpy': 0, 'gpu_memset': 0})
+
+    def test_no_vllm_environment(self):
+        env = {k: v for k, v in os.environ.items() if k != 'D2L_VLLM'}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch('shutil.which', return_value=None):
+            self.assertIsNone(d2l._vllm_python())
+            rows = d2l._dedicated_rows(['r2', 'Qwen/Qwen3-0.6B'], 1024, 128)
+        self.assertEqual(list(rows.columns), d2l._DEDICATED_COLUMNS)
+        self.assertEqual(list(rows['model']), ['r2', 'Qwen/Qwen3-0.6B'])
+        self.assertTrue(rows['dedicated_ms'].isna().all())
+        self.assertTrue(rows['dedicated'].str.startswith(
+            'not measured (no vLLM environment').all())
+
+    def test_vllm_python_next_to_executable(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, 'vllm')
+            self.assertIsNone(d2l._vllm_python(exe))  # no python beside it
+            open(os.path.join(tmp, 'python'), 'w').close()
+            self.assertEqual(d2l._vllm_python(exe),
+                             os.path.join(tmp, 'python'))
+            with mock.patch.dict(os.environ, {'D2L_VLLM': exe}):
+                self.assertEqual(d2l._vllm_python(),
+                                 os.path.join(tmp, 'python'))
+
+    def test_dedicated_subprocess_protocol(self):
+        """The spec each engine gets, the row of a run that succeeds, and
+        the row of one that fails (subprocess mocked)."""
+        import json
+        import subprocess
+        import tempfile
+        specs, envs = [], []
+
+        def run(cmd, env, **kwargs):
+            with open(cmd[2]) as f:
+                specs.append(json.load(f))
+            envs.append(env)
+            if specs[-1]['model'].endswith('1.7B'):
+                return subprocess.CompletedProcess(cmd, 1, '', 'boom')
+            with open(cmd[3], 'w') as f:
+                json.dump(dict(ms=4.0, q1=3.9, q3=4.1, vllm='0.33.0'), f)
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        meta = mock.Mock()
+        meta.token_emb.weight.shape = (151_936, 8)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(d2l, '_rerun_dir', return_value=tmp), \
+                mock.patch.object(d2l, '_vllm_python',
+                                  return_value='/x/python'), \
+                mock.patch.object(d2l, '_decode_config',
+                                  return_value=(1, 1, 1, meta)), \
+                mock.patch.object(torch.cuda, 'mem_get_info',
+                                  return_value=(20 * 2**30, 24 * 2**30)), \
+                mock.patch('subprocess.run', side_effect=run), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rows = d2l._dedicated_rows(['Qwen/Qwen3-0.6B',
+                                        'Qwen/Qwen3-1.7B'], 1024, 128)
+            self.assertEqual(os.listdir(tmp), [])  # the folder is gone
+        self.assertEqual(specs[0]['revision'],
+                         d2l.HF_REVISIONS['Qwen/Qwen3-0.6B'])
+        self.assertEqual((specs[0]['ctx'], specs[0]['new_tokens'],
+                          specs[0]['vocab']), (1024, 128, 151_936))
+        self.assertLessEqual(specs[0]['memory'], 0.85)
+        self.assertEqual(envs[0]['HF_HUB_OFFLINE'], '1')
+        self.assertNotIn('PYTHONPATH', envs[0])
+        self.assertEqual(float(rows['dedicated_ms'][0]), 4.0)
+        self.assertEqual(rows['dedicated'][0], 'vLLM 0.33.0')
+        self.assertTrue(math.isnan(rows['dedicated_ms'][1]))
+        self.assertEqual(rows['dedicated'][1], 'not measured (vLLM exited 1)')
+        self.assertIn('boom', err.getvalue())
+
+    def test_vllm_driver_compiles(self):
+        src = d2l._vllm_decode_script()
+        compile(src, 'vllm_decode.py', 'exec')
+        self.assertTrue(src.startswith('import json\n'))
+        self.assertIn('skip_tokenizer_init=True', src)
+        self.assertIn('enable_prefix_caching=False', src)
+
+    def test_no_replaced_key_read(self):
+        """F50: the page reads lm-decode-rates-v2; v1 occurs only in its
+        registration (gone once v2 is registered: then nowhere)."""
+        old = 'lm-decode-rates-v1'
+        self.assertEqual(d2l.PRETRAIN_ARTIFACTS['decode-rates'][0],
+                         'lm-decode-rates-v2')
+        self.assertNotIn(old, ''.join(page_cells().values()))
+        with open(d2l.__file__) as f:
+            lib = f.read()
+        self.assertIn(lib.count(old), (0, 2))
+        if old in d2l.DATA_HUB:
+            self.assertIn(f"d2l.DATA_HUB['{old}'] = (\n    "
+                          f"d2l.LM_DATA_URL + '{old}.json.gz',", lib)
 
 
 class LadderTest(unittest.TestCase):
@@ -501,7 +781,7 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(call['ctx'], 1024)
         self.assertIn('NEW_TOKENS = 128', cells['budgets-decode-rates'])
         self.assertIn("d2l.decode_rates(MODELS, batches=(1, 8, 32, 128), "
-                      "ctx=CTX,\n                         "
+                      "ctx=CTX,\n                       "
                       "new_tokens=NEW_TOKENS)", cells['budgets-decode-rates'])
         self.assertEqual(call['batches'], (1, 8, 32, 128))
         self.assertEqual(call['new_tokens'], 128)
@@ -545,6 +825,10 @@ class PageTest(unittest.TestCase):
                       outs['budgets-plateau'])
         self.assertIn('roofline × 1 (rates pending)',
                       outs['budgets-measured-optimum'])
+        anatomy = outs[ANATOMY].splitlines()  # spec cell 8b: 12 lines
+        self.assertEqual(len(anatomy), 12)
+        self.assertTrue(all(len(line) <= 80 for line in anatomy))
+        self.assertEqual(ns['BW_ACH'], ns['BW'])  # the datasheet's pending
 
     def test_ill_identified_ladder_time(self):
         """A ladder like the smoke run's (exponents poorly pinned, so the

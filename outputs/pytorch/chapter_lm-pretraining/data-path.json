@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:ce43b945b1d38ed68840cb7abe16b7e7310a517911a5453f298f6ebdb70844db",
+    "d2l_lib_fingerprint": "sha256:702f55468e1cfb126744e37b3e84da07c495b00e57cade337a48866a232a77f2",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -106,7 +106,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-window-cuts-1.svg",
           "bytes": 29390,
-          "sha256": "sha256:f6fb599ad8dda41fb6af3cc139d261248817de37a75243254fe70ef83e45fbf2"
+          "sha256": "sha256:59e4b2c4aa46e724b153feb3f958e275c3fa6f2b002f02f1314801cf26cb6b28"
         }
       ]
     },
@@ -154,12 +154,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "resume at 37: 50 of 50 batches identical\n"
-        },
-        {
-          "type": "stream",
-          "name": "stdout",
-          "text": "world sizes 1, 2, 4: same 640 windows at 10 steps\nskip=(3,): logical step 3 = physical step 4\nlayout check: ValueError: seq_len 1024 != 2048\n"
+          "text": "resume at 37: 50 of 50 batches identical\nworld sizes 1, 2, 4: same 640 windows at 10 steps\nskip=(3,): logical step 3 = physical step 4\nlayout check: ValueError: seq_len 1024 != 2048\n"
         }
       ]
     },
@@ -188,7 +183,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-throughput-1.svg",
           "bytes": 31278,
-          "sha256": "sha256:abfc3ac9e0179d6a9948a337390a3105e2fcbb4e48e0072e6e10eacd32209e05"
+          "sha256": "sha256:2bcbfb4a31158801514ca088fac00f4f35a7db23e2354e2e85a02995a2232627"
         }
       ]
     },
@@ -199,7 +194,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "stream: 1.2 ms per batch (64 × 1,024 tokens)\nt1 training step (NVIDIA GeForce RTX 4090): 379 ms; data wait 0.3% of a step\n"
+          "text": "stream: 1.7 ms per batch (64 × 1,024 tokens)\nt1 training step (NVIDIA GeForce RTX 4090): 379 ms; data wait 0.5% of a step\n"
         }
       ]
     },
@@ -228,7 +223,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-leak-1.svg",
           "bytes": 25254,
-          "sha256": "sha256:9a9dfbdd720174d4a75ec54cda806d4dd1d7f98592a83ac713126eaebac772dd"
+          "sha256": "sha256:04e25fdd36c544d91895a538c94e0e84b99a45163216eca3c7038427a6dce761"
         }
       ]
     }

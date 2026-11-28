@@ -36179,12 +36179,9 @@ d2l.DATA_HUB['lm-hw-buildbox-workloads-v1'] = (
 d2l.DATA_HUB['lm-hw-buildbox-moe-v1'] = (
     d2l.LM_DATA_URL + 'lm-hw-buildbox-moe-v1.tar',
     '588f52bbf8b2f4037295831bde65b63de33dfd88')
-# TODO(F8, option ii): the InferenceX snapshot (DeepSeek-R1-0528) is packed
-# but not uploaded yet. Once it is, uncomment the entry below; the page then
-# ranks against it (until then it prints predictions only).
-# d2l.DATA_HUB['lm-hw-inferencex-snapshot-v1'] = (
-#     d2l.LM_DATA_URL + 'lm-hw-inferencex-snapshot-v1.tar',
-#     '8b893899d71c186285a782f2f43a6a9eb68c7873')
+d2l.DATA_HUB['lm-hw-inferencex-snapshot-v1'] = (  # DeepSeek-R1-0528, F8 (ii)
+    d2l.LM_DATA_URL + 'lm-hw-inferencex-snapshot-v1.tar',
+    '8b893899d71c186285a782f2f43a6a9eb68c7873')
 
 d2l.HW_JOBS['box-workloads'] = (
     'regen_workloads', lambda: dict(config='box'))

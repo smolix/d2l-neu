@@ -2734,6 +2734,29 @@ class TestInferenceX(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no spec_decoding'):
             self._snap(self.DSR1.replace(',none,', ',,', 1))
 
+    def test_registered_snapshot(self):
+        """The committed snapshot (run 2 review L6): DeepSeek-R1-0528 at
+        8192/1024, H200 (TensorRT-LLM, concurrency 16) and MI355X (ATOM,
+        concurrency 32) selected near 45 tokens/s per user; the ranks agree."""
+        if not d2l.hw_registered('hw-inferencex-snapshot'):
+            self.skipTest('the InferenceX snapshot is not registered')
+        snap = d2l.inferencex_snapshot()
+        self.assertTrue(snap)
+        self.assertEqual(snap.model, 'DeepSeek-R1-0528')
+        self.assertEqual(snap.context, 8192 + 1024 // 2)
+        t = snap.table.set_index('chip')
+        self.assertEqual(sorted(t.index), ['H200 SXM', 'MI355X'])
+        self.assertEqual((t.framework['H200 SXM'], int(t.conc['H200 SXM'])),
+                         ('trt', 16))
+        self.assertEqual((t.framework['MI355X'], int(t.conc['MI355X'])),
+                         ('atom', 32))
+        self.assertFalse(t.dp_attention.any())
+        lines, r = lines_of(self, d2l.rank_against, snap, committed_specs())
+        self.assertEqual(r.ix_rank.dropna().to_dict(), {'H200 SXM': 2,
+                                                         'MI355X': 1})
+        self.assertEqual((r['rank']['MI355X'], r['rank']['H200 SXM']), (1, 2))
+        self.assertLessEqual(max(map(len, lines)), 79)
+
     def test_tps_at(self):
         m = d2l.ServingModel(d2l.HW_SHAPES['dense-70b'],
                              committed_specs().loc['H100 SXM'], dtype_bytes=1,

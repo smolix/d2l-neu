@@ -795,8 +795,8 @@ for label, (b, context) in points.items():
 datasheet rows: H100, H200, B200, MI355X, the RTX 4090, and the Groq LPU
 with the chip count that holds the weights (sec_lm_accelerator_design's
 sram_chips_needed). The public reference is SemiAnalysis's InferenceX
-(Apache-2.0, snapshot with attribution and upstream commit), a dense
-70B-class model at its own precision and tensor-parallel degree, per GPU
+(Apache-2.0, snapshot with attribution and upstream commit), DeepSeek-R1-0528
+at its own precision and tensor-parallel degree, per GPU
 at one interactivity point; the comparison is a ranking, not a number
 (claim W6; chips absent from the snapshot are predicted, not ranked). The
 Groq row is a bandwidth bound only: the table has no FLOP/s figure for it
@@ -805,8 +805,9 @@ and the model has no inter-chip hops, so its number stays out of the prose
 
 <!-- Placeholder (prose): each chip at its own precision and TP from the snapshot, shown in a precision column; ServingModel models bf16, fp16 and fp8 weights and KV only, so a 4-bit row raises (ruling D3's 4-bit path is built only once a snapshot has such a row; none is committed) (fix F7). -->
 
-<!-- Placeholder (prose): claim W6, F8 option (ii) (coordinator's choice,
-2026-11-28). The InferenceX snapshot is DeepSeek-R1-0528 from InferenceX's
+<!-- Placeholder (prose): claim W6, F8 option (ii) (author ruling 2026-11-28:
+build a snapshot from another model and pick the cleaner of (ii) and (iii);
+the pass picked (ii)). The InferenceX snapshot is DeepSeek-R1-0528 from InferenceX's
 official sweeps: sweep runs on pull requests that the main-branch "Merge
 Ingest" workflow ingested, i.e. results InferenceX publishes. FP8 weights
 and FP8 KV cache, no speculative decoding (MTP rows are dropped), ISL/OSL
@@ -814,8 +815,10 @@ and FP8 KV cache, no speculative decoding (MTP rows are dropped), ISL/OSL
 MI355X (ATOM and SGLang) only: there is no H100 run, B200 has FP4 runs
 only (refused), and the H200 SGLang run is left out because its recipe
 states no KV precision. So W6 compares one pair of chips, and the text must
-say so. Selection rule: the interactivity point is the median tokens/s per
-user over the rows (about 44), the context ISL + OSL / 2 (8,704); per chip,
+say so. Rows with data-parallel attention are not compared (every chip then holds
+all attention weights, which ServingModel does not model). Selection rule:
+the interactivity point is the median tokens/s per user over the rows of
+the table's chips (about 45), the context ISL + OSL / 2 (8,704); per chip,
 the row with the most output tokens/s per GPU among the rows within 0.9 of
 that point; the datasheet prediction at the same point is ranked against
 it. Option (ii) was chosen over (iii), tencent Hy3-FP8 (H100, H200, B200,
@@ -823,9 +826,15 @@ B300), because Hy3's rows come from end-to-end test runs on unmerged
 branches that InferenceX never ingested or published. ServingModel gained
 what DeepSeek-R1 needs: MLA (576 cached values per token and layer, held
 on each of the tensor-parallel chips), a shared expert and dense first
-layers (671.0B parameters, 37.6B active). Until the snapshot is uploaded
-and registered, the cell prints predictions only, as below; the text makes
-no ranking claim before then. -->
+layers (671.0B parameters, 37.6B active). Measured (registered 2026-11-28):
+MI355X 166 against H200 85 output tokens/s per GPU, predicted 1,744 and 514:
+the order agrees (1 of 1 pairs), an order the datasheet already decides
+(MI355X leads in bandwidth, capacity and FP8 compute), so it validates no
+part of the model; the predictions are 6x and 11x the measured rates, since
+the prediction takes the largest batch that still meets the per-user rate
+while InferenceX measured at concurrency 16 and 32 (at those concurrencies
+the roofline's per-user rate is about 2.7x and 2.9x the measured one on
+both chips). The text claims the ranking only. -->
 
 ```{.python .input #workload-hardware-other-chips}
 %%tab pytorch

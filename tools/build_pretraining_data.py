@@ -17,7 +17,10 @@ sec_lm_long_context (21.5).
     </think>), 'capped' (closed, but the assistant turn holds at least
     TRACES['near_cap'] tokens, where answers start being cut) or
     'complete'; TRACES['endings'] names the endings the training and
-    held-out selections keep (all three: the dataset as published). Its id is the sha1 of its
+    held-out selections keep: 'complete' only (author ruling 2026-11-28: a
+    truncated trace teaches a reply that never closes its thinking block,
+    which would confound 21.4's GSM8K result with a format effect). Its id
+    is the sha1 of its
     ChatML text (d2l.chatml); its
     question id the sha1 of the user turn after NFKC, lower case and one
     space per whitespace run. Exact duplicates keep one copy.
@@ -63,8 +66,8 @@ Stages:
                    ..."), training documents in id order to 12M tokens and
                    held-out ones to 2.2M, plus the unchanged replay slice:
                    data/lm/cpt-t1-traces-v1/{traces,val_domain,replay}/ and
-                   the upload tars data/lm/rerun/lm-traces-12m-v1.tar and
-                   lm-traces-val-v1.tar (sha1 and size printed for
+                   the upload tars data/lm/rerun/lm-traces-12m-v2.tar and
+                   lm-traces-val-v2.tar (sha1 and size printed for
                    DATA_HUB); the replay tar must equal the hosted
                    lm-fwedu-replay-12m-v1. Reads split.json (computes it
                    when missing).
@@ -141,18 +144,18 @@ TRACES = dict(  # 21.4's reasoning-trace corpus (tokens include each EOS)
     seq_len=2048, steps=305, batch=128,  # the arms: 305 x 128 windows
     heldout=500,  # held-out conversations, one per question
     near_cap=15_500,  # assistant tokens from which closed answers get cut
-    endings=('complete', 'capped', 'open'),  # the endings selected (a
-    # complete-only selection reads ids up to 3d0c...: prefetch '5')
+    endings=('complete',),  # the endings selected: complete traces only
+    # (author ruling 2026-11-28; the selection reads ids up to 3d0c...)
     val=2_200_000,  # val_domain: whole held-out conversations, id order
     gram=50, max_overlap=0.20, overlap_target=0.02,  # held-out vs train
     contam=13,  # word n-grams shared with GSM8K test or MATH-500
     t1_train=12_000_000, t1_val=2_200_000,  # R2 tokens (T1)
     t1_seq_len=1024, t1_steps=183, t1_batch=64,  # the T1 arms' windows
     replay_t1=12_000_000, replay_t2=24_000_000,
-    prefetch='2',  # texts kept by the scan for ids below this (1/8)
+    prefetch='5',  # texts kept by the scan for ids below this (5/16)
     workers=6)
-TRACE_UPLOADS = {'traces': 'lm-traces-12m-v1',
-                 'val_domain': 'lm-traces-val-v1'}
+TRACE_UPLOADS = {'traces': 'lm-traces-12m-v2',
+                 'val_domain': 'lm-traces-val-v2'}
 REPLAY_T1 = 'lm-fwedu-replay-12m-v1'  # hosted; rebuilt byte-equal
 LC = {  # 21.5: the long half's two parts, their token targets, the windows
     'pg19': 50_000_000, 'pes2o': 10_000_000, 'min_paper': 8_192,

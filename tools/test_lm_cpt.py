@@ -2128,13 +2128,17 @@ class PageCellsTest(unittest.TestCase):
         names none; v1's cloze scores are read only by the SmolLM3
         regeneration (_smollm3_point), never on the page's path."""
         old = {'lm-cpt-qwen-manifest-v1', 'lm-cpt-qwen-manifest-v2',
+               'lm-cpt-qwen-manifest-v3', 'lm-traces-12m-v1',
+               'lm-traces-val-v1', 'lm-cpt-t1-v2',
                'lm-pes2o-12m-v1', 'lm-pes2o-val-v1', 'lm-cpt-runs-v1',
                'lm-cpt-t1-v1', 'lm-smollm3-trajectory-v1'}
         keys = {v[0] for v in d2l.PRETRAIN_ARTIFACTS.values()}
         self.assertFalse(old & keys)
         for name, new in (('cpt-runs', 'lm-cpt-runs-v2'),
-                          ('cpt-t1', 'lm-cpt-t1-v2'),
-                          ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v3'),
+                          ('cpt-t1', 'lm-cpt-t1-v3'),
+                          ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v4'),
+                          ('cpt-traces-12m', 'lm-traces-12m-v2'),
+                          ('cpt-traces-val', 'lm-traces-val-v2'),
                           ('smollm3-trajectory',
                            'lm-smollm3-trajectory-v2')):
             self.assertEqual(d2l.PRETRAIN_ARTIFACTS[name][0], new)
@@ -2318,7 +2322,8 @@ class TracesCorpusTest(unittest.TestCase):
         sel = self.select(docs)
         targets = dict(builder.TRACES, train=600, heldout=4, val=150,
                        seq_len=4, batch=2, steps=1, gram=8,
-                       overlap_target=0.5)
+                       overlap_target=0.5,
+                       endings=tuple(builder.ENDINGS))  # as selected here
         split = builder.split_record(d2l, docs, sel, dups, targets,
                                      words_ending(70))
         self.assertEqual(split['counts']['documents'], 29)
@@ -2375,6 +2380,8 @@ class TracesCorpusTest(unittest.TestCase):
         ending = words_ending(70)
         kinds = {ending(d, None) for d in docs}
         self.assertEqual(kinds, set(builder.ENDINGS))
+        # the corpus keeps complete traces only (author ruling 2026-11-28)
+        self.assertEqual(builder.TRACES['endings'], ('complete',))
         sel = self.select(docs, train_tokens=300, n_heldout=2,
                           keep=lambda r, i: ending(r, i) == 'complete')
         kept = [r for r, _ in sel['train'] + sel['heldout']]
@@ -2417,7 +2424,8 @@ class TracesCorpusTest(unittest.TestCase):
             self.assertIsNone(sel)
             with card('cc-by-nc-4.0'), self.assertRaises(SystemExit):
                 builder.traces_split(d2l, None, root)
-            write(targets=dict(targets, endings=['complete']))
+            other = [e for e in builder.ENDINGS if e != 'complete']
+            write(targets=dict(targets, endings=other))  # other endings
             with card(licence), self.assertRaises(SystemExit):
                 builder.traces_split(d2l, None, root)
 

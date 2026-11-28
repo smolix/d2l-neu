@@ -1927,9 +1927,9 @@ def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
     shown when not empty."""
     cols = ['format', 'tflops', 'ms', 'mad', 'peak', 'fraction']
     dev = torch.device(device)
-    cap = (torch.cuda.get_device_capability(dev) if dev.type == 'cuda'
-           else None)
-    gpu = _gpu_short(d2l.device_name(dev))
+    cuda = dev.type == 'cuda' and torch.cuda.is_available()
+    cap = torch.cuda.get_device_capability(dev) if cuda else None
+    gpu = _gpu_short(d2l.device_name(dev)) if cuda else 'no CUDA GPU'
     if cap not in d2l._FP4_CAPABILITIES:
         where = gpu + (' (sm_{}{})'.format(*cap) if cap else '')
         print(f'{where}: no FP4 tensor cores, no 4-bit rate to measure')
@@ -1948,7 +1948,8 @@ def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
         scale = _HW_FP4_FORMATS[f]
         why = d2l._fp4_why_not(dev, scale)
         if why is not None:  # chapter 21's one-line reason
-            print(f'{f.upper()}: simulated here ({why})'[:80])
+            head = f'{f.upper()}: simulated here ('
+            print(head + why[:80 - len(head) - 1] + ')')
             continue
         block = d2l._FP4_HW[scale][1]
         g = torch.Generator(device=dev).manual_seed(0)
@@ -1965,6 +1966,8 @@ def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
                          fraction=tflops / peak))
         del A, B, a, b
     df = pd.DataFrame(rows, columns=cols)
+    df.attrs.update(gpu=d2l.device_name(dev), mem_bytes=torch.cuda.
+                    get_device_properties(dev).total_memory)
     if len(df):
         print(f'{gpu}: FP4 tensor cores, a live rate (n = {n})')
         show_table(df.assign(fraction=[f'{x:.0%}' if x == x else ''

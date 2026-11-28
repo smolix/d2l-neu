@@ -66,12 +66,6 @@ if [ -n "${CUDA_VISIBLE_DEVICES:-}" ] && [ "$CUDA_VISIBLE_DEVICES" != "$GPU" ] \
    && [ "$CUDA_VISIBLE_DEVICES" != "$UUID" ]; then
   echo "$(ts) CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES is not GPU $GPU: refused" >&2; exit 2
 fi
-APPS=$("$SMI" --query-compute-apps=gpu_uuid,pid --format=csv,noheader 2>/dev/null) \
-  || { echo "$(ts) cannot list the compute processes: refused" >&2; exit 3; }
-BUSY=$(printf '%s\n' "$APPS" | grep -c "^$UUID")
-if [ "$BUSY" != 0 ]; then
-  echo "$(ts) $BUSY compute process(es) on GPU $GPU ($UUID): refused" >&2; exit 3
-fi
 CAPS=$("$PY" - "$CONFIG" <<'EOF'
 import sys
 from d2l import torch as d2l
@@ -101,6 +95,13 @@ on_signal() {
   if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null; wait "$child"; fi
   exit 143
 }
+# the busy check last, right before the traps and the first reset
+APPS=$("$SMI" --query-compute-apps=gpu_uuid,pid --format=csv,noheader 2>/dev/null) \
+  || { echo "$(ts) cannot list the compute processes: refused" >&2; exit 3; }
+BUSY=$(printf '%s\n' "$APPS" | grep -c "^$UUID")
+if [ "$BUSY" != 0 ]; then
+  echo "$(ts) $BUSY compute process(es) on GPU $GPU ($UUID): refused" >&2; exit 3
+fi
 trap on_exit EXIT
 trap on_signal INT TERM HUP
 [ -z "$DEFAULT_PL" ] || reset  # a cap left behind by a killed job

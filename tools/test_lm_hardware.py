@@ -1108,6 +1108,7 @@ class TestFp4Cell(unittest.TestCase):
                 pass
             def manual_seed(self, s):
                 return self
+        calls['dims'], calls['product'], data = [], [], {}
         def operand(q, x, block, scale, tiles=False):
             calls['operand'].append((tuple(q.shape), block, scale))
             return q, torch.ones(1), torch.ones(())
@@ -1115,29 +1116,39 @@ class TestFp4Cell(unittest.TestCase):
             calls['mm'].append((tuple(a.shape), tuple(b.shape)))
             return a @ b
         def timer(fn, repeats=20, graph=True, **k):
-            calls['time'] += 1
-            fn()
+            calls['time'] += 1  # both operands are built before it
+            self.assertEqual(len(calls['operand']), 2 * calls['time'])
+            calls['product'].append(fn())
             return np.full(repeats, 2.0)
+        gen, real_randn = torch.Generator().manual_seed(1), torch.randn
+        def randn(*s, device=None, generator=None):
+            x = real_randn(*s, generator=gen)
+            data.setdefault(len(calls['operand']), []).append(x)
+            return x
+        def quant(x, block, scale, dim=-1):
+            calls['dims'].append(dim)
+            return x
         why = why or {}
         props = mock.Mock(total_memory=mem)
         with contextlib.ExitStack() as st:
             for target, attr, value in [
                     (torch.cuda, 'get_device_capability', lambda d=None: cap),
+                    (torch.cuda, 'is_available', lambda: True),
                     (torch.cuda, 'get_device_properties', lambda d=None: props),
                     (torch, 'Generator', Gen),
-                    (torch, 'randn', lambda *s, device=None, generator=None:
-                     torch.ones(*s)),
+                    (torch, 'randn', randn),
                     (d2l, 'device_name', lambda d=None: name),
                     (d2l, '_fp4_why_not', lambda d, s: why.get(s)),
                     (d2l, '_fp4_operand', operand),
                     (d2l, '_fp4_scaled_mm', scaled_mm),
-                    (d2l, 'fake_quant_fp4', lambda x, *a, **k: x),
+                    (d2l, 'fake_quant_fp4', quant),
                     (d2l, '_hw_time', timer)]:
                 st.enter_context(mock.patch.object(target, attr, value))
             st.enter_context(specs_patch())
             buf = st.enter_context(quiet())
             df = d2l.hw_fp4_matmul(n=64, formats=('nvfp4', 'mxfp4'))
         lines = buf.getvalue().splitlines()
+        calls['inputs'] = data
         self.assertLessEqual(max(map(len, lines)), 80)
         return df, lines, calls
 
@@ -1163,6 +1174,10 @@ class TestFp4Cell(unittest.TestCase):
                              [(16, 'e4m3'), (16, 'e4m3'), (32, 'pow2'),
                               (32, 'pow2')])
             self.assertEqual(calls['mm'][0], ((64, 64), (64, 64)))
+            # the timed product is A @ B (B quantized along K: dim 0)
+            A, B = calls['inputs'][0]
+            torch.testing.assert_close(calls['product'][0], A @ B)
+            self.assertEqual(calls['dims'][:2], [-1, 0])
             tflops = 2 * 64 ** 3 / 2.0 / 1e9
             np.testing.assert_allclose(df.tflops, tflops)
             np.testing.assert_allclose(df.peak, 9000.0)  # B200's FP4 figure
@@ -1181,6 +1196,16 @@ class TestFp4Cell(unittest.TestCase):
             (10, 0), why={'e4m3': 'x' * 200, 'pow2': 'y'})
         self.assertEqual(len(df), 0)
         self.assertEqual(calls['time'], 0)
+
+    def test_no_cuda(self):
+        """A host without a usable GPU gets the status lines, no error."""
+        with mock.patch.object(torch.cuda, 'is_available', lambda: False), \
+                quiet() as buf:
+            df = d2l.hw_fp4_matmul(n=64)
+        self.assertEqual(len(df), 0)
+        self.assertEqual(buf.getvalue().splitlines()[0],
+                         'no CUDA GPU: no FP4 tensor cores, no 4-bit rate to '
+                         'measure')
 
     def test_sheet_fp4_row(self):
         specs = committed_specs()
@@ -5119,6 +5144,31 @@ class TestEnergyCost(unittest.TestCase):
             d2l._power_at_default('before')
         self.assertEqual(calls, [])  # nothing to restore
 
+    def test_sweep_checks_the_power_limit(self):
+        """_clock_sweep_compute checks the limit before the default rows and
+        after the caps, with the cap arm only."""
+        events = []
+        smi = mock.Mock(restore=lambda *a: d2l.HWRun([], 0, '', '', 0.0, None))
+        rows = lambda kind, *a, **k: events.append(kind) or []
+        for config, want in (('box', ['before the sweep', 'default', 'caps',
+                                      'after the cap arm']),
+                             ('smoke', ['default']), ('t2', ['default'])):
+            events.clear()
+            with mock.patch.object(d2l, 'hw_smi_card', lambda *a, **k: smi), \
+                    mock.patch.object(d2l, '_sweep_rows', rows), \
+                    mock.patch.object(d2l, 'hw_clock_sweep',
+                                      lambda *a: pd.DataFrame()), \
+                    mock.patch.object(d2l, '_clock_edge', lambda *a: None), \
+                    mock.patch.object(d2l, '_cap_sweep', lambda *a: events.append(
+                        'caps') or []), \
+                    mock.patch.object(d2l, '_power_at_default', lambda when,
+                                      **k: events.append(when)), \
+                    mock.patch.object(d2l, '_power_limits', dict), \
+                    mock.patch.object(d2l, '_hw_frame',
+                                      lambda r: pd.DataFrame(r)):
+                d2l._clock_sweep_compute(d2l._HW_CLOCK_CONFIGS[config])
+            self.assertEqual(events, want, config)
+
     def test_decode_slopes_and_display(self):
         e = decode_frame()
         s = d2l.decode_slopes(e[e.L == 512], 20)
@@ -5651,7 +5701,7 @@ with mock.patch.object(d2l, 'hw_run', run), \\
                 f.write('#!/bin/bash\ncase "$*" in\n'
                         '  *--query-gpu=uuid*) echo GPU-fake ;;\n'
                         '  *power.default_limit*)'
-                        ' echo "${DEFAULT_PL-450.00}" ;;\n'
+                        ' echo "${FAKE_DEFAULT_PL-450.00}" ;;\n'
                         '  *--query-compute-apps*)'
                         ' cat "$BUSY" 2>/dev/null; true ;;\n'
                         '  *) echo "smi $*" ;;\nesac\n')
@@ -5688,7 +5738,7 @@ with mock.patch.object(d2l, 'hw_run', run), \\
             self.assertIn(pl, r.stdout[r.stdout.index('job: tools'):])
             self.assertIn('smi -q -d POWER -i GPU-fake', r.stdout)
             r = subprocess.run(['bash', wrapper, '0'], text=True,
-                               env=dict(env, DEFAULT_PL=''),
+                               env=dict(env, FAKE_DEFAULT_PL=''),
                                capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 2)  # no way back: refused
             self.assertIn('default power limit unknown', r.stderr)
@@ -5699,6 +5749,7 @@ with mock.patch.object(d2l, 'hw_run', run), \\
                                capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 3)
             self.assertNotIn('job:', r.stdout)
+            self.assertNotIn('+ sudo', r.stdout)  # a busy card: untouched
             os.remove(env['BUSY'])
             proc = subprocess.Popen(['bash', wrapper, '0'],
                                     env=dict(env, LOOP='1'), text=True,

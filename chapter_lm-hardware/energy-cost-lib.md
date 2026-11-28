@@ -919,15 +919,24 @@ def _cap_sweep(caps, workloads, seconds=10):
     return rows
 
 #@save
-def _power_at_default(when):
+def _power_at_default(when, strict=True):
     """Make sure visible GPU 0 runs at its default power limit (the cap
     arm, before the default rows and after the caps): restore it if not,
     then raise unless the limit reads the default. Returns the default
-    (W)."""
-    lim = _hw_gpu_limits()
-    default = lim.get('power_default_limit')
-    if not default:
-        raise RuntimeError(f'{when}: the default power limit is unknown')
+    (W). Not strict (after the caps, whose finally already reset the
+    card): a limit that cannot be read, three tries, is reported, not
+    raised, so a failed query does not discard the measured rows."""
+    for _ in range(3 if not strict else 1):
+        lim = _hw_gpu_limits()
+        default = lim.get('power_default_limit')
+        if default and lim.get('power_limit') is not None:
+            break
+        time.sleep(1)
+    if not default or (not strict and lim.get('power_limit') is None):
+        if strict:
+            raise RuntimeError(f'{when}: the default power limit is unknown')
+        print(f'{when}: the power limit could not be read')
+        return None
     default = float(default)
     at = lambda l: l.get('power_limit') is not None and math.fabs(
         float(l['power_limit']) - default) < 0.5
@@ -1671,7 +1680,7 @@ def _clock_sweep_compute(cfg):
         rows += d2l.hw_clock_sweep(edge, work).to_dict('records')
     if cfg['caps']:
         rows += _cap_sweep(cfg['caps'], work)
-        _power_at_default('after the cap arm')
+        _power_at_default('after the cap arm', strict=False)
     df = _hw_frame(rows)
     df.attrs.update(edge=bool(edge), field='power.draw (NVML, 1 s average)',
                     hz=_HW_POWER['hz'], **_power_limits(),

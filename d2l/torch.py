@@ -36012,9 +36012,9 @@ def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
     Defined in :numref:`sec_lm_accelerator_design`"""
     cols = ['format', 'tflops', 'ms', 'mad', 'peak', 'fraction']
     dev = torch.device(device)
-    cap = (torch.cuda.get_device_capability(dev) if dev.type == 'cuda'
-           else None)
-    gpu = _gpu_short(d2l.device_name(dev))
+    cuda = dev.type == 'cuda' and torch.cuda.is_available()
+    cap = torch.cuda.get_device_capability(dev) if cuda else None
+    gpu = _gpu_short(d2l.device_name(dev)) if cuda else 'no CUDA GPU'
     if cap not in d2l._FP4_CAPABILITIES:
         where = gpu + (' (sm_{}{})'.format(*cap) if cap else '')
         print(f'{where}: no FP4 tensor cores, no 4-bit rate to measure')
@@ -36033,7 +36033,8 @@ def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
         scale = _HW_FP4_FORMATS[f]
         why = d2l._fp4_why_not(dev, scale)
         if why is not None:  # chapter 21's one-line reason
-            print(f'{f.upper()}: simulated here ({why})'[:80])
+            head = f'{f.upper()}: simulated here ('
+            print(head + why[:80 - len(head) - 1] + ')')
             continue
         block = d2l._FP4_HW[scale][1]
         g = torch.Generator(device=dev).manual_seed(0)
@@ -36050,6 +36051,8 @@ def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
                          fraction=tflops / peak))
         del A, B, a, b
     df = pd.DataFrame(rows, columns=cols)
+    df.attrs.update(gpu=d2l.device_name(dev), mem_bytes=torch.cuda.
+                    get_device_properties(dev).total_memory)
     if len(df):
         print(f'{gpu}: FP4 tensor cores, a live rate (n = {n})')
         show_table(df.assign(fraction=[f'{x:.0%}' if x == x else ''
@@ -43644,17 +43647,26 @@ def _cap_sweep(caps, workloads, seconds=10):
         smi.reset()
     return rows
 
-def _power_at_default(when):
+def _power_at_default(when, strict=True):
     """Make sure visible GPU 0 runs at its default power limit (the cap
     arm, before the default rows and after the caps): restore it if not,
     then raise unless the limit reads the default. Returns the default
-    (W).
+    (W). Not strict (after the caps, whose finally already reset the
+    card): a limit that cannot be read, three tries, is reported, not
+    raised, so a failed query does not discard the measured rows.
 
     Defined in :numref:`sec_lm_energy_cost`"""
-    lim = _hw_gpu_limits()
-    default = lim.get('power_default_limit')
-    if not default:
-        raise RuntimeError(f'{when}: the default power limit is unknown')
+    for _ in range(3 if not strict else 1):
+        lim = _hw_gpu_limits()
+        default = lim.get('power_default_limit')
+        if default and lim.get('power_limit') is not None:
+            break
+        time.sleep(1)
+    if not default or (not strict and lim.get('power_limit') is None):
+        if strict:
+            raise RuntimeError(f'{when}: the default power limit is unknown')
+        print(f'{when}: the power limit could not be read')
+        return None
     default = float(default)
     at = lambda l: l.get('power_limit') is not None and math.fabs(
         float(l['power_limit']) - default) < 0.5
@@ -44358,7 +44370,7 @@ def _clock_sweep_compute(cfg):
         rows += d2l.hw_clock_sweep(edge, work).to_dict('records')
     if cfg['caps']:
         rows += _cap_sweep(cfg['caps'], work)
-        _power_at_default('after the cap arm')
+        _power_at_default('after the cap arm', strict=False)
     df = _hw_frame(rows)
     df.attrs.update(edge=bool(edge), field='power.draw (NVML, 1 s average)',
                     hz=_HW_POWER['hz'], **_power_limits(),

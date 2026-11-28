@@ -45,14 +45,17 @@ library preamble inside its functions (`transformers`, `huggingface_hub`,
 The hosted inputs (d2l-data R2): the summary of the Qwen-tokenized T2
 data (the shards themselves are rebuilt by
 `tools/build_pretraining_data.py --stage cpt-qwen-traces`, never hosted)
-and the R2-tokenized T1 slices. The reasoning-trace corpus
-(`lm-cpt-qwen-manifest-v3`, `lm-traces-12m-v1`, `lm-traces-val-v1`,
-uploaded 2026-11-27; manifest-v3 replaced v2, the same shards with the
-per-ending counts and the build's targets added) replaced the peS2o one (`lm-cpt-qwen-manifest-v1`,
+and the R2-tokenized T1 slices. The reasoning-trace corpus keeps complete
+traces only (`lm-cpt-qwen-manifest-v4`, `lm-traces-12m-v2`,
+`lm-traces-val-v2`, uploaded 2026-11-28: the author ruled out the traces
+cut at the dataset's generation cap, which never close their thinking
+block; they replaced manifest-v3 and the v1 tars of 2026-11-27, which kept
+every ending) and replaced the peS2o one (`lm-cpt-qwen-manifest-v1`,
 `lm-pes2o-12m-v1`, `lm-pes2o-val-v1`, uploaded 2026-11-25), which no page
 reads any more (the builder's check compares the rebuilt replay and general
 validation shards with manifest-v1's layout hashes); the keys stay until
-the trace-corpus results (`lm-cpt-runs-v2`, `lm-cpt-t1-v2`) are
+the trace-corpus results (`lm-cpt-runs-v2`, `lm-cpt-t1-v3`; `lm-cpt-t1-v2`
+trained on the all-endings tars) are
 registered, then their registrations go and the pruning tool lists them.
 `lm-fwedu-replay-12m-v1` serves both, and 21.5's T1 replay.
 
@@ -80,24 +83,24 @@ d2l.DATA_HUB['lm-cpt-runs-v1'] = (
 d2l.DATA_HUB['lm-cpt-t1-v1'] = (
     d2l.LM_DATA_URL + 'lm-cpt-t1-v1.json.gz',
     'ecc9890d0bac23b3548c8f2eaf5616f52b5d4e64')
-d2l.DATA_HUB['lm-traces-12m-v1'] = (
-    d2l.LM_DATA_URL + 'lm-traces-12m-v1.tar',
-    '269d73e0166d62c5fcc428c0a1e080be4a87fcd9')
-d2l.DATA_HUB['lm-traces-val-v1'] = (
-    d2l.LM_DATA_URL + 'lm-traces-val-v1.tar',
-    'c14411336f10e91ca619ab71c37e5bb2d7d07540')
-d2l.DATA_HUB['lm-cpt-qwen-manifest-v3'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v3.json.gz',
-    '2c0d67094de0309473f81bfbae303105d210df4f')
 d2l.DATA_HUB['lm-cpt-t1-v2'] = (
     d2l.LM_DATA_URL + 'lm-cpt-t1-v2.json.gz',
     '51edf294d61d1bf05e5f740936f7fc83e4d11131')
+d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
+    'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
+d2l.DATA_HUB['lm-traces-12m-v2'] = (
+    d2l.LM_DATA_URL + 'lm-traces-12m-v2.tar',
+    '980c2433b6ba8eed19a5c20221c3f1602c5c7272')
+d2l.DATA_HUB['lm-traces-val-v2'] = (
+    d2l.LM_DATA_URL + 'lm-traces-val-v2.tar',
+    'fb99121aa3cc15c9f96012d082f830adb5fdd6fe')
 ```
 
 The section's results. A regeneration run shows a result it has not
 computed yet as pending (with the T1 arms as the stand-in for the Qwen
 arms) instead of failing. The arms' results on the trace corpus are
-`lm-cpt-runs-v2` and `lm-cpt-t1-v2` (their stored configurations name the
+`lm-cpt-runs-v2` and `lm-cpt-t1-v3` (their stored configurations name the
 data they trained on, so a result from another corpus is refused); the
 peS2o runs `lm-cpt-runs-v1` and `lm-cpt-t1-v1` stay registered until
 version 2 is, but no page reads them (a test checks that no artifact name
@@ -110,13 +113,13 @@ registered because version 2 copies its per-item cloze scores.
 %%tab pytorch
 #@save
 d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'] = (
-    'lm-cpt-qwen-manifest-v3', 'json-table')
-d2l.PRETRAIN_ARTIFACTS['cpt-traces-12m'] = ('lm-traces-12m-v1', 'shards')
-d2l.PRETRAIN_ARTIFACTS['cpt-traces-val'] = ('lm-traces-val-v1', 'shards')
+    'lm-cpt-qwen-manifest-v4', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['cpt-traces-12m'] = ('lm-traces-12m-v2', 'shards')
+d2l.PRETRAIN_ARTIFACTS['cpt-traces-val'] = ('lm-traces-val-v2', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-fwedu-replay-12m'] = (
     'lm-fwedu-replay-12m-v1', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-t1'] = (
-    'lm-cpt-t1-v2', 'json-table')
+    'lm-cpt-t1-v3', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['cpt-runs'] = (
     'lm-cpt-runs-v2', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'] = (

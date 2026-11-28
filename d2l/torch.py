@@ -26454,27 +26454,27 @@ d2l.DATA_HUB['lm-cpt-runs-v1'] = (
 d2l.DATA_HUB['lm-cpt-t1-v1'] = (
     d2l.LM_DATA_URL + 'lm-cpt-t1-v1.json.gz',
     'ecc9890d0bac23b3548c8f2eaf5616f52b5d4e64')
-d2l.DATA_HUB['lm-traces-12m-v1'] = (
-    d2l.LM_DATA_URL + 'lm-traces-12m-v1.tar',
-    '269d73e0166d62c5fcc428c0a1e080be4a87fcd9')
-d2l.DATA_HUB['lm-traces-val-v1'] = (
-    d2l.LM_DATA_URL + 'lm-traces-val-v1.tar',
-    'c14411336f10e91ca619ab71c37e5bb2d7d07540')
-d2l.DATA_HUB['lm-cpt-qwen-manifest-v3'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v3.json.gz',
-    '2c0d67094de0309473f81bfbae303105d210df4f')
 d2l.DATA_HUB['lm-cpt-t1-v2'] = (
     d2l.LM_DATA_URL + 'lm-cpt-t1-v2.json.gz',
     '51edf294d61d1bf05e5f740936f7fc83e4d11131')
+d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
+    'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
+d2l.DATA_HUB['lm-traces-12m-v2'] = (
+    d2l.LM_DATA_URL + 'lm-traces-12m-v2.tar',
+    '980c2433b6ba8eed19a5c20221c3f1602c5c7272')
+d2l.DATA_HUB['lm-traces-val-v2'] = (
+    d2l.LM_DATA_URL + 'lm-traces-val-v2.tar',
+    'fb99121aa3cc15c9f96012d082f830adb5fdd6fe')
 
 d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'] = (
-    'lm-cpt-qwen-manifest-v3', 'json-table')
-d2l.PRETRAIN_ARTIFACTS['cpt-traces-12m'] = ('lm-traces-12m-v1', 'shards')
-d2l.PRETRAIN_ARTIFACTS['cpt-traces-val'] = ('lm-traces-val-v1', 'shards')
+    'lm-cpt-qwen-manifest-v4', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['cpt-traces-12m'] = ('lm-traces-12m-v2', 'shards')
+d2l.PRETRAIN_ARTIFACTS['cpt-traces-val'] = ('lm-traces-val-v2', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-fwedu-replay-12m'] = (
     'lm-fwedu-replay-12m-v1', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-t1'] = (
-    'lm-cpt-t1-v2', 'json-table')
+    'lm-cpt-t1-v3', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['cpt-runs'] = (
     'lm-cpt-runs-v2', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'] = (

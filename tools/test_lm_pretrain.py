@@ -1299,6 +1299,12 @@ class MeasurementTest(unittest.TestCase):
         ref = bottom.lines[-1]
         self.assertEqual((list(ref.get_ydata()), ref.get_linestyle()),
                          ([0.1, 0.1], ':'))
+        self.assertEqual(top.get_legend()._loc, 0)  # default 'best'
+        d2l.plt.close('all')
+        d2l.plot_traces(traces, ['loss'], by='variant',
+                        legend=dict(loc='lower right', ncol=2))
+        leg = d2l.plt.gcf().axes[0].get_legend()
+        self.assertEqual((leg._loc, leg._ncols), (4, 2))
         d2l.plt.close('all')
         arms = pd.DataFrame([dict(variant=v, lr=lr, seed=s, loss=3 + lr + s,
                                   max_logit=10 * lr)

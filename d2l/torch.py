@@ -23655,13 +23655,14 @@ def plot_run_log(log, cols, marks=(), figsize=(6, 7)):
     fig.align_ylabels()
 
 def plot_traces(traces, cols, by, logy=(), steps=None, figsize=(5, 4),
-                dashed=(), refs=None):
+                dashed=(), refs=None, legend=None):
     """Stacked panels of per-step traces against step, one line per group
     of the columns by (named by their values): cols as in plot_run_log
     ('loss', 'grad_norm', 'max_logit', 'min_entropy') or any column; logy:
     the columns on a log scale; steps: the (first, last) step shown;
     dashed: the group names drawn dashed (a twin); refs: {column: value}
-    drawn as a dotted black line (a threshold).
+    drawn as a dotted black line (a threshold); legend: keyword arguments
+    of the top panel's legend (e.g. loc, ncol).
 
     Defined in :numref:`sec_lm_reference_model`"""
     d2l.use_svg_display()
@@ -23685,7 +23686,7 @@ def plot_traces(traces, cols, by, logy=(), steps=None, figsize=(5, 4),
             ax.set_yscale('log')
             d2l.set_log_ticks(ax.yaxis)
     if len(traces):
-        axes[0].legend(fontsize=7)
+        axes[0].legend(**{'fontsize': 7, **(legend or {})})
     axes[-1].set_xlabel('step')
     fig.align_ylabels()
 

@@ -31553,7 +31553,9 @@ def _vllm_decode_script():
     graphs on; ms per step as the time of a (1 + new_tokens)-token
     generation less a 1-token one from the same random prompt of ctx
     tokens, over new_tokens; median and quartiles of the repeats after one
-    warm-up. Usage: python <script> <spec.json> <out.json>.
+    warm-up; and the mode the engine core ran in (its CUDA-graph mode and
+    whether async scheduling was on). Usage: python <script> <spec.json>
+    <out.json>.
 
     Defined in :numref:`sec_lm_budgets`"""
     import textwrap
@@ -31596,35 +31598,146 @@ def _vllm_decode_script():
             if k:  # the first pair is the warm-up
                 ms.append(1e3 * (tn - t1) / spec['new_tokens'])
         med, q1, q3 = np.percentile(ms, [50, 25, 75])
+
+
+        def engine_mode(worker):  # as the engine core resolved it
+            graphs = worker.model_runner.compilation_config.cudagraph_mode
+            on = worker.vllm_config.scheduler_config.async_scheduling
+            return graphs.name, bool(on)
+
+
+        try:  # a callable needs VLLM_ALLOW_INSECURE_SERIALIZATION=1
+            graphs, on = llm.collective_rpc(engine_mode)[0]
+            mode = f'cudagraph {graphs}, async scheduling ' + (
+                'on' if on else 'off')
+        except Exception as e:
+            mode = f'unknown ({type(e).__name__}: {e})'[:200]
         with open(sys.argv[2], 'w') as f:
-            json.dump(dict(ms=med, q1=q1, q3=q3, vllm=vllm.__version__), f)
+            json.dump(dict(ms=med, q1=q1, q3=q3, vllm=vllm.__version__,
+                           mode=mode), f)
         """)
 
 def _vllm_python(vllm=None):
     """The Python of vLLM's own environment (next to its vllm executable:
-    vllm, else D2L_VLLM, else `vllm` on the PATH), or None.
+    vllm, else D2L_VLLM, else `vllm` on the PATH), or None (also for
+    D2L_VLLM=none).
 
     Defined in :numref:`sec_lm_budgets`"""
     import shutil
+    if not vllm and os.environ.get('D2L_VLLM') == 'none':
+        return None
     exe = vllm or os.environ.get('D2L_VLLM') or shutil.which('vllm')
     python = os.path.join(os.path.dirname(exe), 'python') if exe else None
     return python if python and os.path.exists(python) else None
 
-_DEDICATED_COLUMNS = ['model', 'dedicated_ms', 'dedicated_q1',
-                      'dedicated_q3', 'dedicated']
+VLLM_PIN = '0.33.0'  # the dedicated decoder's version (its own environment)
 
-def _dedicated_rows(models, ctx, new_tokens, repeats=3, timeout=1800):
+def _vllm_preflight():
+    """The Python of the vLLM environment a decode-rates regeneration
+    measures with, checked before the measurements start: the pinned
+    version, or an error. None only with D2L_VLLM=none (the dedicated rows
+    then say not measured).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import subprocess
+    if os.environ.get('D2L_VLLM') == 'none':
+        return None
+    python = _vllm_python()
+    if python is None:
+        raise RuntimeError(
+            'decode-rates measures a dedicated decoder: set D2L_VLLM to the '
+            f'vllm executable of a vLLM {VLLM_PIN} environment (or '
+            'D2L_VLLM=none to record it as not measured)')
+    r = subprocess.run([python, '-c', 'import vllm; print(vllm.__version__)'],
+                       capture_output=True, text=True, timeout=600)
+    version = r.stdout.strip().splitlines()[-1:] or ['(none)']
+    if r.returncode or version[0] != VLLM_PIN:
+        raise RuntimeError(f'{python}: vLLM {version[0]}, pinned {VLLM_PIN} '
+                           f'(exit {r.returncode}) {r.stderr[-500:]}')
+    return python
+
+def _run_group(cmd, env, timeout):
+    """subprocess.run(cmd) with its output captured, in a process group of
+    its own that is killed whole when it ends or times out (vLLM's engine
+    core is a child process, which would outlive the driver and keep its
+    GPU memory); raises subprocess.TimeoutExpired after the kill.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import signal
+    import subprocess
+    p = subprocess.Popen(cmd, env=env, text=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    finally:  # survivors of a driver that exited
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+_DEDICATED_COLUMNS = ['model', 'dedicated_ms', 'dedicated_q1',
+                      'dedicated_q3', 'dedicated', 'dedicated_mode']
+
+def _dedicated_row(name, python, script, tmp, env, ctx, new_tokens,
+                   repeats, timeout):
+    """One model's dedicated-decoder fields (see _dedicated_rows).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    spec = dict(ctx=ctx, new_tokens=new_tokens, repeats=repeats,
+                model=name, revision=d2l.HF_REVISIONS.get(name))
+    if name == 'r2':  # random weights, as the harness: the shapes count
+        torch.manual_seed(0)
+        packed = d2l.PackedGPT.from_arch(d2l.r2_config('r2').arch)
+        spec.update(model=os.path.join(tmp, 'r2'), revision=None)
+        with d2l._quiet():
+            d2l.packed_to_hf(packed.to(torch.bfloat16)
+                             ).save_pretrained(spec['model'])
+        del packed
+    spec['vocab'] = _decode_config(name)[3].token_emb.weight.shape[0]
+    free, total = torch.cuda.mem_get_info()
+    spec['memory'] = round(min(0.85, (free - 1.5 * 2**30) / total), 3)
+    paths = [os.path.join(tmp, f'{x}.json') for x in ('spec', 'out')]
+    with open(paths[0], 'w') as f:
+        json.dump(spec, f)
+    if os.path.exists(paths[1]):
+        os.remove(paths[1])  # the previous model's
+    r = _run_group([python, script, *paths], env, timeout)
+    if r.returncode:  # the reason in the run's log, the row says so
+        print(f'vLLM ({name}) exited {r.returncode}:\n'
+              f'{(r.stdout + r.stderr)[-3000:]}', file=sys.stderr)
+        return dict(dedicated=f'not measured (vLLM exited {r.returncode})')
+    with open(paths[1]) as f:
+        out = json.load(f)
+    notes = [line for line in (r.stdout + r.stderr).splitlines() if any(
+        w in line.lower() for w in ('graph', 'async', 'compil'))]
+    print(f'vLLM ({name}): {out["mode"]}', *notes[-20:], sep='\n',
+          file=sys.stderr)  # vLLM logs to stdout; both go to the run's log
+    return dict(dedicated_ms=out['ms'], dedicated_q1=out['q1'],
+                dedicated_q3=out['q3'], dedicated=f'vLLM {out["vllm"]}',
+                dedicated_mode=out['mode'])
+
+def _dedicated_rows(models, ctx, new_tokens, repeats=3, timeout=1800,
+                    python=None):
     """Batch-1 milliseconds per step of a dedicated decoder (vLLM, one
-    engine per model in a subprocess of its own environment), with the
-    stack's name, or NaN and 'not measured (why)'.
+    engine per model in a subprocess of its own environment, python or
+    _vllm_python()), with the stack's name and the mode its engine ran in,
+    or NaN and 'not measured (why)': a model that fails, times out or
+    raises costs its own row only.
 
     Defined in :numref:`sec_lm_budgets`"""
     import subprocess
     import tempfile
-    python, rows = _vllm_python(), []
+    import traceback
+    python, rows = python or _vllm_python(), []
     if python is None:
-        return pd.DataFrame([dict(model=m, dedicated='not measured (no vLLM '
-                                  'environment; set D2L_VLLM)')
+        why = ('D2L_VLLM=none' if os.environ.get('D2L_VLLM') == 'none' else
+               'no vLLM environment; set D2L_VLLM')
+        return pd.DataFrame([dict(model=m, dedicated=f'not measured ({why})')
                              for m in models]).reindex(
                                  columns=_DEDICATED_COLUMNS)
     root = os.path.abspath(_rerun_dir())  # not /tmp: Triton's .so files
@@ -31636,43 +31749,22 @@ def _dedicated_rows(models, ctx, new_tokens, repeats=3, timeout=1800):
         env = {k: v for k, v in os.environ.items() if k not in (
             'PYTHONPATH', 'TORCHINDUCTOR_CACHE_DIR', 'TRITON_CACHE_DIR')}
         env.update(HF_HUB_OFFLINE='1', TMPDIR=tmp,
+                   VLLM_ALLOW_INSECURE_SERIALIZATION='1',  # the mode query
                    VLLM_CACHE_ROOT=os.path.join(tmp, 'vllm-cache'),
                    TRITON_CACHE_DIR=os.path.join(tmp, 'triton'))
         for name in models:
-            row = dict(model=name)
-            spec = dict(ctx=ctx, new_tokens=new_tokens, repeats=repeats,
-                        model=name, revision=d2l.HF_REVISIONS.get(name))
-            if name == 'r2':  # random weights, as the harness: the shapes
-                torch.manual_seed(0)
-                packed = d2l.PackedGPT.from_arch(d2l.r2_config('r2').arch)
-                spec.update(model=os.path.join(tmp, 'r2'), revision=None)
-                with d2l._quiet():
-                    d2l.packed_to_hf(packed.to(torch.bfloat16)
-                                     ).save_pretrained(spec['model'])
-                del packed
-            spec['vocab'] = _decode_config(name)[3].token_emb.weight.shape[0]
-            free, total = torch.cuda.mem_get_info()
-            spec['memory'] = round(min(0.85, (free - 1.5 * 2**30) / total), 3)
-            paths = [os.path.join(tmp, f'{x}.json') for x in ('spec', 'out')]
-            with open(paths[0], 'w') as f:
-                json.dump(spec, f)
-            r = subprocess.run([python, script, *paths], env=env, text=True,
-                               capture_output=True, timeout=timeout)
-            if r.returncode == 0:
-                with open(paths[1]) as f:
-                    out = json.load(f)
-                row.update(dedicated_ms=out['ms'], dedicated_q1=out['q1'],
-                           dedicated_q3=out['q3'],
-                           dedicated=f'vLLM {out["vllm"]}')
-                notes = [line for line in r.stderr.splitlines() if any(
-                    w in line.lower() for w in ('graph', 'async', 'compil'))]
-                print(f'vLLM ({name}):', *notes[-20:], sep='\n',
-                      file=sys.stderr)  # its graph mode, for the run's log
-            else:  # the reason in the run's log, the row says so
-                print(f'vLLM ({name}) exited {r.returncode}:\n'
-                      f'{r.stderr[-3000:]}', file=sys.stderr)
-                row['dedicated'] = f'not measured (vLLM exited {r.returncode})'
-            rows.append(row)
+            try:
+                row = _dedicated_row(name, python, script, tmp, env, ctx,
+                                     new_tokens, repeats, timeout)
+            except subprocess.TimeoutExpired:
+                print(f'vLLM ({name}) timed out after {timeout} s',
+                      file=sys.stderr)
+                row = dict(dedicated='not measured (vLLM timed out)')
+            except Exception as e:  # the rest of the hour survives
+                print(f'vLLM ({name}):', traceback.format_exc(),
+                      file=sys.stderr)
+                row = dict(dedicated=f'not measured ({type(e).__name__})')
+            rows.append(dict(model=name, **row))
     return pd.DataFrame(rows).reindex(columns=_DEDICATED_COLUMNS)
 
 def _hf_check_ms(name, ctx, new_tokens):
@@ -31704,16 +31796,21 @@ def _decode_model(name):
 
 _STACK_COLUMNS = ['model', 'eager_ops', 'compiled_ops', 'compiled_ms',
                   'compiled_q1', 'compiled_q3', 'dedicated_ms',
-                  'dedicated_q1', 'dedicated_q3', 'dedicated']
+                  'dedicated_q1', 'dedicated_q3', 'dedicated',
+                  'dedicated_mode']
 
 def _decode_rates(models, batches, ctx, new_tokens):
     """Measure every (model, batch) on the current GPU, and the anatomy
-    of the batch-1 step: {'rates', 'stacks', 'box'} (three tables).
+    of the batch-1 step: {'rates', 'stacks', 'box'} (three tables). The
+    vLLM environment is checked first, so a missing one fails at once.
 
     Defined in :numref:`sec_lm_budgets`"""
+    shapes = decode_shapes(models)
+    _check_by_size(shapes)
+    python = _vllm_preflight()
     box = _decode_box()  # on the empty card, before any model
     rows, stacks = [], []
-    for name, params, kv in decode_shapes(models).itertuples(index=False):
+    for name, params, kv in shapes.itertuples(index=False):
         model = _decode_model(name)
         vocab = model.token_emb.weight.shape[0]
         first = len(rows)
@@ -31750,13 +31847,24 @@ def _decode_rates(models, batches, ctx, new_tokens):
     table['tok_s'] = np.where(table['feasible'],
                               1e3 * table['batch'] / table['ms'], np.nan)
     stacks = pd.DataFrame(stacks).merge(_dedicated_rows(
-        models, ctx, new_tokens), on='model', how='left')
-    return dict(rates=table[_DECODE_COLUMNS], stacks=stacks[_STACK_COLUMNS],
-                box=box)
+        models, ctx, new_tokens, python=python), on='model', how='left')
+    return dict(rates=table[_DECODE_COLUMNS],
+                stacks=stacks.reindex(columns=_STACK_COLUMNS), box=box)
 
 _DECODE_COLUMNS = ['model', 'params', 'kv_bytes', 'batch', 'tok_s', 'ms',
                    'ms_q1', 'ms_q3', 'peak_gib', 'stack', 'feasible',
                    'hf_ms']
+
+def _check_by_size(table):
+    """The models of a decode table (one row per model, or per model and
+    batch) must come in ascending parameter order: the anatomy cell reads
+    its rows by size.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    params = table.drop_duplicates('model')['params']
+    if not params.is_monotonic_increasing:
+        raise ValueError('decode_rates: list the models by size, smallest '
+                         f'first (parameters {list(params)})')
 
 DecodeRates = collections.namedtuple('DecodeRates',
                                      ['rates', 'stacks', 'box', 'label'])
@@ -31790,13 +31898,24 @@ def decode_rates(models, batches, ctx, new_tokens):
             d2l._label_of(res))
     else:  # measured in this run (a dict) or committed (a namedtuple)
         parts = res if isinstance(res, dict) else res._asdict()
-        for k, text in (('stacks', ['model', 'dedicated']), ('box', ['gpu'])):
+        for k, text in (('stacks', ['model', 'dedicated', 'dedicated_mode']),
+                        ('box', ['gpu'])):
             t = parts[k]  # JSON stores a missing number as null: NaN again
             num = [c for c in t.columns if c not in text]
             t[num] = t[num].astype(float)
-        res = DecodeRates(parts['rates'], parts['stacks'], parts['box'],
-                          d2l._label_of(res))
+        res = DecodeRates(parts['rates'], parts['stacks'].reindex(
+            columns=_STACK_COLUMNS), parts['box'], d2l._label_of(res))
+    _check_by_size(res.rates)
     return d2l._show_label(res)
+
+def copy_bandwidth(box, datasheet):
+    """Bytes/s a large device-to-device copy reaches (box of
+    decode_rates, read + write bytes), or the datasheet bandwidth while the
+    rates are pending.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    g = box['copy_gbs']
+    return datasheet if math.isnan(g) else g * 1e9
 
 def _short(model):
     return model.split('/')[-1]
@@ -31902,19 +32021,23 @@ def _or_dash(x, width, fmt='.2f'):
 
 def show_decode_anatomy(anatomy, box, datasheet):
     """The anatomy of a batch-1 decode step in 12 lines of at most 80
-    columns: the copy bandwidth (and its share of the datasheet bandwidth
-    datasheet, bytes/s) and the fixed cost per kernel; per model (anatomy,
-    indexed by model) the weights, GPU operations per step, the two terms,
-    their sum and the measured eager step; per model the eager, compiled
-    and dedicated steps. Times in ms; '—' where not measured.
+    columns: the copy bandwidth with its interquartile range and its share
+    of the datasheet bandwidth datasheet (bytes/s; while pending, the
+    datasheet's is used below), and the fixed cost per kernel; per model
+    (anatomy, indexed by model) the weights, GPU operations per eager step,
+    the two terms, their sum and the measured eager step; per model the
+    eager, compiled (with its GPU operations) and dedicated steps. Times in
+    ms; '—' where not measured.
 
     Defined in :numref:`sec_lm_budgets`"""
     g, us = box['copy_gbs'], box['kernel_us']
-    print('copy bandwidth (read + write bytes): ' + (
-        f'{g:,.0f} GB/s ({g * 1e9 / datasheet:.0%} of the datasheet)'
-        if g == g else '—'))
-    print('fixed cost per kernel in a CUDA graph: '
-          + (f'{us:.2f} µs' if us == us else '—'))
+    print('copy bandwidth (read + write): ' + (
+        f'{g:,.0f} GB/s, IQR {box["copy_q1"]:,.0f}–{box["copy_q3"]:,.0f} '
+        f'({g * 1e9 / datasheet:.0%} of datasheet)' if g == g else
+        f'— (pending: datasheet {datasheet / 1e9:,.0f} GB/s used below)'))
+    print('fixed cost per kernel in a CUDA graph: ' + (
+        f'{us:.2f} µs, IQR {box["kernel_q1"]:.2f}–{box["kernel_q3"]:.2f}'
+        if us == us else '—'))
     print(f'{"model":>10} {"weights MB":>10} {"kernels":>7} {"bytes/bw":>8} '
           f'{"n_k·c":>6} {"two-term":>8} {"eager":>6}  (ms)')
     for m, r in anatomy.iterrows():
@@ -31924,11 +32047,14 @@ def show_decode_anatomy(anatomy, box, datasheet):
               f'{_or_dash(r["model_ms"], 8)} {_or_dash(r["eager"], 6)}')
     names = [n for n in dict.fromkeys(anatomy['stack'].dropna())
              if not n.startswith('not measured')]
-    print(f'{"model":>10} {"eager":>6} {"compiled":>8} {"dedicated":>9}  '
-          f'ms per step; dedicated: {", ".join(names) or "not measured"}')
+    print(f'{"model":>10} {"eager":>6} {"compiled":>8} {"kernels":>7} '
+          f'{"dedicated":>9}  ms; dedicated: '
+          f'{", ".join(names) or "not measured"}')
     for m, r in anatomy.iterrows():
         print(f'{_short(m):>10} {_or_dash(r["eager"], 6)} '
-              f'{_or_dash(r["compiled"], 8)} {_or_dash(r["dedicated"], 9)}')
+              f'{_or_dash(r["compiled"], 8)} '
+              f'{_or_dash(r["compiled_kernels"], 7, ",.0f")} '
+              f'{_or_dash(r["dedicated"], 9)}')
 
 def plot_decode_anatomy(anatomy):
     """Per model, the two terms of the batch-1 step as stacked bars (the

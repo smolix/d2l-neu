@@ -22,7 +22,11 @@ bytes (2 x buffer) on fixed numbers, the page's two-term model on fixed
 numbers with its two tables (12 lines, at most 80 columns), the kernel
 census on a recorded profiler trace, the dedicated-decoder row `not
 measured` without a vLLM environment and its subprocess protocol (mocked),
-the vLLM driver compiles, and no page or artifact name reads the replaced
+a timed-out or failing engine costing its own row only, the process group
+killed whole on a timeout and after an exit (real subprocesses), the
+regeneration's vLLM preflight (pinned version, D2L_VLLM=none), the vLLM
+driver run against a stub vLLM (its result and engine mode), models out of
+size order refused, and no page or artifact name reads the replaced
 `lm-decode-rates-v1`; the simulated
 ladder (the twelve planned points) and a committed ladder table;
 `training_rate` from a log and while pending; the regeneration job
@@ -36,6 +40,7 @@ import io
 import math
 import os
 import re
+import textwrap
 import time
 import unittest
 from unittest import mock
@@ -401,6 +406,7 @@ class ShapesAndPendingTest(unittest.TestCase):
                 self.assertEqual(int(dec.stacks['eager_ops'][0]), 700)
                 self.assertTrue(math.isnan(dec.stacks['dedicated_ms'][0]))
                 self.assertEqual(float(dec.box['copy_gbs'][0]), 918.0)
+                self.assertEqual(list(dec.stacks.columns), d2l._STACK_COLUMNS)
                 with self.assertRaises(ValueError):
                     d2l.decode_rates(['r2'], (1,), 2048, 128)
 
@@ -432,6 +438,8 @@ class HarnessCheckTest(unittest.TestCase):
                 mock.patch.object(d2l, '_decode_stacks', return_value=stack), \
                 mock.patch.object(d2l, '_dedicated_rows',
                                   return_value=dedicated), \
+                mock.patch.object(d2l, '_vllm_preflight',
+                                  return_value='/v/python'), \
                 mock.patch.object(d2l, '_decode_model', return_value=model), \
                 mock.patch.object(d2l, '_time_decode',
                                   return_value=(30.0, 29.0, 31.0)), \
@@ -443,6 +451,8 @@ class HarnessCheckTest(unittest.TestCase):
                 d2l._decode_rates(['Qwen/Qwen3-0.6B'], (1,), 16, 4)
             d2l._hf_check_ms.return_value = 60.0
             res = d2l._decode_rates(['Qwen/Qwen3-0.6B'], (1,), 16, 4)
+            self.assertEqual(d2l._dedicated_rows.call_args.kwargs['python'],
+                             '/v/python')
         self.assertEqual(sorted(res), ['box', 'rates', 'stacks'])
         self.assertEqual(float(res['rates']['hf_ms'][0]), 60.0)
         self.assertEqual(list(res['stacks'].columns), d2l._STACK_COLUMNS)
@@ -450,6 +460,22 @@ class HarnessCheckTest(unittest.TestCase):
         self.assertEqual((st['eager_ops'], st['dedicated']),
                          (700, 'vLLM 0.33.0'))
         self.assertEqual(float(st['compiled_ms']), 20.0)
+
+    def test_checks_before_measuring(self):
+        """Models out of size order, or a missing vLLM environment, stop a
+        regeneration before the card is touched."""
+        shapes = pd.DataFrame(dict(model=['a', 'b'], params=[2, 1],
+                                   kv_bytes=[1, 1]))
+        with mock.patch.object(d2l, 'decode_shapes', return_value=shapes), \
+                mock.patch.object(d2l, '_decode_box') as box:
+            with self.assertRaises(ValueError):
+                d2l._decode_rates(['a', 'b'], (1,), 16, 4)
+            shapes['params'] = [1, 2]
+            with mock.patch.object(d2l, '_vllm_preflight',
+                                   side_effect=RuntimeError('no vLLM')), \
+                    self.assertRaises(RuntimeError):
+                d2l._decode_rates(['a', 'b'], (1,), 16, 4)
+            box.assert_not_called()
 
 
 # Events of one eager r2 decode step, recorded with torch.profiler
@@ -565,19 +591,48 @@ class DecodeAnatomyTest(unittest.TestCase):
         self.assertEqual(len(lines), 12)
         for line in lines:
             self.assertLessEqual(len(line), 80, line)
-        self.assertEqual(lines[0], 'copy bandwidth (read + write bytes): '
-                                   '900 GB/s (89% of the datasheet)')
-        self.assertEqual(lines[1],
-                         'fixed cost per kernel in a CUDA graph: 1.00 µs')
-        self.assertIn('dedicated: vLLM 0.33.0', lines[7])
+        self.assertEqual(lines[0], 'copy bandwidth (read + write): '
+                                   '900 GB/s, IQR 899–901 (89% of datasheet)')
+        self.assertEqual(lines[1], 'fixed cost per kernel in a CUDA graph: '
+                                   '1.00 µs, IQR 0.99–1.01')
+        self.assertIn('kernels dedicated  ms; dedicated: vLLM 0.33.0',
+                      lines[7])
         self.assertEqual(lines[8].split(), ['r2', f'{a["eager"].iloc[0]:.2f}',
-                                            '1.00', '0.50'])
+                                            '1.00', '266', '0.50'])
+        self.assertEqual(list(a['compiled_kernels']), [266, 400, 500, 633])
         self.assertNotIn('—', cell)
 
     def test_rows_must_be_by_size(self):
+        """decode_rates refuses models out of size order (the anatomy
+        cell reads its rows by size), on every path."""
         dec = fake_decode(params=(6e8, 1e8, 1.7e9, 4e9))
-        with self.assertRaises(AssertionError):
-            anatomy_ns(dec)
+        parts = dict(rates=dec.rates, stacks=dec.stacks, box=dec.box)
+        with mock.patch.object(d2l, '_pretrain_result', return_value=parts):
+            with self.assertRaises(ValueError):
+                d2l.decode_rates(d2l._decode_call()['models'],
+                                 (1, 8, 32, 128), 1024, 128)
+        dec = fake_decode()
+        parts = dict(rates=dec.rates, stacks=dec.stacks, box=dec.box)
+        with mock.patch.object(d2l, '_pretrain_result', return_value=parts):
+            ok = d2l.decode_rates(d2l._decode_call()['models'],
+                                  (1, 8, 32, 128), 1024, 128)
+        self.assertEqual(list(ok.stacks.columns), d2l._STACK_COLUMNS)
+
+    def test_copy_bandwidth(self):
+        box = fake_decode().box.iloc[0]
+        self.assertEqual(d2l.copy_bandwidth(box, 1008e9), 900e9)
+        pending = pd.DataFrame([{}]).reindex(columns=d2l._BOX_COLUMNS)
+        self.assertEqual(d2l.copy_bandwidth(pending.iloc[0], 1008e9), 1008e9)
+        a = pd.DataFrame(dict(weights_mb=[1.0], kernels=[1], bytes_ms=[1.0],
+                              fixed_ms=[1.0], model_ms=[2.0], eager=[2.0],
+                              compiled=[1.0], compiled_kernels=[1],
+                              dedicated=[1.0], stack=['vLLM 0.33.0']),
+                         index=['r2'])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            d2l.show_decode_anatomy(a, pending.iloc[0], 1008e9)
+        self.assertEqual(out.getvalue().splitlines()[0],
+                         'copy bandwidth (read + write): — (pending: '
+                         'datasheet 1,008 GB/s used below)')
 
     def test_dedicated_not_measured_display(self):
         _, _, cell = anatomy_ns(fake_decode(dedicated=False))
@@ -604,6 +659,33 @@ class DecodeAnatomyTest(unittest.TestCase):
         self.assertTrue(rows['dedicated_ms'].isna().all())
         self.assertTrue(rows['dedicated'].str.startswith(
             'not measured (no vLLM environment').all())
+        with mock.patch.dict(os.environ, {'D2L_VLLM': 'none'}):
+            self.assertIsNone(d2l._vllm_python())
+            rows = d2l._dedicated_rows(['r2'], 1024, 128)
+        self.assertEqual(rows['dedicated'][0], 'not measured (D2L_VLLM=none)')
+
+    def test_vllm_preflight(self):
+        """A regeneration needs the pinned vLLM, checked before it
+        measures; D2L_VLLM=none records the rows as not measured."""
+        import subprocess
+        with mock.patch.dict(os.environ, {'D2L_VLLM': 'none'}):
+            self.assertIsNone(d2l._vllm_preflight())
+        env = {k: v for k, v in os.environ.items() if k != 'D2L_VLLM'}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(d2l, '_vllm_python', return_value=None), \
+                self.assertRaisesRegex(RuntimeError, 'set D2L_VLLM'):
+            d2l._vllm_preflight()
+        for out, ok in (('0.32.1\n', False), ('note\n0.33.0\n', True)):
+            done = subprocess.CompletedProcess([], 0, out, '')
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(d2l, '_vllm_python',
+                                      return_value='/v/python'), \
+                    mock.patch('subprocess.run', return_value=done):
+                if ok:
+                    self.assertEqual(d2l._vllm_preflight(), '/v/python')
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'pinned'):
+                        d2l._vllm_preflight()
 
     def test_vllm_python_next_to_executable(self):
         import tempfile
@@ -625,15 +707,18 @@ class DecodeAnatomyTest(unittest.TestCase):
         import tempfile
         specs, envs = [], []
 
-        def run(cmd, env, **kwargs):
+        def run(cmd, env, timeout):
             with open(cmd[2]) as f:
                 specs.append(json.load(f))
             envs.append(env)
             if specs[-1]['model'].endswith('1.7B'):
-                return subprocess.CompletedProcess(cmd, 1, '', 'boom')
+                return subprocess.CompletedProcess(cmd, 1, 'boom', '')
             with open(cmd[3], 'w') as f:
-                json.dump(dict(ms=4.0, q1=3.9, q3=4.1, vllm='0.33.0'), f)
-            return subprocess.CompletedProcess(cmd, 0, '', '')
+                json.dump(dict(ms=4.0, q1=3.9, q3=4.1, vllm='0.33.0',
+                               mode='cudagraph FULL_AND_PIECEWISE, async '
+                               'scheduling on'), f)
+            return subprocess.CompletedProcess(  # vLLM logs to stdout
+                cmd, 0, 'INFO Capturing CUDA graphs (decode, FULL)\n', '')
 
         meta = mock.Mock()
         meta.token_emb.weight.shape = (151_936, 8)
@@ -645,7 +730,7 @@ class DecodeAnatomyTest(unittest.TestCase):
                                   return_value=(1, 1, 1, meta)), \
                 mock.patch.object(torch.cuda, 'mem_get_info',
                                   return_value=(20 * 2**30, 24 * 2**30)), \
-                mock.patch('subprocess.run', side_effect=run), \
+                mock.patch.object(d2l, '_run_group', side_effect=run), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             rows = d2l._dedicated_rows(['Qwen/Qwen3-0.6B',
                                         'Qwen/Qwen3-1.7B'], 1024, 128)
@@ -662,6 +747,153 @@ class DecodeAnatomyTest(unittest.TestCase):
         self.assertTrue(math.isnan(rows['dedicated_ms'][1]))
         self.assertEqual(rows['dedicated'][1], 'not measured (vLLM exited 1)')
         self.assertIn('boom', err.getvalue())
+        self.assertEqual(envs[0]['VLLM_ALLOW_INSECURE_SERIALIZATION'], '1')
+        self.assertEqual(rows['dedicated_mode'][0],
+                         'cudagraph FULL_AND_PIECEWISE, async scheduling on')
+        self.assertIn('Capturing CUDA graphs (decode, FULL)', err.getvalue())
+        self.assertIn('vLLM (Qwen/Qwen3-0.6B): cudagraph FULL_AND_PIECEWISE',
+                      err.getvalue())
+
+    def test_dedicated_failures_cost_one_row(self):
+        """A timeout, or an exception (here a missing result file), gives
+        that model a 'not measured' row; the other models are measured."""
+        import json
+        import subprocess
+        import tempfile
+
+        def run(cmd, env, timeout):
+            with open(cmd[2]) as f:
+                model = json.load(f)['model']
+            if model.endswith('0.6B'):
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if model.endswith('4B'):
+                with open(cmd[3], 'w') as f:
+                    json.dump(dict(ms=9.0, q1=8.9, q3=9.1, vllm='0.33.0',
+                                   mode='m'), f)
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        meta = mock.Mock()
+        meta.token_emb.weight.shape = (151_936, 8)
+        models = ['Qwen/Qwen3-0.6B', 'Qwen/Qwen3-1.7B', 'Qwen/Qwen3-4B']
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(d2l, '_rerun_dir', return_value=tmp), \
+                mock.patch.object(d2l, '_decode_config',
+                                  return_value=(1, 1, 1, meta)), \
+                mock.patch.object(torch.cuda, 'mem_get_info',
+                                  return_value=(20 * 2**30, 24 * 2**30)), \
+                mock.patch.object(d2l, '_run_group', side_effect=run), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rows = d2l._dedicated_rows(models, 1024, 128, python='/x/py')
+            self.assertEqual(os.listdir(tmp), [])
+        self.assertEqual(list(rows['dedicated']), [
+            'not measured (vLLM timed out)',
+            'not measured (FileNotFoundError)', 'vLLM 0.33.0'])
+        self.assertEqual(float(rows['dedicated_ms'][2]), 9.0)
+        self.assertIn('timed out after 1800 s', err.getvalue())
+        self.assertIn('Traceback', err.getvalue())
+
+    def test_run_group_kills_the_group(self):
+        """A driver's child (as vLLM's engine core) does not survive the
+        driver: neither a timeout nor a normal exit (real processes)."""
+        import subprocess
+        import sys
+        import tempfile
+
+        def gone(pid):
+            for _ in range(100):
+                try:
+                    with open(f'/proc/{pid}/stat') as f:
+                        if f.read().split(') ')[-1][0] in 'ZX':
+                            return True
+                except (FileNotFoundError, ProcessLookupError):
+                    return True
+                time.sleep(0.05)
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for wait, timeout in ((60, 1.0), (0, 30)):
+                pidfile = os.path.join(tmp, f'child-{wait}')
+                code = ('import subprocess, sys, time; '
+                        'c = subprocess.Popen([sys.executable, "-c", '
+                        '"import time; time.sleep(60)"], '
+                        'stdout=subprocess.DEVNULL, '
+                        'stderr=subprocess.DEVNULL); '
+                        f'open({pidfile!r}, "w").write(str(c.pid)); '
+                        f'time.sleep({wait})')
+                cmd = [sys.executable, '-c', code]
+                if wait:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        d2l._run_group(cmd, dict(os.environ), timeout)
+                else:
+                    r = d2l._run_group(cmd, dict(os.environ), timeout)
+                    self.assertEqual(r.returncode, 0)
+                with open(pidfile) as f:
+                    self.assertTrue(gone(int(f.read())), wait)
+
+    def test_vllm_driver_runs(self):
+        """The driver against a stub vllm package (CPU): the timing
+        protocol's result and the engine mode it asks the worker for."""
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        stub = textwrap.dedent('''\
+            import types
+            __version__ = '0.33.0'
+            calls = []
+
+
+            class SamplingParams:
+                def __init__(self, max_tokens, **kw):
+                    self.max_tokens = max_tokens
+
+
+            class LLM:
+                def __init__(self, **kw):
+                    calls.append(kw)
+
+                def generate(self, prompts, params, use_tqdm):
+                    out = types.SimpleNamespace(
+                        token_ids=[0] * params.max_tokens)
+                    return [types.SimpleNamespace(outputs=[out])]
+
+                def collective_rpc(self, fn):
+                    w = types.SimpleNamespace(
+                        model_runner=types.SimpleNamespace(
+                            compilation_config=types.SimpleNamespace(
+                                cudagraph_mode=types.SimpleNamespace(
+                                    name='FULL_AND_PIECEWISE'))),
+                        vllm_config=types.SimpleNamespace(
+                            scheduler_config=types.SimpleNamespace(
+                                async_scheduling=True)))
+                    return [fn(w)]
+            ''')
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'vllm'))
+            with open(os.path.join(tmp, 'vllm', '__init__.py'), 'w') as f:
+                f.write(stub)
+            with open(os.path.join(tmp, 'vllm', 'inputs.py'), 'w') as f:
+                f.write('def TokensPrompt(prompt_token_ids):\n'
+                        '    return prompt_token_ids\n')
+            paths = [os.path.join(tmp, x) for x in
+                     ('driver.py', 'spec.json', 'out.json')]
+            with open(paths[0], 'w') as f:
+                f.write(d2l._vllm_decode_script())
+            with open(paths[1], 'w') as f:
+                json.dump(dict(model='m', revision=None, ctx=8, new_tokens=4,
+                               repeats=3, memory=0.5, vocab=100), f)
+            r = subprocess.run([sys.executable, *paths], capture_output=True,
+                               text=True, env=dict(os.environ, PYTHONPATH=tmp),
+                               timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(paths[2]) as f:
+                out = json.load(f)
+        self.assertEqual(out['vllm'], '0.33.0')
+        self.assertEqual(out['mode'],
+                         'cudagraph FULL_AND_PIECEWISE, async scheduling on')
+        self.assertTrue(math.isfinite(out['ms']))
+        self.assertLessEqual(out['q1'], out['ms'])
+        self.assertLessEqual(out['ms'], out['q3'])
 
     def test_vllm_driver_compiles(self):
         src = d2l._vllm_decode_script()
@@ -669,6 +901,7 @@ class DecodeAnatomyTest(unittest.TestCase):
         self.assertTrue(src.startswith('import json\n'))
         self.assertIn('skip_tokenizer_init=True', src)
         self.assertIn('enable_prefix_caching=False', src)
+        self.assertIn('llm.collective_rpc(engine_mode)', src)
 
     def test_no_replaced_key_read(self):
         """F50: the page reads lm-decode-rates-v2; v1 occurs only in its
@@ -829,6 +1062,8 @@ class PageTest(unittest.TestCase):
         self.assertEqual(len(anatomy), 12)
         self.assertTrue(all(len(line) <= 80 for line in anatomy))
         self.assertEqual(ns['BW_ACH'], ns['BW'])  # the datasheet's pending
+        self.assertTrue(anatomy[0].startswith(
+            'copy bandwidth (read + write): — (pending'))
 
     def test_ill_identified_ladder_time(self):
         """A ladder like the smoke run's (exponents poorly pinned, so the

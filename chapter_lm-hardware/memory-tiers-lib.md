@@ -98,15 +98,18 @@ _HW_SCRATCH = os.path.join('..', 'data', 'hw-scratch')  # fio's files
 _PCIE_GTS = {3: 8, 4: 16, 5: 32}  # GT/s per lane; 128b/130b encoding
 
 #@save
-_HW_DIMMS = {'box': dict(channels=8, kind='DDR4', mt_s=3200, read=False)}
+_HW_DIMMS = {'box': dict(channels=8, kind='DDR4', mt_s=3200, read=True)}
 ```
 
 The box's host memory: EDAC sysfs (no root) shows 8 channels of 2 ranks
 of registered DDR4, 256 GB on one controller, but not the speed the DIMMs
 run at, which `dmidecode` reads with root only. Two ranks or two DIMMs per
-channel can run below the processor's 3200 MT/s, so `read=False` marks the
-speed as assumed; once the configured speed has been read, `mt_s` holds it,
-`read` is True and the datasheet value follows from it.
+channel can run below the processor's 3200 MT/s, so `read=False` marks a
+speed as assumed. On the box it has been read (`sudo -n dmidecode -t
+memory`, 2026-11-28): eight 32 GB dual-rank registered DDR4 DIMMs
+(A36ASF4G72PZ-3G2J3UI), one per channel, each with a configured memory
+speed of 3200 MT/s. So `read` is True and the datasheet value, 8 x 3200
+MT/s x 8 bytes = 204.8 GB/s, follows from the configured speed.
 
 ## The Machine
 
@@ -713,6 +716,22 @@ committed numbers stand. Its Copy is higher, because the compiler turns
 the copy loop into `memcpy`, whose non-temporal stores skip the
 write-allocate read.
 
+Both CPU benches (this one and the CPU AdamW update of the offloaded step)
+run in a fresh CPU-only Python process whose OpenMP threads are bound one
+per core (`OMP_PROC_BIND=spread`, `OMP_PLACES=cores`; `_bound_call`), in the
+regeneration and in the live checks alike. With unbound threads the rates
+were bimodal between processes on this box (triad 77-78 or 88-90 GB/s,
+AdamW 0.34 or 0.45-0.57 ns per parameter): where the threads land on the
+processor's core complexes, which share a link to memory and an L3 cache,
+decides the mode; bound threads gave the high mode every time (fix pass,
+entry 1 of the live-check record). `box-storage` v2 (2026-11-28) is the
+first result measured this way. A regeneration also keeps, in the entry
+`spread`, the relative spread (max - min) / median between its processes
+of every dict and scalar result whose live check compares it (host DRAM,
+CPU AdamW), as a table keeps one in `attrs['spread']`; the live checks take
+the larger of it and the within-process noise
+(`regen_storage_prepare`, `_storage_spread`).
+
 ```{.python .input #memory-tiers-lib-dram}
 %%tab pytorch
 #@save
@@ -725,6 +744,42 @@ def _cpu_threads(n):
         yield
     finally:
         torch.set_num_threads(old)
+
+#@save
+_HW_BIND = dict(OMP_PROC_BIND='spread', OMP_PLACES='cores')
+
+#@save
+def _bound_call(fn, *args, threads=8, gpu=False):
+    """d2l.<fn>(*args) (JSON-able arguments and result) in a fresh Python
+    process with its OpenMP threads bound one per core (_HW_BIND; threads:
+    the team size it starts with), which sees this process's GPUs only if
+    gpu (pinned host buffers need the driver). The environment of OpenMP
+    is read once, when a process starts, so binding needs a new process."""
+    env = dict(os.environ, OMP_NUM_THREADS=str(int(threads)), **_HW_BIND)
+    if not gpu:
+        env['CUDA_VISIBLE_DEVICES'] = ''
+    root = os.path.dirname(os.path.dirname(os.path.abspath(d2l.__file__)))
+    env['PYTHONPATH'] = os.pathsep.join(
+        [root] + [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p])
+    code = ('import json, sys\nfrom d2l import torch as d2l\n'
+            f'r = d2l.{fn}(*json.loads(sys.argv[1]))\n'
+            'print("\\n" + json.dumps(r))')
+    out = subprocess.run([sys.executable, '-c', code, json.dumps(args)],
+                         env=env, capture_output=True, text=True,
+                         timeout=3600)
+    if out.returncode != 0:
+        tail = out.stderr.strip().splitlines()[-1:] or ['no message']
+        raise RuntimeError(f'bound {fn} failed: {tail[0]}')
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+#@save
+def _storage_spread():
+    """box-storage's between-process spreads of its dict and scalar
+    results (entry 'spread', from v2 on), or {} for a result without it."""
+    path = d2l._hw_box_file('box-storage', d2l._hw_entry_file('spread'))
+    if path is None or not os.path.exists(path):
+        return {}
+    return d2l._hw_read(path)[0]
 
 #@save
 def _stream_kernels(threads, nbytes, repeats=5):
@@ -775,14 +830,15 @@ def _tier_spec(tier, column='bw_gbs'):
 def _dram_sheet(machine='box'):
     """Host DRAM's datasheet bandwidth (GB/s: channels x MT/s x 8 bytes),
     the channel count and the DIMM speed with how it is known, as the
-    table prints it ('DDR4-3200, assumed' while the configured speed is
-    unread). An assumed speed must give the tier table's figure."""
+    table prints it ('DDR4-3200, read' once the configured speed has been
+    read, 'DDR4-3200, assumed' before). An assumed speed must give the tier
+    table's figure."""
     d = _HW_DIMMS[machine]
     gbs = d['channels'] * d['mt_s'] * 8 / 1e3
     if not d['read'] and not math.isclose(gbs, _tier_spec('host_dram'),
                                           rel_tol=1e-3):
         raise ValueError(f"{gbs} GB/s is not the tier table's host DRAM")
-    how = 'configured' if d['read'] else 'assumed'
+    how = 'read' if d['read'] else 'assumed'
     return gbs, d['channels'], f"{d['kind']}-{d['mt_s']}, {how}"
 
 #@save
@@ -826,19 +882,25 @@ def _dram_live_config(r):
 def hw_host_mem_bench(threads=(8, 16, 32), nbytes=2**31):
     """The torch bench on host memory: read, copy and triad (GB/s, bytes
     counted as STREAM counts them), arrays of nbytes (2 GiB, 16 times the
-    L3 cache), the best of the thread counts for each kernel; the live
-    check repeats the bench at the committed triad's thread count on the
-    committed array size (_dram_live_config) and compares the triad."""
+    L3 cache), the best of the thread counts for each kernel, measured in
+    a process of its own with bound threads (_bound_call); the live check
+    repeats the bench, bound, at the committed triad's thread count on the
+    committed array size (_dram_live_config) and compares the triad, its
+    noise the larger of the MAD and the spread between processes."""
     threads = [int(k) for k in threads]
 
     def live(r, same):
         k, n = _dram_live_config(r)
-        x = _stream_kernels(k, n)
+        x = _bound_call('_stream_kernels', k, n, threads=k)
+        spread = _storage_spread().get('dram_by_threads', {}).get(str(k), 0)
         return d2l._hw_agreement([('triad', r['by_threads'][str(k)]['triad'],
-                                   x['triad'], r['triad_mad'])], same, 'GB/s')
+                                   x['triad'], max(r['triad_mad'], spread))],
+                                 same, 'GB/s')
     return d2l._hw_result('box-storage',
-                          lambda: _stream_best(threads, nbytes),
-                          dict(threads=threads, nbytes=nbytes), entry='dram',
+                          lambda: _bound_call('_stream_best', threads, nbytes,
+                                              threads=max(threads)),
+                          dict(threads=threads, nbytes=nbytes,
+                               bind=_HW_BIND), entry='dram',
                           live_check=live, show=_show_dram,
                           live_label='host DRAM')
 ```
@@ -1357,16 +1419,23 @@ def _adam_seconds(n_params, threads, repeats=5, size=2**22):
 def hw_cpu_adam_bench(threads=8, n_params=10**8):
     """s_adam: seconds per parameter of the CPU update of an offloaded
     step (bf16 gradient in, fused AdamW in fp32, bf16 weights out) on
-    `threads` cores; the live check repeats it as the committed run ran
-    it (the stored configuration is this call's: _hw_result checks that
-    before the live check runs)."""
+    `threads` cores, bound one per core in a process of its own
+    (_bound_call); the live check repeats it as the committed run ran it
+    (the stored configuration is this call's: _hw_result checks that
+    before the live check runs), its noise the larger of 5% and the
+    spread between the committed processes."""
     def live(r, same):
-        x = _adam_seconds(n_params, threads)
-        return d2l._hw_agreement([('AdamW', r * 1e9, x * 1e9, 0.05)], same,
+        x = _bound_call('_adam_seconds', n_params, threads, threads=threads,
+                        gpu=True)
+        noise = max(0.05, _storage_spread().get('cpu-adam', 0.0))
+        return d2l._hw_agreement([('AdamW', r * 1e9, x * 1e9, noise)], same,
                                  'ns per parameter')
     return d2l._hw_result('box-storage',
-                          lambda: _adam_seconds(n_params, threads),
-                          dict(threads=threads, n_params=n_params),
+                          lambda: _bound_call('_adam_seconds', n_params,
+                                              threads, threads=threads,
+                                              gpu=True),
+                          dict(threads=threads, n_params=n_params,
+                               bind=_HW_BIND),
                           entry='cpu-adam', live_check=live,
                           live_label='CPU AdamW')
 ```
@@ -2085,6 +2154,31 @@ def regen_storage(config='box'):
     if node is not None and proc in (None, '0'):  # the run's top folder
         _node_storage_raw(node['raw'], os.path.dirname(folder) if proc
                           else folder)
+
+#@save
+def regen_storage_prepare(folder, n):
+    """Before tools/hw_regen.py combines processes proc0..proc{n-1}: the
+    entry 'spread' in every process folder (identical, so the combination
+    keeps it), the relative spread (max - min) / median between the
+    processes of the CPU AdamW time and of host DRAM's read, copy and
+    triad (and the triad at each thread count): the noise their live
+    checks compare against, which a dict or a number cannot carry."""
+    def parts(entry):
+        return [d2l._hw_read(os.path.join(folder, f'proc{i}',
+                                          d2l._hw_entry_file(entry)))
+                for i in range(n)]
+    rel = lambda xs: float(np.ptp(xs) / np.abs(np.median(xs)))
+    dram, adam = parts('dram'), parts('cpu-adam')
+    rs = [r for r, _ in dram]
+    spread = dict(
+        dram={k: rel([r[k] for r in rs]) for k in ('read', 'copy', 'triad')},
+        dram_by_threads={k: rel([r['by_threads'][k]['triad'] for r in rs])
+                         for k in rs[0]['by_threads']},
+        **{'cpu-adam': rel([r for r, _ in adam])})
+    for i, (_, meta) in enumerate(dram):
+        d2l._hw_write(os.path.join(folder, f'proc{i}',
+                                   d2l._hw_entry_file('spread')),
+                      spread, dict(meta, entry='spread', config={}))
 
 #@save
 def regen_storage_finish(folder):

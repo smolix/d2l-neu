@@ -281,12 +281,11 @@ trade-off per job. -->
 
 ```{.python .input #energy-cost-cap-effect}
 %%tab pytorch
-effect = d2l.clock_effect(sweep)  # step times against the default clocks
-floor = effect.attrs['decode_floor']  # lowest lock: decode within noise
-row = effect.set_index('clock MHz').loc[floor] if floor else None
-low = effect[effect['clock MHz'] < effect.attrs['decode_mhz']]  # lowered
-same = (abs(low['decode x'] / low['train x'] - 1) <= 0.1).all()  # as much
-assert row['train x'] - 1 > row['train noise'] if floor else same  # E5
+effect = d2l.clock_effect(sweep)  # against the default clocks, then caps
+caps = effect.attrs['caps']  # the power-cap arm, at the default clocks
+floor = caps.attrs['decode_floor']  # lowest cap: decode within its noise
+row = caps.set_index('cap W').loc[floor] if floor else None
+assert floor is None or row['train x'] - 1 > row['train noise']  # E5
 ```
 
 ## Energy per Token

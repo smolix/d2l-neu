@@ -37438,7 +37438,7 @@ _HW_SCRATCH = os.path.join('..', 'data', 'hw-scratch')  # fio's files
 
 _PCIE_GTS = {3: 8, 4: 16, 5: 32}  # GT/s per lane; 128b/130b encoding
 
-_HW_DIMMS = {'box': dict(channels=8, kind='DDR4', mt_s=3200, read=False)}
+_HW_DIMMS = {'box': dict(channels=8, kind='DDR4', mt_s=3200, read=True)}
 
 def host_memory_bytes():
     """Physical memory of this host in bytes.
@@ -38026,6 +38026,43 @@ def _cpu_threads(n):
     finally:
         torch.set_num_threads(old)
 
+_HW_BIND = dict(OMP_PROC_BIND='spread', OMP_PLACES='cores')
+
+def _bound_call(fn, *args, threads=8, gpu=False):
+    """d2l.<fn>(*args) (JSON-able arguments and result) in a fresh Python
+    process with its OpenMP threads bound one per core (_HW_BIND; threads:
+    the team size it starts with), which sees this process's GPUs only if
+    gpu (pinned host buffers need the driver). The environment of OpenMP
+    is read once, when a process starts, so binding needs a new process.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    env = dict(os.environ, OMP_NUM_THREADS=str(int(threads)), **_HW_BIND)
+    if not gpu:
+        env['CUDA_VISIBLE_DEVICES'] = ''
+    root = os.path.dirname(os.path.dirname(os.path.abspath(d2l.__file__)))
+    env['PYTHONPATH'] = os.pathsep.join(
+        [root] + [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p])
+    code = ('import json, sys\nfrom d2l import torch as d2l\n'
+            f'r = d2l.{fn}(*json.loads(sys.argv[1]))\n'
+            'print("\\n" + json.dumps(r))')
+    out = subprocess.run([sys.executable, '-c', code, json.dumps(args)],
+                         env=env, capture_output=True, text=True,
+                         timeout=3600)
+    if out.returncode != 0:
+        tail = out.stderr.strip().splitlines()[-1:] or ['no message']
+        raise RuntimeError(f'bound {fn} failed: {tail[0]}')
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+def _storage_spread():
+    """box-storage's between-process spreads of its dict and scalar
+    results (entry 'spread', from v2 on), or {} for a result without it.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    path = d2l._hw_box_file('box-storage', d2l._hw_entry_file('spread'))
+    if path is None or not os.path.exists(path):
+        return {}
+    return d2l._hw_read(path)[0]
+
 def _stream_kernels(threads, nbytes, repeats=5):
     """GB/s of the torch bench's kernels on host memory with `threads`
     intra-op threads, three fp32 arrays a, b, c of nbytes each, bytes
@@ -38077,8 +38114,9 @@ def _tier_spec(tier, column='bw_gbs'):
 def _dram_sheet(machine='box'):
     """Host DRAM's datasheet bandwidth (GB/s: channels x MT/s x 8 bytes),
     the channel count and the DIMM speed with how it is known, as the
-    table prints it ('DDR4-3200, assumed' while the configured speed is
-    unread). An assumed speed must give the tier table's figure.
+    table prints it ('DDR4-3200, read' once the configured speed has been
+    read, 'DDR4-3200, assumed' before). An assumed speed must give the tier
+    table's figure.
 
     Defined in :numref:`sec_lm_memory_tiers`"""
     d = _HW_DIMMS[machine]
@@ -38086,7 +38124,7 @@ def _dram_sheet(machine='box'):
     if not d['read'] and not math.isclose(gbs, _tier_spec('host_dram'),
                                           rel_tol=1e-3):
         raise ValueError(f"{gbs} GB/s is not the tier table's host DRAM")
-    how = 'configured' if d['read'] else 'assumed'
+    how = 'read' if d['read'] else 'assumed'
     return gbs, d['channels'], f"{d['kind']}-{d['mt_s']}, {how}"
 
 def _show_dram(r):
@@ -38130,21 +38168,27 @@ def _dram_live_config(r):
 def hw_host_mem_bench(threads=(8, 16, 32), nbytes=2**31):
     """The torch bench on host memory: read, copy and triad (GB/s, bytes
     counted as STREAM counts them), arrays of nbytes (2 GiB, 16 times the
-    L3 cache), the best of the thread counts for each kernel; the live
-    check repeats the bench at the committed triad's thread count on the
-    committed array size (_dram_live_config) and compares the triad.
+    L3 cache), the best of the thread counts for each kernel, measured in
+    a process of its own with bound threads (_bound_call); the live check
+    repeats the bench, bound, at the committed triad's thread count on the
+    committed array size (_dram_live_config) and compares the triad, its
+    noise the larger of the MAD and the spread between processes.
 
     Defined in :numref:`sec_lm_memory_tiers`"""
     threads = [int(k) for k in threads]
 
     def live(r, same):
         k, n = _dram_live_config(r)
-        x = _stream_kernels(k, n)
+        x = _bound_call('_stream_kernels', k, n, threads=k)
+        spread = _storage_spread().get('dram_by_threads', {}).get(str(k), 0)
         return d2l._hw_agreement([('triad', r['by_threads'][str(k)]['triad'],
-                                   x['triad'], r['triad_mad'])], same, 'GB/s')
+                                   x['triad'], max(r['triad_mad'], spread))],
+                                 same, 'GB/s')
     return d2l._hw_result('box-storage',
-                          lambda: _stream_best(threads, nbytes),
-                          dict(threads=threads, nbytes=nbytes), entry='dram',
+                          lambda: _bound_call('_stream_best', threads, nbytes,
+                                              threads=max(threads)),
+                          dict(threads=threads, nbytes=nbytes,
+                               bind=_HW_BIND), entry='dram',
                           live_check=live, show=_show_dram,
                           live_label='host DRAM')
 
@@ -38639,18 +38683,25 @@ def _adam_seconds(n_params, threads, repeats=5, size=2**22):
 def hw_cpu_adam_bench(threads=8, n_params=10**8):
     """s_adam: seconds per parameter of the CPU update of an offloaded
     step (bf16 gradient in, fused AdamW in fp32, bf16 weights out) on
-    `threads` cores; the live check repeats it as the committed run ran
-    it (the stored configuration is this call's: _hw_result checks that
-    before the live check runs).
+    `threads` cores, bound one per core in a process of its own
+    (_bound_call); the live check repeats it as the committed run ran it
+    (the stored configuration is this call's: _hw_result checks that
+    before the live check runs), its noise the larger of 5% and the
+    spread between the committed processes.
 
     Defined in :numref:`sec_lm_memory_tiers`"""
     def live(r, same):
-        x = _adam_seconds(n_params, threads)
-        return d2l._hw_agreement([('AdamW', r * 1e9, x * 1e9, 0.05)], same,
+        x = _bound_call('_adam_seconds', n_params, threads, threads=threads,
+                        gpu=True)
+        noise = max(0.05, _storage_spread().get('cpu-adam', 0.0))
+        return d2l._hw_agreement([('AdamW', r * 1e9, x * 1e9, noise)], same,
                                  'ns per parameter')
     return d2l._hw_result('box-storage',
-                          lambda: _adam_seconds(n_params, threads),
-                          dict(threads=threads, n_params=n_params),
+                          lambda: _bound_call('_adam_seconds', n_params,
+                                              threads, threads=threads,
+                                              gpu=True),
+                          dict(threads=threads, n_params=n_params,
+                               bind=_HW_BIND),
                           entry='cpu-adam', live_check=live,
                           live_label='CPU AdamW')
 
@@ -39318,6 +39369,32 @@ def regen_storage(config='box'):
     if node is not None and proc in (None, '0'):  # the run's top folder
         _node_storage_raw(node['raw'], os.path.dirname(folder) if proc
                           else folder)
+
+def regen_storage_prepare(folder, n):
+    """Before tools/hw_regen.py combines processes proc0..proc{n-1}: the
+    entry 'spread' in every process folder (identical, so the combination
+    keeps it), the relative spread (max - min) / median between the
+    processes of the CPU AdamW time and of host DRAM's read, copy and
+    triad (and the triad at each thread count): the noise their live
+    checks compare against, which a dict or a number cannot carry.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    def parts(entry):
+        return [d2l._hw_read(os.path.join(folder, f'proc{i}',
+                                          d2l._hw_entry_file(entry)))
+                for i in range(n)]
+    rel = lambda xs: float(np.ptp(xs) / np.abs(np.median(xs)))
+    dram, adam = parts('dram'), parts('cpu-adam')
+    rs = [r for r, _ in dram]
+    spread = dict(
+        dram={k: rel([r[k] for r in rs]) for k in ('read', 'copy', 'triad')},
+        dram_by_threads={k: rel([r['by_threads'][k]['triad'] for r in rs])
+                         for k in rs[0]['by_threads']},
+        **{'cpu-adam': rel([r for r, _ in adam])})
+    for i, (_, meta) in enumerate(dram):
+        d2l._hw_write(os.path.join(folder, f'proc{i}',
+                                   d2l._hw_entry_file('spread')),
+                      spread, dict(meta, entry='spread', config={}))
 
 def regen_storage_finish(folder):
     """After tools/hw_regen.py combined the processes: a campaign run's raw
@@ -43174,10 +43251,10 @@ def train_energy(arch, tokens_per_step, micro_batch, seconds=10):
         entry='train', live_check=_train_live, show=_show_train_energy,
         live_label='training steps, 3 s')
 
-_HW_CLOCK_CONFIGS = {  # caps=(): no power limit is set (H1 covers clocks)
+_HW_CLOCK_CONFIGS = {  # caps: power limits (W) of the -pl arm, () for none
     'box': dict(clocks=tuple(range(600, 3001, 300)), edge=300,
                 workloads=('matmul-8192', 'decode-b1', 'train-8192'),
-                caps=()),  # with -pl allowed: (150, 225, 300, 375, 450)
+                caps=(150, 225, 300, 375, 450)),  # -pl allowed 2026-11-28
     'smoke': dict(clocks=(1500,), edge=None,
                   workloads=('decode-b1', 'matmul-8192'), caps=()),
     't2': dict(clocks=tuple(range(360, 1411, 150)), edge=210,  # A100 PCIe
@@ -43699,10 +43776,33 @@ _HW_EFFECT_DIGITS = {'clock MHz': 0, 'cap W': 0, 'train MHz': 0,
                      'train noise': 3, 'decode ms': 2, 'decode x': 3,
                      'decode noise': 3}
 
+def _decode_floor(table, col, top, decode='decode-b1'):
+    """The lowest setting of table's column col (from the top setting
+    down) down to which every setting below top keeps decode within its
+    noise, or None if decode slows beyond it at the first such setting. A
+    setting at or above top (the clock decode runs at by default, or the
+    default power limit) lowers nothing and is not a floor.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    floor = None
+    for _, r in table.iterrows():  # from the top setting down
+        if not np.isfinite(r['decode x']):
+            unit = 'MHz lock' if col == 'clock MHz' else 'W cap'
+            raise ValueError(f'the sweep has no {decode} row at the '
+                             f'{r[col]:,.0f} {unit}')
+        if r[col] >= top:  # not a lowered setting for decode
+            continue
+        if r['decode x'] - 1 > r['decode noise']:
+            break
+        floor = int(r[col])
+    return floor
+
 def clock_effect(log, train='train-8192', decode='decode-b1'):
     """What a lower SM clock costs (E5): the training step and batch-1
     decode at each locked clock against the default-clock run (and, if
-    the power-cap arm ran, the same under each cap). attrs['decode_floor']:
+    the power-cap arm ran, the same under each cap in attrs['caps'], whose
+    attrs['decode_floor'] is the lowest cap below the default limit down
+    to which decode stays within its noise). attrs['decode_floor']:
     the lowest lock down to which every lowered lock keeps decode within
     its noise (None if decode slows at every lowered clock; noise as in
     _effect_table); attrs['decode_mhz']: the clock decode ran at by
@@ -43721,16 +43821,7 @@ def clock_effect(log, train='train-8192', decode='decode-b1'):
     for lock, run in sorted(_misreported_locks(mm).items()):
         print(f'the {lock * 1e3:,.0f} MHz lock ran the SM at about '
               f'{run * 1e3:,.0f} MHz (the product\'s rate), not as reported')
-    floor = None
-    for _, r in table.iterrows():  # from the top lock down
-        if not np.isfinite(r['decode x']):
-            raise ValueError(f'the sweep has no {decode} row at the '
-                             f'{r["clock MHz"]:,.0f} MHz lock')
-        if r['clock MHz'] >= d0.sm_mhz:  # not a lowered clock for decode
-            continue
-        if r['decode x'] - 1 > r['decode noise']:
-            break
-        floor = int(r['clock MHz'])
+    floor = _decode_floor(table, 'clock MHz', d0.sm_mhz, decode)
     table.attrs['decode_floor'] = floor
     table.attrs['decode_mhz'] = float(d0.sm_mhz)  # below it: a lowered lock
     if floor is None:
@@ -43742,6 +43833,18 @@ def clock_effect(log, train='train-8192', decode='decode-b1'):
     if (log.kind == 'cap').any():
         caps = _effect_table(log, 'cap', train, decode)[0]
         d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
+        top = log.attrs.get('power_limit_w') or caps['cap W'].max()
+        cap = _decode_floor(caps, 'cap W', top, decode)
+        caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, float(top)
+        print(f'caps at the default clocks; x against the default '
+              f'({top:.0f} W)')
+        if cap is None:
+            print('decode at b = 1 slows beyond its noise under every '
+                  'lowered cap')
+        else:
+            r = caps.set_index('cap W').loc[cap]
+            print(f'decode at b = 1 within its noise down to a {cap} W cap; '
+                  f'the training step there takes {r["train x"]:.2f}x as long')
         table.attrs['caps'] = caps
     return table
 

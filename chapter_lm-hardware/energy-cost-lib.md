@@ -597,9 +597,14 @@ measure, `finally` reset); the guards live here:
   `-rgc` after the job cover a `kill -9`.
 
 The power-cap arm (`_cap_sweep`, `nvidia-smi -pl`) runs only when a
-configuration's `caps` is not empty; ruling H1 covers clocks only, so every
-configuration has `caps=()` until the author allows `-pl`. With the arm on,
-`_HWSmi` carries the default limit and every reset restores it too.
+configuration's `caps` is not empty. The author allowed `-pl` on
+2026-11-28 under H1's rules (inside a job holding the card's lock, no
+other user's process on the card, the default limit restored on exit and
+at once when a foreign process appears), so the box configuration caps
+the card at 150, 225, 300, 375 and 450 W (the default) at the default
+clocks (`lm-hw-buildbox-clocksweep-v2`); the smoke and the A100
+configurations have none. With the arm on, `_HWSmi` carries the default
+limit and every reset restores it too.
 
 E4's edge rule is pre-registered: if the matrix product's least energy per
 FLOP is at the lowest lock, the same job sweeps one step lower (`edge`); the
@@ -618,10 +623,10 @@ slope below it, with two or more slopes below).
 ```{.python .input #energy-cost-lib-sweep}
 %%tab pytorch
 #@save
-_HW_CLOCK_CONFIGS = {  # caps=(): no power limit is set (H1 covers clocks)
+_HW_CLOCK_CONFIGS = {  # caps: power limits (W) of the -pl arm, () for none
     'box': dict(clocks=tuple(range(600, 3001, 300)), edge=300,
                 workloads=('matmul-8192', 'decode-b1', 'train-8192'),
-                caps=()),  # with -pl allowed: (150, 225, 300, 375, 450)
+                caps=(150, 225, 300, 375, 450)),  # -pl allowed 2026-11-28
     'smoke': dict(clocks=(1500,), edge=None,
                   workloads=('decode-b1', 'matmul-8192'), caps=()),
     't2': dict(clocks=tuple(range(360, 1411, 150)), edge=210,  # A100 PCIe
@@ -1132,10 +1137,32 @@ _HW_EFFECT_DIGITS = {'clock MHz': 0, 'cap W': 0, 'train MHz': 0,
                      'decode noise': 3}
 
 #@save
+def _decode_floor(table, col, top, decode='decode-b1'):
+    """The lowest setting of table's column col (from the top setting
+    down) down to which every setting below top keeps decode within its
+    noise, or None if decode slows beyond it at the first such setting. A
+    setting at or above top (the clock decode runs at by default, or the
+    default power limit) lowers nothing and is not a floor."""
+    floor = None
+    for _, r in table.iterrows():  # from the top setting down
+        if not np.isfinite(r['decode x']):
+            unit = 'MHz lock' if col == 'clock MHz' else 'W cap'
+            raise ValueError(f'the sweep has no {decode} row at the '
+                             f'{r[col]:,.0f} {unit}')
+        if r[col] >= top:  # not a lowered setting for decode
+            continue
+        if r['decode x'] - 1 > r['decode noise']:
+            break
+        floor = int(r[col])
+    return floor
+
+#@save
 def clock_effect(log, train='train-8192', decode='decode-b1'):
     """What a lower SM clock costs (E5): the training step and batch-1
     decode at each locked clock against the default-clock run (and, if
-    the power-cap arm ran, the same under each cap). attrs['decode_floor']:
+    the power-cap arm ran, the same under each cap in attrs['caps'], whose
+    attrs['decode_floor'] is the lowest cap below the default limit down
+    to which decode stays within its noise). attrs['decode_floor']:
     the lowest lock down to which every lowered lock keeps decode within
     its noise (None if decode slows at every lowered clock; noise as in
     _effect_table); attrs['decode_mhz']: the clock decode ran at by
@@ -1152,16 +1179,7 @@ def clock_effect(log, train='train-8192', decode='decode-b1'):
     for lock, run in sorted(_misreported_locks(mm).items()):
         print(f'the {lock * 1e3:,.0f} MHz lock ran the SM at about '
               f'{run * 1e3:,.0f} MHz (the product\'s rate), not as reported')
-    floor = None
-    for _, r in table.iterrows():  # from the top lock down
-        if not np.isfinite(r['decode x']):
-            raise ValueError(f'the sweep has no {decode} row at the '
-                             f'{r["clock MHz"]:,.0f} MHz lock')
-        if r['clock MHz'] >= d0.sm_mhz:  # not a lowered clock for decode
-            continue
-        if r['decode x'] - 1 > r['decode noise']:
-            break
-        floor = int(r['clock MHz'])
+    floor = _decode_floor(table, 'clock MHz', d0.sm_mhz, decode)
     table.attrs['decode_floor'] = floor
     table.attrs['decode_mhz'] = float(d0.sm_mhz)  # below it: a lowered lock
     if floor is None:
@@ -1173,6 +1191,18 @@ def clock_effect(log, train='train-8192', decode='decode-b1'):
     if (log.kind == 'cap').any():
         caps = _effect_table(log, 'cap', train, decode)[0]
         d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
+        top = log.attrs.get('power_limit_w') or caps['cap W'].max()
+        cap = _decode_floor(caps, 'cap W', top, decode)
+        caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, float(top)
+        print(f'caps at the default clocks; x against the default '
+              f'({top:.0f} W)')
+        if cap is None:
+            print('decode at b = 1 slows beyond its noise under every '
+                  'lowered cap')
+        else:
+            r = caps.set_index('cap W').loc[cap]
+            print(f'decode at b = 1 within its noise down to a {cap} W cap; '
+                  f'the training step there takes {r["train x"]:.2f}x as long')
         table.attrs['caps'] = caps
     return table
 ```

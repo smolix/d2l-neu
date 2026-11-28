@@ -256,12 +256,14 @@ Triad above 1.2 x 88.5 = 106, did not fire), so
 the committed numbers stand; its Copy, about 120 GB/s, is higher because
 the copy loop becomes memcpy, whose non-temporal stores skip the
 write-allocate read. Both say the DIMMs move about 120 GB/s, near 60% of
-8 x DDR4-3200 (204.8 GB/s), a speed assumed, not read. Evidence: no cell
+8 x DDR4-3200 (204.8 GB/s), the configured speed read with dmidecode (fix
+run 2, 2026-11-28: eight 32 GB dual-rank RDIMMs, one per channel, 3200
+MT/s configured; no longer assumed). Evidence: no cell
 prints the binary's numbers; they come from the committed 16-thread sample
 (tools/lm_data/hw/samples/box_stream_16t.txt: Copy 123, Triad 88), read by
 test_parse_stream, so quote only "about 90" and "about 120" and name the
 source in a sentence (a compiled STREAM run on this box). The datasheet
-line now prints "8 x DDR4-3200, assumed" and the triad's traffic with the
+line now prints "8 x DDR4-3200, read" and the triad's traffic with the
 write-allocate read, "with write-allocate 118 (58%)": 118 GB/s, not 119. -->
 
 ```{.python .input #memory-tiers-four-cards}
@@ -334,8 +336,10 @@ The node's DRAM, CXL, LPDDR5X and the hard disk have no point here. -->
 
 <!-- Placeholder (prose): fix pass F5 (claim M8): the comparison gains the
 host-DRAM row, the torch bench's read against 8 x 25.6 = 204.8 GB/s (0.54),
-labelled "read (torch bench)"; its note says the DIMM speed is assumed
-(EDAC shows 8 channels x 2 ranks, not the speed; dmidecode needs root). M8
+labelled "read (torch bench)"; its note "DDR4-3200, read" says the DIMM
+speed was read, the configured speed (with sudo -n dmidecode -t memory, fix run 2: 3200 MT/s on all eight
+channels, one dual-rank RDIMM each; author ruling 2026-11-28 drops
+"assumed"). M8
 partly holds: GDDR and the RAID 1 pair within 20%, the host link (M1) and
 host DRAM below; the "not compared" sentence above goes. -->
 

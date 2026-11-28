@@ -2686,6 +2686,67 @@ class TestMemoryTiers(unittest.TestCase):
         self.assertAlmostEqual(
             t.set_index('tier').measured_bw_gbs['host_dram'], 110.0)
 
+    def test_bound_call(self):
+        """The CPU benches run in a fresh CPU-only process with OpenMP
+        threads bound one per core (box-storage v2): the child sees the
+        binding and no GPU, returns the function's JSON result, and a
+        failure raises with the child's last line."""
+        r = d2l._bound_call('_stream_kernels', 2, 2**22, 2, threads=2)
+        self.assertEqual((r['threads'], r['nbytes']), (2, 2**22))
+        self.assertGreater(r['triad'], 0)
+        self.assertEqual(d2l._HW_BIND, dict(OMP_PROC_BIND='spread',
+                                            OMP_PLACES='cores'))
+        with mock.patch.object(d2l.subprocess, 'run') as run:
+            run.return_value = mock.Mock(returncode=0, stdout='noise\n3.5\n')
+            self.assertEqual(d2l._bound_call('_stream_best', [2], 10,
+                                             threads=2), 3.5)
+            env = run.call_args.kwargs['env']
+            d2l._bound_call('_adam_seconds', 10, 2, threads=2, gpu=True)
+            gpu_env = run.call_args.kwargs['env']
+        self.assertEqual((env['OMP_PROC_BIND'], env['OMP_PLACES'],
+                          env['CUDA_VISIBLE_DEVICES'], env['OMP_NUM_THREADS']),
+                         ('spread', 'cores', '', '2'))
+        self.assertEqual(gpu_env.get('CUDA_VISIBLE_DEVICES'),
+                         os.environ.get('CUDA_VISIBLE_DEVICES'))
+        self.assertEqual(env['PYTHONPATH'].split(os.pathsep)[0], REPO)
+        with self.assertRaisesRegex(RuntimeError, 'bound _no_such failed'):
+            d2l._bound_call('_no_such', threads=1)
+
+    def test_storage_spread(self):
+        """regen_storage_prepare writes the same 'spread' entry into every
+        process folder: (max - min) / median of the CPU AdamW time and of
+        host DRAM's kernels between the processes; the live checks take
+        the larger of it and their own noise."""
+        dram = [dict(read=r, copy=70.0, triad=t, triad_mad=0.001,
+                     by_threads={'8': dict(triad=t - 5), '16': dict(triad=t)})
+                for r, t in ((110.0, 88.0), (112.0, 89.0), (111.0, 79.0))]
+        with tempfile.TemporaryDirectory() as root:
+            meta = dict(name='box-storage', entry='dram', config={},
+                        env=dict(contended=False))
+            for i, (r, a) in enumerate(zip(dram, (3.4e-10, 3.5e-10,
+                                                  3.4e-10))):
+                p = os.path.join(root, f'proc{i}')
+                os.makedirs(p)
+                d2l._hw_write(os.path.join(p, 'dram.json.gz'), r, meta)
+                d2l._hw_write(os.path.join(p, 'cpu-adam.json.gz'), a,
+                              dict(meta, entry='cpu-adam'))
+            d2l.regen_storage_prepare(root, 3)
+            parts = [d2l._hw_read(os.path.join(root, f'proc{i}',
+                                               'spread.json.gz'))
+                     for i in range(3)]
+        self.assertTrue(all(x == parts[0][0] for x, _ in parts))
+        spread, meta = parts[0]
+        self.assertEqual((meta['entry'], meta['config']), ('spread', {}))
+        self.assertAlmostEqual(spread['dram']['triad'], 10 / 88)
+        self.assertAlmostEqual(spread['dram']['read'], 2 / 111)
+        self.assertEqual(spread['dram']['copy'], 0.0)
+        self.assertAlmostEqual(spread['dram_by_threads']['16'], 10 / 88)
+        self.assertAlmostEqual(spread['dram_by_threads']['8'], 10 / 83)
+        self.assertAlmostEqual(spread['cpu-adam'], 0.1 / 3.4)
+        # a result without the entry (box-storage v1) has no spread
+        with mock.patch.object(d2l, '_hw_box_file', return_value=None):
+            self.assertEqual(d2l._storage_spread(), {})
+
     def test_parse_stream(self):
         text = read(os.path.join(SAMPLES, 'box_stream_16t.txt'))
         r = d2l.parse_stream(text)
@@ -2865,7 +2926,7 @@ class TestMemoryTiers(unittest.TestCase):
         self.assertTrue(lines[0].startswith('host DRAM, torch bench: '))
         self.assertIn('triad 90 GB/s (triad at 16 threads)', lines[0])
         self.assertNotIn('STREAM', ' '.join(lines))  # the binary's name only
-        self.assertTrue(lines[1].startswith('8 x DDR4-3200, assumed: 204.8'))
+        self.assertTrue(lines[1].startswith('8 x DDR4-3200, read: 204.8'))
         self.assertIn('triad 44%, with write-allocate 120 (59%)', lines[1])
         self.assertTrue(all(len(x) <= 80 for x in lines))
         lines, _ = lines_of(self, d2l._show_fio, fio)
@@ -2907,7 +2968,7 @@ class TestMemoryTiers(unittest.TestCase):
         self.assertEqual(dram_row.measured, 110.0)  # the read, not the triad
         self.assertAlmostEqual(dram_row.datasheet, 204.8)
         self.assertAlmostEqual(dram_row.fraction, 110 / 204.8)
-        self.assertEqual(dram_row.note, 'DDR4-3200, assumed')
+        self.assertEqual(dram_row.note, 'DDR4-3200, read')
         self.assertEqual(set(compare.note) - {''}, {dram_row.note})
         self.assertFalse(any('STREAM' in t for t in compare.index))
         nvme = [t for t in compare.index if 'RAID 1' in t]
@@ -2919,7 +2980,7 @@ class TestMemoryTiers(unittest.TestCase):
         dram_line = [x for x in lines if x.startswith('host DRAM')][0]
         self.assertIn('204.8', dram_line)
         self.assertIn('0.54', dram_line)
-        self.assertTrue(dram_line.endswith('DDR4-3200, assumed'))
+        self.assertTrue(dram_line.endswith('DDR4-3200, read'))
         self.assertTrue(all(len(x) <= 80 for x in lines))
         # The page's M8 assert on these fractions: GDDR 0.94 and the drives
         # 0.73 here, so the synthetic frame fails it where the box passes.
@@ -2931,7 +2992,7 @@ class TestMemoryTiers(unittest.TestCase):
             gbs, channels, note = d2l._dram_sheet()
             again = d2l.plot_tiers(committed_tiers(), m)
         self.assertAlmostEqual(gbs, 8 * 2933 * 8 / 1e3)
-        self.assertEqual((channels, note), (8, 'DDR4-2933, configured'))
+        self.assertEqual((channels, note), (8, 'DDR4-2933, read'))
         self.assertAlmostEqual(
             again.datasheet['host DRAM, read (torch bench)'], 187.712)
         # An assumed speed must be the tier table's figure.
@@ -4746,7 +4807,7 @@ class TestEnergyCost(unittest.TestCase):
                               r'(.*?)```', text, re.S).group(1)
                  for i in ('energy-cost-dvfs', 'energy-cost-cap-effect',
                            'energy-cost-clock-sweep-def')}
-        log = clock_log()
+        log = clock_log(caps=True)
         log.attrs.update(source='committed sweep', a100=None)
         scope = dict(d2l=d2l, np=np, pd=pd)
 
@@ -4764,7 +4825,9 @@ class TestEnergyCost(unittest.TestCase):
             for i in ('energy-cost-dvfs', 'energy-cost-cap-effect'):
                 exec(cells[i].replace('%%tab pytorch\n', ''), scope)
         d2l.plt.close('all')
-        self.assertEqual(scope['floor'], 1200)
+        self.assertEqual(scope['effect'].attrs['decode_floor'], 1200)
+        self.assertEqual(scope['floor'], 300)  # E5 on caps: 300 W keeps
+        self.assertTrue(scope['row']['train x'] > 1.1)  # decode, not training
         self.assertTrue(scope['near'])
         # E4 restated: f* more than a step away, the least energy at the
         # power curve's knee, passes; at neither, the assert fails
@@ -4778,21 +4841,23 @@ class TestEnergyCost(unittest.TestCase):
         flat.loc[mm, 'power_w'] = 15 + 130 * f
         with self.assertRaises(AssertionError):
             run('energy-cost-dvfs', flat)
-        # E5 restated (no floor): decode slows at every lowered clock by
-        # about as much as training (step-time ratios within 10%) passes ...
-        alike = clock_log()
-        dec = alike.workload == 'decode-b1'
-        alike.loc[dec, 'step_ms'] = (3.0 / 100) * alike.loc[
-            alike.workload == 'train-8192', 'step_ms'].to_numpy()
-        alike.loc[dec, 'step_mad_ms'] = 0.003  # 2,400 MHz (x 1.04): no floor
-        out = run('energy-cost-cap-effect', alike)
-        self.assertIn('slows beyond its noise at every lowered clock', out)
-        # ... and decode slowing by 10% while training doubles fails it
-        slow = clock_log()
-        lowered = (slow.kind == 'clock') & (slow.workload == 'decode-b1')
-        slow.loc[lowered, 'step_ms'] *= 1.1
+        out = run('energy-cost-cap-effect', log)
+        self.assertIn('decode at b = 1 within its noise down to a 300 W cap',
+                      out)
+        # E5's fallback: decode slowing beyond its noise under every lowered
+        # cap passes and says so (stated as measured) ...
+        slow = clock_log(caps=True)
+        capped = (slow.kind == 'cap') & (slow.setting == 300)
+        slow.loc[capped & (slow.workload == 'decode-b1'), 'step_ms'] *= 1.1
+        out = run('energy-cost-cap-effect', slow)
+        self.assertIn('slows beyond its noise under every lowered cap', out)
+        # ... and a cap that keeps decode but leaves training unslowed fails
+        free = clock_log(caps=True)
+        t = free.workload == 'train-8192'
+        free.loc[capped & t, 'step_ms'] = free.loc[
+            (free.kind == 'default') & t, 'step_ms'].iloc[0]
         with self.assertRaises(AssertionError):
-            run('energy-cost-cap-effect', slow)
+            run('energy-cost-cap-effect', free)
         # the method on the page stays short: no guard, poll or retry code
         sweep = cells['energy-cost-clock-sweep-def']
         self.assertLessEqual(len(sweep.splitlines()), 16)
@@ -5265,8 +5330,11 @@ class TestClockSweep(unittest.TestCase):
         self.assertEqual(c['smoke']['clocks'], (1500,))
         self.assertEqual(set(c['smoke']['workloads']),
                          {'decode-b1', 'matmul-8192'})
-        for name, cfg in c.items():  # H1 covers clocks only: no -pl
-            self.assertEqual(cfg['caps'], (), name)
+        # -pl allowed (2026-11-28): the box sweep caps the card; the smoke
+        # and the A100 campaign do not
+        self.assertEqual(c['box']['caps'], (150, 225, 300, 375, 450))
+        for name in ('smoke', 't2'):
+            self.assertEqual(c[name]['caps'], (), name)
         self.assertEqual(d2l.HW_ARTIFACTS['box-clocksweep'],
                          ('lm-hw-buildbox-clocksweep-v1', 'tar'))
         self.assertEqual(d2l.HW_JOBS['box-clocksweep'][0], 'hw_clock_regen')

@@ -20,9 +20,9 @@
 # D2L_HW_GPU_LOCK_DIR=<dir> (the GPU-lock helper's lock folder): refuse to start unless
 # <dir>/gpu<gpu>.lock is held (by the helper that runs this script), as ruling H1 requires.
 #
-# The power-cap arm (nvidia-smi -pl) runs only when the configuration's caps are not empty (none
-# is, until the author allows -pl); then the default limit is read first and restored by every
-# reset.
+# The power-cap arm (nvidia-smi -pl) runs only when the configuration's caps are not empty (the
+# box configuration's, since the author allowed -pl on 2026-11-28 under H1's rules); then the
+# default limit is read first and restored by every reset.
 #
 # D2L_HW_DRYRUN=1 prints every sudo command instead of running it (here and in the library).
 # Test hooks: D2L_HW_PYTHON (the interpreter), D2L_HW_NVIDIA_SMI (nvidia-smi for the queries).

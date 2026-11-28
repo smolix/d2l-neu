@@ -297,10 +297,10 @@ shards (or, before their upload, the builder's local output); T2 reads the
 local Qwen-tokenized shards (`uint32`, never hosted), built by
 `tools/build_pretraining_data.py --stage cpt-qwen-traces` the first time a
 regeneration needs them (it downloads 2.8 GB of parquet and takes about
-4 minutes of CPU). Most traces stop at the dataset's generation cap: the
-manifest counts each split's documents and tokens by ending (complete;
-closed but long enough that the answer may be cut; never closing the
-`<think>` block). The book is evaluation only: its held-out sections
+4 minutes of CPU). Most of the dataset's traces stop at its generation
+cap; the corpus keeps the complete ones only (`</think>` present, below the
+length cap), and the manifest counts each split's documents and tokens by
+ending (all complete). The book is evaluation only: its held-out sections
 (`shards['val_book']`) are built from the book corpus on first use under
 either tokenizer (seconds; deterministic), and its train sections are not
 in the shards at all.
@@ -457,8 +457,9 @@ def trace_conversations():
     """The 500 held-out reasoning-trace conversations of the section's
     corpus (OpenThoughts3-1.2M; no training document asks their
     questions), in id order: a DataFrame with doc_id, question_id, domain,
-    source and messages (role, content). Most replies stop at the
-    dataset's generation cap, many inside the <think> block. Local only,
+    source and messages (role, content). Every reply is complete (its
+    </think> present, below the length cap: the corpus keeps complete
+    traces only). Local only,
     written by tools/build_pretraining_data.py --stage cpt-qwen-traces,
     which runs the first time they are needed; when the manifest is
     committed, the ids must be the ones it lists (ids_sha1)."""

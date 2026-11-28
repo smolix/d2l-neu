@@ -26715,8 +26715,9 @@ def trace_conversations():
     """The 500 held-out reasoning-trace conversations of the section's
     corpus (OpenThoughts3-1.2M; no training document asks their
     questions), in id order: a DataFrame with doc_id, question_id, domain,
-    source and messages (role, content). Most replies stop at the
-    dataset's generation cap, many inside the <think> block. Local only,
+    source and messages (role, content). Every reply is complete (its
+    </think> present, below the length cap: the corpus keeps complete
+    traces only). Local only,
     written by tools/build_pretraining_data.py --stage cpt-qwen-traces,
     which runs the first time they are needed; when the manifest is
     committed, the ids must be the ones it lists (ids_sha1)."""

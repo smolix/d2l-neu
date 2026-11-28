@@ -89,6 +89,9 @@ d2l.DATA_HUB['lm-traces-val-v1'] = (
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v3'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v3.json.gz',
     '2c0d67094de0309473f81bfbae303105d210df4f')
+d2l.DATA_HUB['lm-cpt-t1-v2'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-t1-v2.json.gz',
+    '51edf294d61d1bf05e5f740936f7fc83e4d11131')
 ```
 
 The section's results. A regeneration run shows a result it has not

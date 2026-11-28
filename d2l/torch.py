@@ -26463,6 +26463,9 @@ d2l.DATA_HUB['lm-traces-val-v1'] = (
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v3'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v3.json.gz',
     '2c0d67094de0309473f81bfbae303105d210df4f')
+d2l.DATA_HUB['lm-cpt-t1-v2'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-t1-v2.json.gz',
+    '51edf294d61d1bf05e5f740936f7fc83e4d11131')
 
 d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'] = (
     'lm-cpt-qwen-manifest-v3', 'json-table')
@@ -28604,6 +28607,15 @@ d2l.DATA_HUB['lm-r2-16k-pi-v1'] = (
 d2l.DATA_HUB['lm-r2-16k-yarn-v1'] = (
     d2l.LM_DATA_URL + 'lm-r2-16k-yarn-v1.safetensors',
     'aa606cf42aca9bfea1169b40f99fa2148e0b9792')
+d2l.DATA_HUB['lm-lc-probe-v1'] = (
+    d2l.LM_DATA_URL + 'lm-lc-probe-v1.json.gz',
+    '2e13d7a2648ef148ffb9cb419544242b923a9c01')
+d2l.DATA_HUB['lm-lc-t1-v2'] = (
+    d2l.LM_DATA_URL + 'lm-lc-t1-v2.json.gz',
+    'e56dc9b09d730d85109a19e01f111c579fbee42d')
+d2l.DATA_HUB['lm-lc-evals-v2'] = (
+    d2l.LM_DATA_URL + 'lm-lc-evals-v2.json.gz',
+    '0dc428298d068e69742e4a753b2e762155ff5849')
 
 d2l.PRETRAIN_ARTIFACTS['lc-zeroshot'] = (  # the zero-shot part
     'lm-lc-evals-v2', 'json-table')
@@ -31163,7 +31175,7 @@ d2l.DATA_HUB['lm-decode-rates-v1'] = (
     '880e2466382e722c88cc880fb4cf2cf991cc62de')
 
 d2l.PRETRAIN_ARTIFACTS['decode-rates'] = (
-    'lm-decode-rates-v2', 'json-table')
+    'lm-decode-rates-v3', 'json-table')
 
 DECODE_LIMIT_GIB = 22.5  # a configuration above this is infeasible
 
@@ -31531,11 +31543,25 @@ def _profile_ops(run):
     events = trace['traceEvents'] if isinstance(trace, dict) else trace
     return sum(_kernel_census(events).values())
 
+def _per_layer_cache(args):
+    """(token, ks, vs, pos) with the stacked caches split into one separate
+    tensor per layer (copies; same values). The compiled step needs them:
+    a write into one layer's view of a stacked graph input makes inductor
+    copy the whole cache once per layer (Qwen3-0.6B: 9.9 ms per step
+    instead of 2.0 at context 1,024). The eager step is the same either
+    way (3.24 / 3.22 ms).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    token, ks, vs, pos = args
+    return (token, [k.clone() for k in ks.unbind(0)],
+            [v.clone() for v in vs.unbind(0)], pos)
+
 def _decode_stacks(model, ctx, new_tokens, repeats=3):
     """Batch 1: GPU operations per step of the eager step and of the
-    compiled one (torch.compile, max-autotune without its own CUDA graphs;
-    then captured as a CUDA graph like the eager step), and the compiled
-    step's milliseconds (median and quartiles).
+    compiled one (torch.compile, max-autotune without its own CUDA graphs,
+    on a cache of one tensor per layer, _per_layer_cache; then captured as
+    a CUDA graph like the eager step), and the compiled step's
+    milliseconds (median and quartiles).
 
     Defined in :numref:`sec_lm_budgets`"""
     import warnings
@@ -31546,6 +31572,7 @@ def _decode_stacks(model, ctx, new_tokens, repeats=3):
             args = _decode_state(model, 1, ctx, new_tokens)
             step = _decode_step(model, ctx + new_tokens)
             if kind == 'compiled':
+                args = _per_layer_cache(args)
                 step = torch.compile(step, mode='max-autotune-no-cudagraphs')
             for _ in range(3):  # warm-up (and compilation)
                 step(*args)

@@ -78,6 +78,15 @@ d2l.DATA_HUB['lm-r2-16k-pi-v1'] = (
 d2l.DATA_HUB['lm-r2-16k-yarn-v1'] = (
     d2l.LM_DATA_URL + 'lm-r2-16k-yarn-v1.safetensors',
     'aa606cf42aca9bfea1169b40f99fa2148e0b9792')
+d2l.DATA_HUB['lm-lc-probe-v1'] = (
+    d2l.LM_DATA_URL + 'lm-lc-probe-v1.json.gz',
+    '2e13d7a2648ef148ffb9cb419544242b923a9c01')
+d2l.DATA_HUB['lm-lc-t1-v2'] = (
+    d2l.LM_DATA_URL + 'lm-lc-t1-v2.json.gz',
+    'e56dc9b09d730d85109a19e01f111c579fbee42d')
+d2l.DATA_HUB['lm-lc-evals-v2'] = (
+    d2l.LM_DATA_URL + 'lm-lc-evals-v2.json.gz',
+    '0dc428298d068e69742e4a753b2e762155ff5849')
 ```
 
 The section's results and inputs. The evaluations of the needle probe are

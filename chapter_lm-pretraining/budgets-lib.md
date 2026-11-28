@@ -33,16 +33,17 @@ The decode rates are measured on one whole RTX 4090 by
 `python tools/lm_regen.py decode-rates` (under the GPU-lock helper, no
 other process on the card, default clocks; about an hour once the Qwen3
 weights are cached: the compiled stack's autotuning and four vLLM engine
-starts take most of it). Version 2 (fix pass) adds the anatomy of a
-batch-1 step to version 1's rates; `lm-decode-rates-v1` stays registered
-until version 2 is, then its registration goes and the pruning tool lists
-it.
+starts take most of it). Version 3 (fix pass) adds the anatomy of a
+batch-1 step to version 1's rates; version 2 timed the compiled stack on
+the stacked cache (`_per_layer_cache` says why that was slow) and is never
+registered. `lm-decode-rates-v1` stays registered until version 3 is, then
+its registration goes and the pruning tool lists both.
 
 ```{.python .input #budgets-lib-artifacts}
 %%tab pytorch
 #@save
 d2l.PRETRAIN_ARTIFACTS['decode-rates'] = (
-    'lm-decode-rates-v2', 'json-table')
+    'lm-decode-rates-v3', 'json-table')
 
 #@save
 DECODE_LIMIT_GIB = 22.5  # a configuration above this is infeasible
@@ -487,11 +488,24 @@ def _profile_ops(run):
     return sum(_kernel_census(events).values())
 
 #@save
+def _per_layer_cache(args):
+    """(token, ks, vs, pos) with the stacked caches split into one separate
+    tensor per layer (copies; same values). The compiled step needs them:
+    a write into one layer's view of a stacked graph input makes inductor
+    copy the whole cache once per layer (Qwen3-0.6B: 9.9 ms per step
+    instead of 2.0 at context 1,024). The eager step is the same either
+    way (3.24 / 3.22 ms)."""
+    token, ks, vs, pos = args
+    return (token, [k.clone() for k in ks.unbind(0)],
+            [v.clone() for v in vs.unbind(0)], pos)
+
+#@save
 def _decode_stacks(model, ctx, new_tokens, repeats=3):
     """Batch 1: GPU operations per step of the eager step and of the
-    compiled one (torch.compile, max-autotune without its own CUDA graphs;
-    then captured as a CUDA graph like the eager step), and the compiled
-    step's milliseconds (median and quartiles)."""
+    compiled one (torch.compile, max-autotune without its own CUDA graphs,
+    on a cache of one tensor per layer, _per_layer_cache; then captured as
+    a CUDA graph like the eager step), and the compiled step's
+    milliseconds (median and quartiles)."""
     import warnings
     row = {}
     with torch.inference_mode(), warnings.catch_warnings():
@@ -500,6 +514,7 @@ def _decode_stacks(model, ctx, new_tokens, repeats=3):
             args = _decode_state(model, 1, ctx, new_tokens)
             step = _decode_step(model, ctx + new_tokens)
             if kind == 'compiled':
+                args = _per_layer_cache(args)
                 step = torch.compile(step, mode='max-autotune-no-cudagraphs')
             for _ in range(3):  # warm-up (and compilation)
                 step(*args)

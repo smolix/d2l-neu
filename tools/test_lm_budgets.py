@@ -332,6 +332,55 @@ class DecodeStepTest(unittest.TestCase):
     def test_qwen_qk_norm(self):
         self.check(toy_qwen())
 
+    def test_per_layer_cache(self):
+        """The compiled stack's cache: one separate tensor per layer, equal
+        values, no shared storage; the step gives the same logits and
+        writes on it as on the stacked cache (run step fix: the stacked
+        layout made the compiled Qwen3 steps 3x slower than eager)."""
+        model = toy_qwen()
+        ctx, max_len = 9, 16
+        args = d2l._decode_state(model, 2, ctx, max_len - ctx)
+        token, ks, vs, pos = args
+        token.random_(0, 97)
+        _, ks2, vs2, _ = d2l._per_layer_cache(args)
+        self.assertEqual(len(ks2), len(model.blks))
+        ptrs = {t.untyped_storage().data_ptr() for t in [ks, *ks2, *vs2]}
+        self.assertEqual(len(ptrs), 1 + 2 * len(model.blks))
+        for i in range(len(ks2)):
+            self.assertTrue(torch.equal(ks2[i], ks[i]))
+            self.assertTrue(torch.equal(vs2[i], vs[i]))
+        tok2, pos2 = token.clone(), pos.clone()
+        step = d2l._decode_step(model, max_len)
+        with torch.inference_mode():
+            for _ in range(3):
+                a = step(token, ks, vs, pos)
+                b = step(tok2, ks2, vs2, pos2)
+                torch.testing.assert_close(a, b, atol=0, rtol=0)
+        self.assertTrue(torch.equal(torch.stack(ks2), ks))
+        self.assertEqual(int(pos2), ctx + 3)
+
+    def test_compiled_stack_gets_per_layer_cache(self):
+        """_decode_stacks compiles the step on the per-layer cache and the
+        eager step on the stacked one (CPU, GPU parts stubbed)."""
+        seen = []
+
+        def fake_compile(fn, mode=None):
+            def run(token, ks, vs, pos):
+                seen.append((type(ks), type(vs)))
+                return fn(token, ks, vs, pos)
+            return run
+        with mock.patch.object(torch, 'compile', fake_compile), \
+                mock.patch.object(d2l, '_profile_ops', return_value=7), \
+                mock.patch.object(d2l, '_graph',
+                                  lambda step, args: lambda: step(*args)), \
+                mock.patch.object(d2l, '_time_steps',
+                                  return_value=(1.0, 0.9, 1.1)):
+            row = d2l._decode_stacks(toy_qwen(), 9, 4)
+        self.assertTrue(seen)
+        self.assertTrue(all(k is list and v is list for k, v in seen))
+        self.assertEqual(row['compiled_ms'], 1.0)
+        self.assertEqual((row['eager_ops'], row['compiled_ops']), (7, 7))
+
     def test_estimate(self):
         self.assertEqual(d2l._decode_estimate(10, 4, 2, 8, 5),
                          (20 + 64 + 60) / 2**30)
@@ -391,12 +440,12 @@ class ShapesAndPendingTest(unittest.TestCase):
             kernel_us=0.9, kernel_q1=0.89, kernel_q3=0.91)])
         with in_chapter(), mock.patch.object(d2l, '_rerun_dir',
                                              return_value=self.tmp):
-            path = os.path.join(self.tmp, 'lm-decode-rates-v2.json.gz')
+            path = os.path.join(self.tmp, 'lm-decode-rates-v3.json.gz')
             d2l._write_result(path, 'json-table', dict(
                 rates=table, stacks=stacks, box=box), dict(
                 config=dict(models=['r2'], batches=[1], ctx=1024,
                             new_tokens=128), label=''))
-            hub = {'lm-decode-rates-v2': ('x', 'y')}
+            hub = {'lm-decode-rates-v3': ('x', 'y')}
             with mock.patch.dict(d2l.DATA_HUB, hub), mock.patch.object(
                     d2l, 'download_keyed', return_value=path):
                 dec = d2l.decode_rates(['r2'], (1,), 1024, 128)
@@ -904,11 +953,14 @@ class DecodeAnatomyTest(unittest.TestCase):
         self.assertIn('llm.collective_rpc(engine_mode)', src)
 
     def test_no_replaced_key_read(self):
-        """F50: the page reads lm-decode-rates-v2; v1 occurs only in its
-        registration (gone once v2 is registered: then nowhere)."""
+        """F50 (run step: v3): the page reads lm-decode-rates-v3; v1 occurs
+        only in its registration (gone once v3 is registered: then
+        nowhere); v2 (compiled stack on the stacked cache) nowhere."""
         old = 'lm-decode-rates-v1'
         self.assertEqual(d2l.PRETRAIN_ARTIFACTS['decode-rates'][0],
-                         'lm-decode-rates-v2')
+                         'lm-decode-rates-v3')
+        with open(d2l.__file__) as f:
+            self.assertNotIn('lm-decode-rates-v2', f.read())
         self.assertNotIn(old, ''.join(page_cells().values()))
         with open(d2l.__file__) as f:
             lib = f.read()

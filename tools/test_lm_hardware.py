@@ -2565,13 +2565,16 @@ class TestInferenceX(unittest.TestCase):
         self.assertEqual(d2l._hw_ix_format('float16', 'x'), (2, 'fp16'))
 
     def test_empty_selection_raises(self):
-        """Fix F7 review: no mapped chip near the median interactivity
-        raises a ValueError that says so."""
+        """Fix F7 review, run 2 review L5: rows of chips outside the table
+        do not move the interactivity point (the median is over the table's
+        chips), and a snapshot with none of them raises."""
         slow = ''.join(f'llama70b,B300,vllm,fp8,fp8,none,1024,1024,64,8,5000,'
                        f'{u},abc,x\n' for u in (200, 210, 220, 230, 240))
-        with self.assertRaisesRegex(ValueError, r'no H100, .* row within 0\.9 '
-                                    'of the median 200 tokens/s per user'):
-            self._snap(self.FIXTURE + slow)
+        self.assertEqual(self._snap(self.FIXTURE + slow).user_tps,
+                         self._snap(self.FIXTURE).user_tps)
+        head = self.FIXTURE.splitlines()[0] + '\n'
+        with self.assertRaisesRegex(ValueError, r'no H100, .* row'):
+            self._snap(head + slow)
 
     def test_unmodelled_precision_raises(self):
         """Fix F7: a format ServingModel does not model raises, naming it
@@ -2689,14 +2692,14 @@ class TestInferenceX(unittest.TestCase):
         cannot hold the weights named."""
         snap = self._snap(self.DSR1)
         self.assertIs(snap.model_cfg, d2l.HW_SHAPES['deepseek-r1-0528'])
-        self.assertEqual((snap.user_tps, snap.context), (43.9225, 8704))
+        self.assertEqual((snap.user_tps, snap.context), (44.502, 8704))
         t = snap.table.set_index('chip')
         self.assertEqual(t.framework.to_dict(),
                          {'H200 SXM': 'trt', 'MI355X': 'atom'})
         self.assertFalse(t.dp_attention.any())
         specs = committed_specs()
         lines, r = lines_of(self, d2l.rank_against, snap, specs)
-        self.assertIn('InferenceX: DeepSeek-R1-0528, 44 tokens/s per user, '
+        self.assertIn('InferenceX: DeepSeek-R1-0528, 45 tokens/s per user, '
                       'context 8,704', lines)
         self.assertIn('Kendall tau over 2 chips: 1.00 (ordered alike on 1 of '
                       '1 pairs)', lines)
@@ -2717,9 +2720,19 @@ class TestInferenceX(unittest.TestCase):
                                 kv_bytes=1)  # layers split: one cache
         self.assertEqual(r.predicted['Groq LPU'],
                          d2l._tps_at(groq, snap.user_tps, 8704))
+        # rows with data-parallel attention are not compared (the attention
+        # weights on every chip are not modelled); unknown flags raise
         dp = self._snap(self.DSR1.replace('32,8,1,false', '32,8,1,true'))
-        r_dp = lines_of(self, d2l.rank_against, dp, specs)[1]
-        self.assertGreater(r_dp.predicted['MI355X'], r.predicted['MI355X'])
+        self.assertFalse(dp.table.dp_attention.any())
+        self.assertNotEqual(dp.table.set_index('chip').conc.get('MI355X'), 32)
+        with self.assertRaisesRegex(ValueError, 'true or false'):
+            self._snap(self.DSR1.replace('32,8,1,false', '32,8,1,yes'))
+        with self.assertRaisesRegex(ValueError, 'dp_attention column'):
+            cols = pd.read_csv(io.StringIO(self.DSR1)).drop(
+                columns='dp_attention')
+            self._snap(cols.to_csv(index=False))
+        with self.assertRaisesRegex(ValueError, 'no spec_decoding'):
+            self._snap(self.DSR1.replace(',none,', ',,', 1))
 
     def test_tps_at(self):
         m = d2l.ServingModel(d2l.HW_SHAPES['dense-70b'],

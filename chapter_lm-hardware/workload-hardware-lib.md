@@ -1278,8 +1278,12 @@ empty one raises rather than taking the weights' format); a format
 absent from the snapshot get the (weights, KV) pair most of its chips ran
 (ties to the wider) and are predicted, not ranked. An MLA configuration at
 tensor-parallel degree tp holds its cache tp times (each chip serves some of
-the heads, and every head reads the whole latent), unless the row ran data-
-parallel attention (`dp_attention`, the sequences split over the chips).
+the heads, and every head reads the whole latent). Rows with data-parallel
+attention (`dp_attention` true, the sequences split over the chips) are
+not compared: every chip then holds all attention weights, which
+`ServingModel` does not model. `spec_decoding` and (for an MLA model)
+`dp_attention` must be given on every row; the rows must share one ISL and
+OSL; the interactivity point is the median over the chips of the table.
 While no snapshot is registered, the reader returns a pending `Snapshot`
 (false) with the setting the predictions use then: the dense 70B shape, FP8,
 50 tokens/s per user, a 2,048-token context.
@@ -1340,7 +1344,8 @@ def _hw_ix_label(dtype_bytes):
 def _read_snapshot(path, slack=0.9):
     """A Snapshot from an InferenceX snapshot.csv of one model (in
     _HW_IX_MODELS): rows with speculative decoding dropped; the
-    interactivity point is the median tokens/s per user; per chip, of its
+    interactivity point is the median tokens/s per user of the table's
+    chips (rows with data-parallel attention not compared); per chip, of its
     rows within slack of that point, the one with the most tokens/s per GPU
     (with its tensor-parallel degree, precision and attention layout).
     Every row's weights and KV precision are read first (an unmodelled or
@@ -1362,14 +1367,33 @@ def _read_snapshot(path, slack=0.9):
         _hw_ix_format(p, w) for p, w in zip(df.precision, df.row)])
     df['kv_bytes'], df['kv_fmt'] = zip(*[
         _hw_ix_format(k, w + ', KV') for k, w in zip(df.kv_precision, df.row)])
-    df = df[df.spec_decoding.astype(str).str.strip().str.lower() == 'none']
+    spec = df.spec_decoding.fillna('').astype(str).str.strip().str.lower()
+    if (spec == '').any():
+        raise ValueError(f'{df.row[spec == ""].iloc[0]}: no spec_decoding')
+    df = df[spec == 'none']
     if df.empty:
         raise ValueError('no snapshot row without speculative decoding')
+    flags = {'true': True, 'false': False}
     if 'dp_attention' not in df:
-        df['dp_attention'] = False
-    df['dp_attention'] = df.dp_attention.astype(str).str.lower() == 'true'
+        if d2l._hw_mla(d2l.HW_SHAPES[key]):  # 1 or tp cache copies
+            raise ValueError('an MLA snapshot needs a dp_attention column')
+        df['dp_attention'] = 'false'
+    dp = df.dp_attention.fillna('').astype(str).str.strip().str.lower()
+    if not dp.isin(list(flags)).all():
+        raise ValueError(f'{df.row[~dp.isin(list(flags))].iloc[0]}: '
+                         'dp_attention is true or false')
+    df['dp_attention'] = dp.map(flags)
+    # data-parallel attention replicates the attention weights on every
+    # chip, which ServingModel does not model: such rows are not compared
+    df = df[~df.dp_attention]
+    for c in ('isl', 'osl'):
+        if df[c].nunique() != 1:
+            raise ValueError(f'snapshot rows have several {c} values')
+    df = df[df.chip.notna()]  # the chips of the table only
+    if df.empty:
+        raise ValueError(f'no {", ".join(_HW_IX_CHIPS)} row')
     u = float(df.tps_per_user.median())
-    ok = df[df.chip.notna() & (df.tps_per_user >= slack * u)]
+    ok = df[df.tps_per_user >= slack * u]
     if ok.empty:
         raise ValueError(f'no {", ".join(_HW_IX_CHIPS)} row within {slack} '
                          f'of the median {u:.0f} tokens/s per user')
@@ -1491,7 +1515,8 @@ def rank_against(snap, specs, chips=('H100 SXM', 'H200 SXM', 'B200', 'MI355X',
         'predicted': 'predicted tok/s/GPU',
         'inferencex': 'InferenceX', 'rank': 'rank',
         'ix_rank': 'InferenceX rank'})
-    both = t.dropna(subset=['inferencex']) if snap else t.iloc[:0]
+    both = (t.dropna(subset=['inferencex', 'predicted']) if snap
+            else t.iloc[:0])
     if not snap:
         fmt = _hw_ix_label(snap.dtype_bytes)
         print('InferenceX snapshot not committed yet: predictions only')
@@ -1505,7 +1530,7 @@ def rank_against(snap, specs, chips=('H100 SXM', 'H200 SXM', 'B200', 'MI355X',
         k, n = _pairs_agree(x, y)
         print(f'Kendall tau over {len(both)} chips: {_kendall_tau(x, y):.2f}'
               f' (ordered alike on {k} of {n} pairs)')
-    absent = [c for c in t.index if c not in both.index]
+    absent = [c for c in t.index if c not in both.index and c not in unfit]
     if snap and absent:
         print(textwrap.fill(
             'predicted at the snapshot\'s most common precision, '

@@ -766,6 +766,14 @@ class ArmsEndToEndTest(Fixtures):
                  mock.patch.object(d2l, '_load_into_hf', load),
                  mock.patch.object(d2l, 'score_gsm8k', score),
                  mock.patch.object(d2l, 'gsm8k_items', lambda n, seed: [])]
+        # the toy T2 parts stand on their own: hide the committed T1 result
+        # (lm-cpt-t1-v2, registered in the run step), which a pending T2
+        # call shows as its stand-in after checking it against the page's
+        # T1 configuration, not this toy one
+        t1_key = d2l.PRETRAIN_ARTIFACTS['cpt-t1'][0]
+        extra.append(mock.patch.dict(d2l.DATA_HUB, {
+            k: v for k, v in d2l.DATA_HUB.items() if k != t1_key},
+            clear=True))
         with tempfile.TemporaryDirectory() as root, contextlib.ExitStack() \
                 as stack, contextlib.redirect_stdout(io.StringIO()):
             for p in self.patches(root) + extra:

@@ -69,6 +69,16 @@ rule.
 Fix pass F7 (TestInferenceX): the snapshot precision per row (weights and
 KV, each chip predicted at its own), an unmodelled format raising, the
 pending predictions equal to the committed cell.
+Fix pass F8, option (ii) (TestInferenceX, TestDeepSeekShape): the
+snapshot's model mapped to a shape (rows of another model or two models
+refused), speculative-decoding rows dropped, kv_precision and
+spec_decoding required and an empty KV precision refused, 4-bit refused in
+the KV column and in a dropped row; the ranking on a DeepSeek-R1-0528
+fixture (one pair, MLA's cache on each tensor-parallel chip, the chips that
+cannot hold the weights named); HW_SHAPES['deepseek-r1-0528']: 671.0B and
+37.6B parameters by an independent count and against Transformers' meta
+model, MLA's 576 cached values per token and layer, the shared expert
+always read; the dense 70B and Qwen3 counts and caches unchanged.
 Fix pass F10 (TestLiveConfigs): every live check (host DRAM, CPU AdamW,
 the offloaded run, the latency sweep, TCP, gloo and NCCL sockets) measures
 a configuration of the committed tar, through the page's call with the
@@ -1723,6 +1733,120 @@ class TestServingModel(unittest.TestCase):
         self.assertAlmostEqual(slow.L_crit() * 2, m.L_crit())
 
 
+class TestDeepSeekShape(unittest.TestCase):
+    """F8 option (ii): HW_SHAPES['deepseek-r1-0528'] and what ServingModel
+    reads of it: a mixture of experts with a shared expert and dense first
+    layers, MLA; the existing shapes' counts unchanged."""
+    def setUp(self):
+        self.shape = d2l.HW_SHAPES['deepseek-r1-0528']
+        self.h200 = committed_specs().loc['H200 SXM']
+        self.m = d2l.ServingModel(self.shape, self.h200, dtype_bytes=1,
+                                  kv_bytes=1)
+
+    def test_params(self):
+        """671.0B total and 37.6B active, by an independent count from the
+        configuration's fields (the collection step's formula, less the
+        router's score-correction bias, a buffer and not a parameter)."""
+        c = self.shape
+        d, H, L, k = c.hidden_size, 128, 61, 3
+        qk, kv, r, v = 128 + 64, 512, 64, 128
+        attn = (d * 1536 + 1536 + 1536 * H * qk + d * (kv + r) + kv
+                + kv * H * (128 + v) + H * v * d)
+        expert, router = 3 * d * 2048, 256 * d
+        rest = 2 * 129280 * d + d + L * (attn + 2 * d) + k * 3 * d * 18432
+        total = rest + (L - k) * (257 * expert + router)
+        active = rest + (L - k) * (9 * expert + router)
+        self.assertEqual(self.m.n_params(), (total, active))
+        self.assertEqual(self.m.n_params(), (671026404352, 37552282624))
+        self.assertEqual(round(total / 1e9, 1), 671.0)
+        self.assertEqual(round(active / 1e9, 1), 37.6)
+        self.assertEqual(self.m.experts(), (256, 8, 2048, 58))
+        self.assertEqual(self.m.weight_bytes(), total)  # FP8
+
+    def test_params_against_meta_model(self):
+        """The same count as Transformers' DeepSeek-V3 model built on the
+        meta device from the shape (no download)."""
+        import transformers
+        if not hasattr(transformers, 'DeepseekV3Config'):
+            self.skipTest('no DeepSeek-V3 in this Transformers')
+        cfg = transformers.DeepseekV3Config(**{
+            k: v for k, v in self.shape.items() if k != 'architectures'})
+        with quiet(), torch.device('meta'):
+            model = transformers.AutoModelForCausalLM.from_config(cfg)
+        n = sum(p.numel() for p in model.parameters())
+        self.assertEqual(self.m.n_params()[0], n)
+
+    def test_mla_kv_bytes(self):
+        """MLA caches kv_lora_rank + qk_rope_head_dim = 576 values per token
+        and layer, at the KV precision; kv_copies chips hold it each."""
+        self.assertEqual(self.m.kv_bytes_per_token(), 61 * 576)
+        bf16 = d2l.ServingModel(self.shape, self.h200, dtype_bytes=1)
+        self.assertEqual(bf16.kv_bytes_per_token(), 61 * 576 * 2)
+        tp8 = d2l.ServingModel(self.shape, self.h200, dtype_bytes=1,
+                               kv_bytes=1, n_chips=8, kv_copies=8)
+        self.assertEqual(tp8.kv_bytes_per_token(), 8 * 61 * 576)
+        one = d2l.ServingModel(self.shape, self.h200, dtype_bytes=1,
+                               kv_bytes=1, n_chips=8)
+        self.assertEqual(one.max_batch(8704) // 8, tp8.max_batch(8704))
+        self.assertTrue(d2l._hw_mla(self.shape))
+        self.assertEqual(d2l.ServingModel(self.shape, self.h200,
+                                          kv_bytes_override=1000, kv_copies=2)
+                         .kv_bytes_per_token(), 2000)
+
+    def test_bytes_read(self):
+        """Every token reads the shared expert and the dense layers; only
+        the routed experts follow the coverage."""
+        m, d = self.m, 7168
+        lookup = 129280 * d
+        routed = 58 * 256 * 3 * d * 2048
+        self.assertEqual(m.read_bytes(1, 1.0), m.weight_bytes() - lookup)
+        self.assertEqual(m.read_bytes(1, 0.0),
+                         m.weight_bytes() - lookup - routed)
+        self.assertAlmostEqual(m.read_bytes(1),
+                               m.weight_bytes() - lookup - routed * 248 / 256)
+
+    def test_config_names(self):
+        """_hw_cfg adds the Qwen3-MoE names and MLA's mean head width (192-
+        wide scores, 128-wide values) to a DeepSeek-V3 configuration; the
+        shape itself keeps its Hub names."""
+        c = self.m.cfg
+        self.assertEqual((c.num_experts, c.mlp_only_layers,
+                          c.decoder_sparse_step, c.head_dim),
+                         (256, [0, 1, 2], 1, 160))
+        self.assertNotIn('num_experts', self.shape)
+        self.assertEqual(self.m.prefill_crossover(),
+                         self.m.n_body() / (61 * 128 * 160))
+
+    def test_other_shapes_unchanged(self):
+        """The GQA count and cache of the dense 70B shape and of Qwen3 are
+        the formulas they had before MLA and shared experts (kv_copies 1,
+        no shared expert, no MLA)."""
+        h100 = committed_specs().loc['H100 SXM']
+        for cfg in (d2l.HW_SHAPES['dense-70b'],
+                    cached_config(self, 'Qwen/Qwen3-8B'),
+                    cached_config(self, 'Qwen/Qwen3-30B-A3B')):
+            m = d2l.ServingModel(cfg, h100, dtype_bytes=1, kv_bytes=1,
+                                 n_chips=8)
+            self.assertFalse(d2l._hw_mla(m.cfg))
+            self.assertEqual(m.kv_copies, 1)
+            self.assertEqual(m.kv_bytes_per_token(), 2 * cfg.num_hidden_layers
+                             * cfg.num_key_value_heads * cfg.head_dim)
+            E, K, f, n_moe = m.experts()
+            d, L, d_h = cfg.hidden_size, cfg.num_hidden_layers, cfg.head_dim
+            base = (cfg.vocab_size * d * (1 if cfg.tie_word_embeddings else 2)
+                    + d + L * (2 * d * d_h * (cfg.num_attention_heads
+                                              + cfg.num_key_value_heads)
+                               + 2 * d_h + 2 * d)
+                    + (L - n_moe) * 3 * d * cfg.intermediate_size)
+            router = d * E if n_moe else 0
+            self.assertEqual(m.n_params(), (
+                base + n_moe * (E * 3 * d * f + router),
+                base + n_moe * (K * 3 * d * f + router)))
+        self.assertAlmostEqual(d2l.ServingModel(
+            d2l.HW_SHAPES['dense-70b'], h100).n_params()[0] / 1e9, 70.55,
+            places=2)
+
+
 class TestArchConfig(unittest.TestCase):
     def test_reference_arch_accepted(self):
         """Chapter 21's Arch reads like its Transformers configuration
@@ -2279,13 +2403,25 @@ class TestLiveConfigs(unittest.TestCase):
 
 
 class TestInferenceX(unittest.TestCase):
-    FIXTURE = ('model,hw,framework,precision,isl,osl,conc,tp,tps_per_gpu,'
-               'tps_per_user,commit,retrieved\n'
-               'llama70b,H100,vllm,fp8,1024,1024,64,8,1500,50,abc,2026-11-20\n'
-               'llama70b,H200,vllm,fp8,1024,1024,64,8,2200,50,abc,2026-11-20\n'
-               'llama70b,B200,vllm,fp8,1024,1024,64,8,4100,50,abc,2026-11-20\n'
-               'llama70b,MI355X,vllm,fp8,1024,1024,64,8,3600,50,abc,'
+    """The fixtures are of a model 'llama70b' that setUp maps to the dense
+    70B shape (_HW_IX_MODELS knows DeepSeek-R1-0528 only)."""
+    HEAD = ('model,hw,framework,precision,kv_precision,spec_decoding,isl,osl,'
+            'conc,tp,tps_per_gpu,tps_per_user,commit,retrieved\n')
+    FIXTURE = (HEAD +
+               'llama70b,H100,vllm,fp8,fp8,none,1024,1024,64,8,1500,50,abc,'
+               '2026-11-20\n'
+               'llama70b,H200,vllm,fp8,fp8,none,1024,1024,64,8,2200,50,abc,'
+               '2026-11-20\n'
+               'llama70b,B200,vllm,fp8,fp8,none,1024,1024,64,8,4100,50,abc,'
+               '2026-11-20\n'
+               'llama70b,MI355X,vllm,fp8,fp8,none,1024,1024,64,8,3600,50,abc,'
                '2026-11-20\n')
+
+    def setUp(self):
+        models = mock.patch.dict(d2l._HW_IX_MODELS,
+                                 {'llama70b': ('dense-70b', 'dense 70B')})
+        models.start()
+        self.addCleanup(models.stop)
 
     def test_pending(self):
         snap = d2l.inferencex_snapshot()
@@ -2307,7 +2443,7 @@ class TestInferenceX(unittest.TestCase):
             path = os.path.join(d, 'snapshot.csv')
             with open(path, 'w') as f:
                 f.write(self.FIXTURE)
-            snap = d2l._read_snapshot(path, d2l.HW_SHAPES['dense-70b'])
+            snap = d2l._read_snapshot(path)
         self.assertTrue(snap)
         self.assertEqual((snap.dtype_bytes, snap.context), (1, 1536))
         lines, t = lines_of(self, d2l.rank_against, snap, committed_specs())
@@ -2333,13 +2469,14 @@ class TestInferenceX(unittest.TestCase):
         self.assertEqual(d2l._pairs_agree([1, 2, 3], [3, 2, 1]), (0, 3))
         self.assertEqual(d2l._pairs_agree([1, 1, 3], [1, 2, 3]), (2, 3))
         self.assertEqual(d2l._pairs_agree([5], [5]), (0, 0))
-        tie = self.FIXTURE.replace('MI355X,vllm,fp8,1024,1024,64,8,3600',
-                                   'MI355X,vllm,fp8,1024,1024,64,8,4100')
+        tie = self.FIXTURE.replace('MI355X,vllm,fp8,fp8,none,1024,1024,64,8,'
+                                   '3600', 'MI355X,vllm,fp8,fp8,none,1024,'
+                                   '1024,64,8,4100')
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'snapshot.csv')
             with open(path, 'w') as f:
                 f.write(tie)
-            snap = d2l._read_snapshot(path, d2l.HW_SHAPES['dense-70b'])
+            snap = d2l._read_snapshot(path)
         lines, t = lines_of(self, d2l.rank_against, snap, committed_specs())
         self.assertEqual((t.ix_rank['B200'], t.ix_rank['MI355X']), (1, 1))
         self.assertEqual(t.ix_rank['H200 SXM'], 3)
@@ -2347,15 +2484,15 @@ class TestInferenceX(unittest.TestCase):
     def test_duplicate_rows(self):
         """Several rows per chip (TP degrees, interactivity points): the best
         tokens/s per GPU near the median interactivity point, its TP."""
-        extra = ('llama70b,H100,vllm,fp8,1024,1024,64,4,1700,48,abc,'
+        extra = ('llama70b,H100,vllm,fp8,fp8,none,1024,1024,64,4,1700,48,abc,'
                  '2026-11-20\n'
-                 'llama70b,H100,vllm,fp8,1024,1024,256,8,3000,20,abc,'
+                 'llama70b,H100,vllm,fp8,fp8,none,1024,1024,256,8,3000,20,abc,'
                  '2026-11-20\n')
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'snapshot.csv')
             with open(path, 'w') as f:
                 f.write(self.FIXTURE + extra)
-            snap = d2l._read_snapshot(path, d2l.HW_SHAPES['dense-70b'])
+            snap = d2l._read_snapshot(path)
         t = snap.table.set_index('chip')
         self.assertTrue(t.index.is_unique)
         self.assertEqual(t.loc['H100 SXM', 'tp'], 4)
@@ -2368,22 +2505,21 @@ class TestInferenceX(unittest.TestCase):
             path = os.path.join(d, 'snapshot.csv')
             with open(path, 'w') as f:
                 f.write(text)
-            return d2l._read_snapshot(path, d2l.HW_SHAPES['dense-70b'])
+            return d2l._read_snapshot(path)
 
     def test_per_row_precision(self):
         """Fix F7: precision per row (weights and KV), each chip predicted
         at its own; unmeasured chips at the most common (weights, KV)
         pair."""
-        mixed = (self.FIXTURE.replace('H100,vllm,fp8', 'H100,vllm,bf16')
-                 .replace('B200,vllm,fp8', 'B200,vllm,FP8-E4M3')
-                 .replace('2026-11-20\n', '2026-11-20,{}\n')
-                 .replace('retrieved\n', 'retrieved,kv_precision\n'))
-        mixed = mixed.format('', 'bf16', 'fp8', '')
+        mixed = (self.FIXTURE
+                 .replace('H100,vllm,fp8,fp8', 'H100,vllm,bf16,bf16')
+                 .replace('H200,vllm,fp8,fp8', 'H200,vllm,fp8,bf16')
+                 .replace('B200,vllm,fp8', 'B200,vllm,FP8-E4M3'))
         snap = self._snap(mixed)
         t = snap.table.set_index('chip')
         self.assertEqual(t.dtype_bytes.to_dict(), {
             'H100 SXM': 2, 'H200 SXM': 1, 'B200': 1, 'MI355X': 1})
-        self.assertEqual(t.kv_bytes.to_dict(), {  # empty KV: the weights'
+        self.assertEqual(t.kv_bytes.to_dict(), {
             'H100 SXM': 2, 'H200 SXM': 2, 'B200': 1, 'MI355X': 1})
         self.assertEqual((snap.dtype_bytes, snap.kv_bytes), (1, 1))  # 2 of 4
         specs = committed_specs()
@@ -2400,8 +2536,8 @@ class TestInferenceX(unittest.TestCase):
                                   dtype_bytes=w, kv_bytes=kv)
             want = d2l._tps_at(sm, snap.user_tps, snap.context)
             self.assertEqual(r.predicted[chip], want, chip)
-        bf16 = self._snap(self.FIXTURE.replace('H100,vllm,fp8',
-                                               'H100,vllm,bf16'))
+        bf16 = self._snap(self.FIXTURE.replace('H100,vllm,fp8,fp8',
+                                               'H100,vllm,bf16,bf16'))
         uniform = self._snap(self.FIXTURE)
         self.assertLess(lines_of(self, d2l.rank_against, bf16, specs)[1]
                         .predicted['H100 SXM'],
@@ -2411,11 +2547,11 @@ class TestInferenceX(unittest.TestCase):
     def test_default_pair_and_names(self):
         """Fix F7 review: the default is a (weights, KV) pair a measured chip
         ran (a tie: the wider pair); fp16 prints as fp16, not bf16."""
-        kvcol = (self.FIXTURE.replace('retrieved\n', 'retrieved,kv_precision\n')
-                 .replace('2026-11-20\n', '2026-11-20,{}\n'))
-        crossed = (kvcol.replace('H200,vllm,fp8', 'H200,vllm,bf16')
-                   .replace('MI355X,vllm,fp8', 'MI355X,vllm,bf16')
-                   .format('bf16', 'fp8', 'bf16', 'fp8'))
+        crossed = (self.FIXTURE
+                   .replace('H100,vllm,fp8,fp8', 'H100,vllm,fp8,bf16')
+                   .replace('H200,vllm,fp8,fp8', 'H200,vllm,bf16,fp8')
+                   .replace('B200,vllm,fp8,fp8', 'B200,vllm,fp8,bf16')
+                   .replace('MI355X,vllm,fp8,fp8', 'MI355X,vllm,bf16,fp8'))
         snap = self._snap(crossed)  # FP8/bf16 twice, bf16/FP8 twice
         self.assertEqual((snap.dtype_bytes, snap.kv_bytes), (2, 1))
         lines, r = lines_of(self, d2l.rank_against, snap, committed_specs())
@@ -2431,8 +2567,8 @@ class TestInferenceX(unittest.TestCase):
     def test_empty_selection_raises(self):
         """Fix F7 review: no mapped chip near the median interactivity
         raises a ValueError that says so."""
-        slow = ''.join(f'llama70b,B300,vllm,fp8,1024,1024,64,8,5000,{u},abc,x\n'
-                       for u in (200, 210, 220, 230, 240))
+        slow = ''.join(f'llama70b,B300,vllm,fp8,fp8,none,1024,1024,64,8,5000,'
+                       f'{u},abc,x\n' for u in (200, 210, 220, 230, 240))
         with self.assertRaisesRegex(ValueError, r'no H100, .* row within 0\.9 '
                                     'of the median 200 tokens/s per user'):
             self._snap(self.FIXTURE + slow)
@@ -2448,13 +2584,21 @@ class TestInferenceX(unittest.TestCase):
             self._snap(self.FIXTURE.replace('B200,vllm,fp8', 'B200,vllm,fp4'))
         with self.assertRaisesRegex(ValueError, "nan"):  # not recorded
             self._snap(self.FIXTURE.replace('B200,vllm,fp8', 'B200,vllm,'))
-        b300 = 'llama70b,B300,vllm,nvfp4,1024,1024,64,8,5000,50,abc,x\n'
+        b300 = ('llama70b,B300,vllm,nvfp4,fp8,none,1024,1024,64,8,5000,50,abc,'
+                'x\n')
         with self.assertRaisesRegex(ValueError, 'nvfp4'):  # unmapped chip too
             self._snap(self.FIXTURE + b300)
-        kv = (self.FIXTURE.replace('retrieved\n', 'retrieved,kv_precision\n')
-              .replace('2026-11-20\n', '2026-11-20,auto\n'))
+        mtp = ('llama70b,B200,vllm,mxfp4,fp8,mtp,1024,1024,64,8,9000,50,abc,'
+               'x\n')
+        with self.assertRaisesRegex(ValueError, 'mxfp4'):  # a dropped row too
+            self._snap(self.FIXTURE + mtp)
+        kv = self.FIXTURE.replace(',fp8,none,', ',auto,none,')
         with self.assertRaisesRegex(ValueError, "KV: precision 'auto'"):
             self._snap(kv)
+        kv4 = self.FIXTURE.replace('B200,vllm,fp8,fp8', 'B200,vllm,fp8,fp4')
+        with self.assertRaisesRegex(ValueError, r"row 4 \(B200\), KV: "
+                                    "precision 'fp4'"):
+            self._snap(kv4)
         self.assertEqual(d2l._hw_ix_format('bfloat16', 'x'), (2, 'bf16'))
         self.assertEqual(d2l._hw_ix_format(' FP8_e4m3fn ', 'x'), (1, 'FP8'))
 
@@ -2479,6 +2623,103 @@ class TestInferenceX(unittest.TestCase):
             self.assertEqual(predicted, f'{t.predicted[chip]:,.0f}', chip)
         self.assertIn('(dense 70B, FP8, 50 tokens/s per user, context 2,048)',
                       lines)
+
+    def test_one_known_model(self):
+        """F8 option (ii): the model column maps to a configuration
+        (_HW_IX_MODELS); rows of two models, or of a model not in the
+        table, are refused."""
+        other = ('qwen3-32b,B200,vllm,fp8,fp8,none,1024,1024,64,8,4000,50,'
+                 'abc,x\n')
+        with self.assertRaisesRegex(ValueError, 'llama70b, qwen3-32b'):
+            self._snap(self.FIXTURE + other)
+        with self.assertRaisesRegex(ValueError, 'rows are of qwen3-32b; one '
+                                    'model of'):
+            self._snap(self.HEAD + other)
+        snap = self._snap(self.FIXTURE)
+        self.assertIs(snap.model_cfg, d2l.HW_SHAPES['dense-70b'])
+        self.assertEqual(snap.model, 'dense 70B')
+        self.assertEqual(d2l._HW_IX_MODELS['deepseek-ai/DeepSeek-R1-0528'],
+                         ('deepseek-r1-0528', 'DeepSeek-R1-0528'))
+
+    def test_speculative_rows_dropped(self):
+        """Rows with speculative decoding (MTP) are dropped: a faster MTP
+        row never wins a chip, and an MTP-only snapshot raises."""
+        mtp = ('llama70b,B200,vllm,fp8,fp8,mtp,1024,1024,64,8,6000,55,abc,x\n'
+               'llama70b,H100,vllm,fp8,fp8,eagle,1024,1024,64,8,2500,52,abc,'
+               'x\n')
+        snap = self._snap(self.FIXTURE + mtp)
+        t = snap.table.set_index('chip')
+        self.assertEqual(t.tps_per_gpu.to_dict(), {
+            'H100 SXM': 1500, 'H200 SXM': 2200, 'B200': 4100, 'MI355X': 3600})
+        self.assertEqual(snap.user_tps, 50)  # the median of the kept rows
+        with self.assertRaisesRegex(ValueError, 'without speculative'):
+            self._snap(self.FIXTURE.replace(',none,', ',mtp,'))
+
+    def test_required_columns_and_empty_kv(self):
+        """kv_precision and spec_decoding are required, and an empty KV
+        precision raises (never the weights' format)."""
+        for col in ('kv_precision', 'spec_decoding'):
+            rows = [l.split(',') for l in self.FIXTURE.splitlines()]
+            i = rows[0].index(col)
+            text = ''.join(','.join(r[:i] + r[i + 1:]) + '\n' for r in rows)
+            with self.assertRaisesRegex(ValueError, f'no column {col}'):
+                self._snap(text)
+        empty = self.FIXTURE.replace('H200,vllm,fp8,fp8', 'H200,vllm,fp8,')
+        with self.assertRaisesRegex(ValueError, r'row 3 \(H200\), KV: '
+                                    'precision nan'):
+            self._snap(empty)
+
+    DSR1 = ('model,hw,framework,precision,kv_precision,spec_decoding,isl,osl,'
+            'conc,tp,ep,dp_attention,tps_per_gpu,tps_per_user\n'
+            'deepseek-ai/DeepSeek-R1-0528,H200,trt,fp8,fp8,none,8192,1024,16,'
+            '8,8,false,85.06,44.502\n'
+            'deepseek-ai/DeepSeek-R1-0528,H200,trt,fp8,fp8,none,8192,1024,64,'
+            '8,8,true,175.975,24.006\n'
+            'deepseek-ai/DeepSeek-R1-0528,MI355X,atom,fp8,fp8,none,8192,1024,'
+            '32,8,1,false,166.251,43.343\n'
+            'deepseek-ai/DeepSeek-R1-0528,MI355X,sglang,fp8,fp8_e4m3,none,'
+            '8192,1024,16,8,1,false,120.881,63.908\n'
+            'deepseek-ai/DeepSeek-R1-0528,MI355X,sglang,fp8,fp8_e4m3,mtp,'
+            '8192,1024,32,8,1,false,400,45\n')
+
+    def test_rank_dsr1_fixture(self):
+        """A DeepSeek-R1-0528 snapshot of two chips: its shape, the
+        interactivity point (median of the rows without MTP), one pair
+        ranked, MLA's cache held on each of the tp chips, the chips that
+        cannot hold the weights named."""
+        snap = self._snap(self.DSR1)
+        self.assertIs(snap.model_cfg, d2l.HW_SHAPES['deepseek-r1-0528'])
+        self.assertEqual((snap.user_tps, snap.context), (43.9225, 8704))
+        t = snap.table.set_index('chip')
+        self.assertEqual(t.framework.to_dict(),
+                         {'H200 SXM': 'trt', 'MI355X': 'atom'})
+        self.assertFalse(t.dp_attention.any())
+        specs = committed_specs()
+        lines, r = lines_of(self, d2l.rank_against, snap, specs)
+        self.assertIn('InferenceX: DeepSeek-R1-0528, 44 tokens/s per user, '
+                      'context 8,704', lines)
+        self.assertIn('Kendall tau over 2 chips: 1.00 (ordered alike on 1 of '
+                      '1 pairs)', lines)
+        self.assertEqual((r['rank']['MI355X'], r['rank']['H200 SXM']), (1, 2))
+        self.assertEqual(r.ix_rank.dropna().to_dict(),
+                         {'H200 SXM': 2, 'MI355X': 1})
+        for chip in ('H200 SXM', 'MI355X', 'B200'):
+            sm = d2l.ServingModel(snap.model_cfg, specs.loc[chip], n_chips=8,
+                                  dtype_bytes=1, kv_bytes=1, kv_copies=8)
+            self.assertEqual(r.predicted[chip],
+                             d2l._tps_at(sm, snap.user_tps, 8704), chip)
+        self.assertTrue(math.isnan(r.predicted['H100 SXM']))  # 671 GB
+        self.assertIn('H100 SXM, RTX 4090: no prediction (the weights and '
+                      "one sequence's cache do not fit the chips)",
+                      ' '.join(' '.join(lines).split()))
+        groq = d2l.ServingModel(snap.model_cfg, specs.loc['Groq LPU'],
+                                n_chips=int(r.tp['Groq LPU']), dtype_bytes=1,
+                                kv_bytes=1)  # layers split: one cache
+        self.assertEqual(r.predicted['Groq LPU'],
+                         d2l._tps_at(groq, snap.user_tps, 8704))
+        dp = self._snap(self.DSR1.replace('32,8,1,false', '32,8,1,true'))
+        r_dp = lines_of(self, d2l.rank_against, dp, specs)[1]
+        self.assertGreater(r_dp.predicted['MI355X'], r.predicted['MI355X'])
 
     def test_tps_at(self):
         m = d2l.ServingModel(d2l.HW_SHAPES['dense-70b'],

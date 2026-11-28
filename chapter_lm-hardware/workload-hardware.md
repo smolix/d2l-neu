@@ -103,14 +103,17 @@ parameters. -->
 %%tab pytorch
 class ServingModel:  #@save
     """Time and memory of serving a dense Qwen3 or Qwen3-MoE configuration
-    on n_chips identical chips (a chip_specs row): weights of dtype_bytes,
-    KV entries of kv_bytes (or kv_bytes_override bytes per token), the
-    fraction mem_util of memory usable. A calibration (hw_calibrate)
+    (or DeepSeek-V3's, with MLA and a shared expert) on n_chips identical
+    chips (a chip_specs row): weights of dtype_bytes, KV entries of
+    kv_bytes (or kv_bytes_override bytes per token), held kv_copies times
+    (MLA's latent split over heads by tensor parallelism: on every chip),
+    the fraction mem_util of memory usable. A calibration (hw_calibrate)
     replaces the datasheet's FLOP/s and bandwidth by measured ones."""
     def __init__(self, cfg, chip, calib=None, dtype_bytes=2, kv_bytes=2,
-                 mem_util=0.9, kv_bytes_override=None, n_chips=1):
+                 mem_util=0.9, kv_bytes_override=None, n_chips=1,
+                 kv_copies=1):
         self.cfg, self.calib = d2l._hw_cfg(cfg), dict(calib or {})
-        self.n_chips = n_chips
+        self.n_chips, self.kv_copies = n_chips, kv_copies
         self.dtype_bytes, self.kv_bytes = dtype_bytes, kv_bytes
         self.kv_override = kv_bytes_override
         P, beta = d2l.hw_rates(chip, calib, dtype_bytes)  # FLOP/s, byte/s
@@ -141,16 +144,20 @@ def experts(self):
 
 @d2l.add_to_class(ServingModel)  #@save
 def n_params(self):
-    """(total, active): every expert, or the K experts a token uses."""
+    """(total, active): every expert, or the K experts a token uses (and
+    the shared experts every token uses)."""
     c, (E, K, f, n_moe) = self.cfg, self.experts()
     d, n_layers, d_h = c.hidden_size, c.num_hidden_layers, c.head_dim
     attn = 2 * d * d_h * (c.num_attention_heads + c.num_key_value_heads)
     norms = 2 * d_h + 2 * d  # query and key norms, two layer norms
+    if d2l._hw_mla(c):  # MLA: queries, keys and values from latents
+        attn, norms = d2l._hw_mla_params(c)
+    S = getattr(c, 'n_shared_experts', 0) or 0  # used by every token
     embed = c.vocab_size * d * (1 if c.tie_word_embeddings else 2) + d
     base = (embed + n_layers * (attn + norms)
             + (n_layers - n_moe) * 3 * d * c.intermediate_size)
-    return (base + n_moe * (E * 3 * d * f + d * E),
-            base + n_moe * (K * 3 * d * f + d * E))
+    return (base + n_moe * ((E + S) * 3 * d * f + d * E),
+            base + n_moe * ((K + S) * 3 * d * f + d * E))
 ```
 
 <!-- Placeholder (prose): bytes. Capacity holds every weight; a decode step
@@ -169,11 +176,14 @@ def weight_bytes(self):
 
 @d2l.add_to_class(ServingModel)  #@save
 def kv_bytes_per_token(self):
-    if self.kv_override is not None:
-        return self.kv_override
-    c = self.cfg
-    return (2 * c.num_hidden_layers * c.num_key_value_heads * c.head_dim
-            * self.kv_bytes)
+    c, k = self.cfg, self.kv_override
+    if k is None and d2l._hw_mla(c):  # a latent and a rotary key per layer
+        k = (c.num_hidden_layers * (c.kv_lora_rank + c.qk_rope_head_dim)
+             * self.kv_bytes)
+    elif k is None:
+        k = (2 * c.num_hidden_layers * c.num_key_value_heads * c.head_dim
+             * self.kv_bytes)
+    return k * self.kv_copies
 
 @d2l.add_to_class(ServingModel)  #@save
 def n_matmul(self):
@@ -795,20 +805,27 @@ and the model has no inter-chip hops, so its number stays out of the prose
 
 <!-- Placeholder (prose): each chip at its own precision and TP from the snapshot, shown in a precision column; ServingModel models bf16, fp16 and fp8 weights and KV only, so a 4-bit row raises (ruling D3's 4-bit path is built only once a snapshot has such a row; none is committed) (fix F7). -->
 
-<!-- Placeholder (prose): fix pass F11 (claim W6, F8's outcome): no
-InferenceX snapshot is committed. F8 found no redistributable result set
-that meets the plan's model rule (a dense 70B-class or a standard-GQA Qwen3
-model on at least three of H100, H200, B200, MI355X): InferenceX publishes
-end-to-end results only as workflow artifacts kept for 90 days, the Llama-70B
-era's are gone, and the retained ones are MLA, hybrid or sparse-attention
-models. So the cell prints datasheet predictions only (tok/s per GPU at one
-interactivity point, no rank column) and W6 stays pending until the author
-chooses: predictions only, a hand-built DeepSeek-R1 MLA shape, or another
-model's test-branch rows. Until then the text makes no ranking claim against
-InferenceX and does not describe a "committed snapshot with attribution and
-upstream commit" (the paragraph above and the author brief's notebook item 6
-presume one); it may name InferenceX as the public reference a reader can
-compare against by hand. -->
+<!-- Placeholder (prose): claim W6, F8 option (ii) (coordinator's choice,
+2026-11-28). The InferenceX snapshot is DeepSeek-R1-0528 from InferenceX's
+official sweeps: sweep runs on pull requests that the main-branch "Merge
+Ingest" workflow ingested, i.e. results InferenceX publishes. FP8 weights
+and FP8 KV cache, no speculative decoding (MTP rows are dropped), ISL/OSL
+8,192/1,024, single-node aggregated serving, H200 (TensorRT-LLM) and
+MI355X (ATOM and SGLang) only: there is no H100 run, B200 has FP4 runs
+only (refused), and the H200 SGLang run is left out because its recipe
+states no KV precision. So W6 compares one pair of chips, and the text must
+say so. Selection rule: the interactivity point is the median tokens/s per
+user over the rows (about 44), the context ISL + OSL / 2 (8,704); per chip,
+the row with the most output tokens/s per GPU among the rows within 0.9 of
+that point; the datasheet prediction at the same point is ranked against
+it. Option (ii) was chosen over (iii), tencent Hy3-FP8 (H100, H200, B200,
+B300), because Hy3's rows come from end-to-end test runs on unmerged
+branches that InferenceX never ingested or published. ServingModel gained
+what DeepSeek-R1 needs: MLA (576 cached values per token and layer, held
+on each of the tensor-parallel chips), a shared expert and dense first
+layers (671.0B parameters, 37.6B active). Until the snapshot is uploaded
+and registered, the cell prints predictions only, as below; the text makes
+no ranking claim before then. -->
 
 ```{.python .input #workload-hardware-other-chips}
 %%tab pytorch

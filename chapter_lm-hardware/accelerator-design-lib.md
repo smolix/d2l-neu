@@ -113,6 +113,30 @@ d2l.HW_SHAPES['dense-70b'] = d2l.HWShape(
     torch_dtype='bfloat16')
 ```
 
+DeepSeek-R1-0528, the model of the InferenceX snapshot
+(:numref:`sec_lm_workload_hardware`): the fields of its Hub `config.json` at
+revision `4236a6af538feda4548eca9ab308586007567f52` (MIT) that the serving
+model reads, typed in, so nothing is downloaded. It is a mixture of experts
+with one shared expert and three dense layers first, and multi-head latent
+attention (MLA); 671.0B parameters, 37.6B active, the multi-token prediction
+layer (`num_nextn_predict_layers`) not counted.
+
+```{.python .input #accelerator-design-lib-registries-1}
+%%tab pytorch
+#@save
+d2l.HW_SHAPES['deepseek-r1-0528'] = d2l.HWShape(
+    model_type='deepseek_v3', architectures=['DeepseekV3ForCausalLM'],
+    hidden_size=7168, num_hidden_layers=61, num_attention_heads=128,
+    num_key_value_heads=128, q_lora_rank=1536, kv_lora_rank=512,
+    qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128,
+    intermediate_size=18432, moe_intermediate_size=2048,
+    n_routed_experts=256, n_shared_experts=1, num_experts_per_tok=8,
+    first_k_dense_replace=3, moe_layer_freq=1, num_nextn_predict_layers=1,
+    vocab_size=129280, tie_word_embeddings=False,
+    max_position_embeddings=163840, rope_theta=10000, rms_norm_eps=1e-6,
+    hidden_act='silu', attention_bias=False, torch_dtype='bfloat16')
+```
+
 The accelerator-design section's entries: its regeneration, its static table
 and the A100 campaign (C-T2) logs. The `DATA_HUB` entries follow the uploads.
 

@@ -53,6 +53,12 @@ d2l.DATA_HUB['lm-hw-buildbox-workloads-v1'] = (
 d2l.DATA_HUB['lm-hw-buildbox-moe-v1'] = (
     d2l.LM_DATA_URL + 'lm-hw-buildbox-moe-v1.tar',
     '588f52bbf8b2f4037295831bde65b63de33dfd88')
+# TODO(F8, option ii): the InferenceX snapshot (DeepSeek-R1-0528) is packed
+# but not uploaded yet. Once it is, uncomment the entry below; the page then
+# ranks against it (until then it prints predictions only).
+# d2l.DATA_HUB['lm-hw-inferencex-snapshot-v1'] = (
+#     d2l.LM_DATA_URL + 'lm-hw-inferencex-snapshot-v1.tar',
+#     '8b893899d71c186285a782f2f43a6a9eb68c7873')
 ```
 
 ```{.python .input #workload-hardware-lib-jobs}
@@ -77,14 +83,52 @@ d2l._HW_TIERS['t2pair'] = 'T2pair'
 
 `ServingModel` and `TrainStepModel` read a configuration by its Transformers
 names; chapter 21's `Arch` (the reference model's `PretrainConfig.arch`)
-uses short names, so it is renamed on the way in.
+uses short names, so it is renamed on the way in. A DeepSeek-V3
+configuration (DeepSeek-R1, `HW_SHAPES['deepseek-r1-0528']`) names its
+experts differently: `n_routed_experts`, the first `first_k_dense_replace`
+layers dense, every `moe_layer_freq`-th layer after them a mixture of
+experts; it gains the Qwen3-MoE names `experts` reads. Its attention is
+MLA: queries, keys and values come out of low-rank latents
+(`_hw_mla_params` counts them), the cache holds one latent of
+`kv_lora_rank` values and one rotary key of `qk_rope_head_dim` values per
+token and layer, and `head_dim` becomes the mean width of its two attention
+products (192-wide scores, 128-wide values), so that prefill counts their
+FLOPs.
 
 ```{.python .input #workload-hardware-lib-arch-config}
 %%tab pytorch
 #@save
+def _hw_mla(cfg):
+    """True for a configuration with multi-head latent attention."""
+    return bool(getattr(cfg, 'kv_lora_rank', None))
+
+#@save
+def _hw_mla_params(c):
+    """(attention, norm) parameters of one MLA layer: the query (through a
+    latent of q_lora_rank when there is one), the joint key-value latent
+    with the rotary key, its up-projection to keys and values, the output
+    projection; the latents' norms and the two layer norms."""
+    d, H, r = c.hidden_size, c.num_attention_heads, c.qk_rope_head_dim
+    qk, kv, v = c.qk_nope_head_dim + r, c.kv_lora_rank, c.v_head_dim
+    q_r = getattr(c, 'q_lora_rank', None)
+    q = d * q_r + q_r * H * qk if q_r else d * H * qk
+    attn = q + d * (kv + r) + kv * H * (c.qk_nope_head_dim + v) + H * v * d
+    return attn, (q_r or 0) + kv + 2 * d
+
+#@save
 def _hw_cfg(cfg):
     """cfg, or an Arch as an HWShape with the Transformers names that
-    ServingModel and TrainStepModel read (dense, no MoE)."""
+    ServingModel and TrainStepModel read (dense, no MoE), or a DeepSeek-V3
+    configuration with the Qwen3-MoE names of its experts and the mean
+    head width of MLA's two attention products added."""
+    if getattr(cfg, 'model_type', None) == 'deepseek_v3':
+        c = cfg.to_dict()
+        c.update(num_experts=c['n_routed_experts'],
+                 mlp_only_layers=list(range(c['first_k_dense_replace'])),
+                 decoder_sparse_step=c['moe_layer_freq'],
+                 head_dim=(c['qk_nope_head_dim'] + c['qk_rope_head_dim']
+                           + c['v_head_dim']) / 2)
+        return d2l.HWShape(c)
     if 'L' not in getattr(cfg, '_fields', ()):
         return cfg
     L, d, H, H_kv, d_h, f, V, tie = d2l.arch_dims(cfg)
@@ -1218,15 +1262,29 @@ def plot_coverage(cov, formula):
 ## Other Chips and the InferenceX Snapshot
 
 The snapshot (static table `hw-inferencex-snapshot`) is a tar of `snapshot.csv`
-(columns `model, hw, framework, precision, isl, osl, conc, tp, tps_per_gpu,
-tps_per_user, commit, retrieved`), the upstream `LICENSE` and `NOTICE.md`.
-Its rows are one dense 70B-class model (`HW_SHAPES['dense-70b']`) at one
-interactivity point. While it is not committed, the reader returns a pending
-`Snapshot` (false) that still carries the shape, precision and interactivity
-point the predictions use.
+(columns `model, hw, framework, precision, kv_precision, spec_decoding, isl,
+osl, conc, tp, ep, dp_attention, tps_per_gpu, tps_per_user,
+total_tps_per_gpu, image, run_id, commit, retrieved`), the upstream `LICENSE`
+and `NOTICE.md`. Its rows are one model, which `_HW_IX_MODELS` maps to a
+configuration in `HW_SHAPES` (DeepSeek-R1-0528: `deepseek-r1-0528`; a model
+not in the table raises, and so do rows of two models). `tps_per_gpu` is
+InferenceX's output (decode) tokens/s per GPU, what `ServingModel` predicts;
+`total_tps_per_gpu` adds the prompt tokens. Rows with speculative decoding
+(`spec_decoding` other than `none`, such as multi-token prediction) are
+dropped, since the serving model has none. Precision is read per row, for
+the weights (`precision`) and for the KV cache (`kv_precision`, required: an
+empty one raises rather than taking the weights' format); a format
+`ServingModel` does not model (fp4, nvfp4, mxfp4, int4, auto) raises; chips
+absent from the snapshot get the (weights, KV) pair most of its chips ran
+(ties to the wider) and are predicted, not ranked. An MLA configuration at
+tensor-parallel degree tp holds its cache tp times (each chip serves some of
+the heads, and every head reads the whole latent), unless the row ran data-
+parallel attention (`dp_attention`, the sequences split over the chips).
+While no snapshot is registered, the reader returns a pending `Snapshot`
+(false) with the setting the predictions use then: the dense 70B shape, FP8,
+50 tokens/s per user, a 2,048-token context.
 
-<!-- Placeholder (prose): say no snapshot is committed (fix F8); registry line and reader stay. -->
-<!-- Placeholder (prose): precision is read per row (optional column kv_precision, else the row's weights); a format ServingModel does not model (fp4, nvfp4, mxfp4, int4, auto) raises; chips absent from the snapshot get the (weights, KV) pair most of its chips ran, ties to the wider, and the "predicted, not ranked" line names it (fix F7). -->
+<!-- Placeholder (prose): fix F8 item (ii): the snapshot is DeepSeek-R1-0528 (InferenceX's official sweeps, FP8 without speculative decoding, ISL/OSL 8192/1024, H200 and MI355X); built and packed, registered once uploaded (see the W6 placeholder of workload-hardware.md). -->
 
 ```{.python .input #workload-hardware-lib-inferencex}
 %%tab pytorch
@@ -1237,14 +1295,23 @@ _HW_IX_CHIPS = {'H100': 'H100 SXM', 'H200': 'H200 SXM', 'B200': 'B200',
 #@save
 class Snapshot(collections.namedtuple(
         'Snapshot', ['table', 'model_cfg', 'dtype_bytes', 'kv_bytes',
-                     'user_tps', 'context', 'pending'])):
-    """An InferenceX snapshot: per chip (chip_specs names), tensor-parallel
+                     'user_tps', 'context', 'pending', 'model'])):
+    """An InferenceX snapshot of one model (its name model, its
+    configuration model_cfg): per chip (chip_specs names), tensor-parallel
     degree, precision (bytes per weight and per KV entry) and measured
     tokens/s per GPU at user_tps tokens/s per user. dtype_bytes and
     kv_bytes are the formats of the chips the snapshot did not measure:
     the (weights, KV) pair most of its chips ran."""
     def __bool__(self):
         return not self.pending
+
+#@save
+_HW_IX_MODELS = {  # InferenceX model: (HW_SHAPES key, the name printed)
+    'deepseek-ai/DeepSeek-R1-0528': ('deepseek-r1-0528', 'DeepSeek-R1-0528')}
+
+#@save
+_HW_IX_COLUMNS = ('model', 'hw', 'precision', 'kv_precision', 'spec_decoding',
+                  'isl', 'osl', 'tp', 'tps_per_gpu', 'tps_per_user')
 
 #@save
 _HW_IX_FORMATS = {  # name: (bytes per value, the name the tables print)
@@ -1270,24 +1337,37 @@ def _hw_ix_label(dtype_bytes):
     return 'FP8' if dtype_bytes == 1 else 'bf16'
 
 #@save
-def _read_snapshot(path, shape, slack=0.9):
-    """A Snapshot from an InferenceX snapshot.csv: the interactivity point
-    is the median tokens/s per user; per chip, of its rows within slack of
-    that point, the one with the most tokens/s per GPU (with its
-    tensor-parallel degree and precision). Every row's precision is read
-    (an unmodelled one raises); the KV cache's format is the row's
-    kv_precision where recorded, else its weights'. The chips the snapshot
-    did not measure get the (weights, KV) pair most of its chips ran (a
-    tie: the wider pair)."""
-    df = pd.read_csv(path)
+def _read_snapshot(path, slack=0.9):
+    """A Snapshot from an InferenceX snapshot.csv of one model (in
+    _HW_IX_MODELS): rows with speculative decoding dropped; the
+    interactivity point is the median tokens/s per user; per chip, of its
+    rows within slack of that point, the one with the most tokens/s per GPU
+    (with its tensor-parallel degree, precision and attention layout).
+    Every row's weights and KV precision are read first (an unmodelled or
+    empty one raises, in a dropped row too). The chips the snapshot did
+    not measure get the (weights, KV) pair most of its chips ran (a tie:
+    the wider pair)."""
+    df = pd.read_csv(path, dtype={'kv_precision': str})
+    missing = [c for c in _HW_IX_COLUMNS if c not in df]
+    if missing:
+        raise ValueError(f'snapshot has no column {", ".join(missing)}')
+    models = sorted(df.model.astype(str).unique())
+    if len(models) != 1 or models[0] not in _HW_IX_MODELS:
+        raise ValueError(f'snapshot rows are of {", ".join(models)}; one '
+                         f'model of {", ".join(_HW_IX_MODELS)} expected')
+    key, name = _HW_IX_MODELS[models[0]]
+    df['row'] = [f'snapshot row {i + 2} ({hw})' for i, hw in enumerate(df.hw)]
     df['chip'] = df.hw.map(_HW_IX_CHIPS)
-    where = [f'snapshot row {i + 2} ({hw})' for i, hw in enumerate(df.hw)]
     df['dtype_bytes'], df['weights_fmt'] = zip(*[
-        _hw_ix_format(p, w) for p, w in zip(df.precision, where)])
-    kv = df.kv_precision if 'kv_precision' in df else [math.nan] * len(df)
+        _hw_ix_format(p, w) for p, w in zip(df.precision, df.row)])
     df['kv_bytes'], df['kv_fmt'] = zip(*[
-        (d, n) if pd.isna(k) else _hw_ix_format(k, w + ', KV')
-        for k, d, n, w in zip(kv, df.dtype_bytes, df.weights_fmt, where)])
+        _hw_ix_format(k, w + ', KV') for k, w in zip(df.kv_precision, df.row)])
+    df = df[df.spec_decoding.astype(str).str.strip().str.lower() == 'none']
+    if df.empty:
+        raise ValueError('no snapshot row without speculative decoding')
+    if 'dp_attention' not in df:
+        df['dp_attention'] = False
+    df['dp_attention'] = df.dp_attention.astype(str).str.lower() == 'true'
     u = float(df.tps_per_user.median())
     ok = df[df.chip.notna() & (df.tps_per_user >= slack * u)]
     if ok.empty:
@@ -1296,22 +1376,24 @@ def _read_snapshot(path, shape, slack=0.9):
     best = ok.loc[ok.groupby('chip', sort=False).tps_per_gpu.idxmax()]
     pairs = collections.Counter(zip(best.dtype_bytes, best.kv_bytes))
     w, kv = max(pairs, key=lambda p: (pairs[p], sum(p), p))
-    return Snapshot(best.reset_index(drop=True), shape, int(w), int(kv), u,
-                    int(df.isl.iloc[0] + df.osl.iloc[0] // 2), False)
+    return Snapshot(best.reset_index(drop=True), d2l.HW_SHAPES[key], int(w),
+                    int(kv), u, int(df.isl.iloc[0] + df.osl.iloc[0] // 2),
+                    False, name)
 
 #@save
 def inferencex_snapshot():
     """The InferenceX snapshot (Apache-2.0, with LICENSE and NOTICE) once one
     is registered, else a pending Snapshot with the default prediction
     setting (dense 70B shape, FP8 weights and KV, 50 tokens/s per user,
-    2,048-token context). None is committed: no public InferenceX result
-    for a dense 70B-class or standard-GQA Qwen3 model is retained."""
-    shape = d2l.HW_SHAPES['dense-70b']
+    2,048-token context). The snapshot built for it is DeepSeek-R1-0528
+    (InferenceX's official sweeps, FP8, no speculative decoding), registered
+    once uploaded."""
     if not hw_registered('hw-inferencex-snapshot'):
         return Snapshot(pd.DataFrame(columns=['chip', 'tp', 'tps_per_gpu']),
-                        shape, 1, 1, 50.0, 2048, True)
+                        d2l.HW_SHAPES['dense-70b'], 1, 1, 50.0, 2048, True,
+                        'dense 70B')
     return _read_snapshot(os.path.join(_hw_static('hw-inferencex-snapshot'),
-                                       'snapshot.csv'), shape)
+                                       'snapshot.csv'))
 
 #@save
 def _tps_at(sm, u, L):
@@ -1359,7 +1441,11 @@ def rank_against(snap, specs, chips=('H100 SXM', 'H200 SXM', 'B200', 'MI355X',
     weights). With a snapshot, the precision and InferenceX value beside
     them, both ranks over the chips in the snapshot (ties share the best
     rank), Kendall's tau and the pairs ordered alike; pending, predictions
-    only, no rank."""
+    only, no rank. A chip whose chips cannot hold the weights and one
+    sequence's cache gets no prediction, and a line names it. An MLA
+    configuration holds its cache on each of the tp chips (tensor
+    parallelism over heads) unless the row ran data-parallel attention; an
+    SRAM chip splits the layers, and holds it once."""
     W = d2l.ServingModel(snap.model_cfg, specs.loc[chips[0]],
                          dtype_bytes=snap.dtype_bytes).weight_bytes()
     measured = snap.table.set_index('chip') if len(snap.table) else None
@@ -1371,23 +1457,27 @@ def rank_against(snap, specs, chips=('H100 SXM', 'H200 SXM', 'B200', 'MI355X',
         if len(m):
             default = default[:2] + (f'{m.weights_fmt.iloc[0]}/'
                                      f'{m.kv_fmt.iloc[0]}',)
-    rows, formats = {}, {}
+    rows, formats, unfit = {}, {}, []
     for chip in chips:
         row = specs.loc[chip]
-        w, kv, formats[chip] = default
+        (w, kv, formats[chip]), dp = default, False
         if measured is not None and chip in measured.index:
             tp, ix = int(measured.tp[chip]), float(measured.tps_per_gpu[chip])
             r = measured.loc[chip]
-            w, kv = int(r.dtype_bytes), int(r.kv_bytes)
+            w, kv, dp = int(r.dtype_bytes), int(r.kv_bytes), r.dp_attention
             formats[chip] = f'{r.weights_fmt}/{r.kv_fmt}'
         elif row.mem_type == 'SRAM':
             tp, ix = d2l.sram_chips_needed(W, row.mem_gb * 1e9), math.nan
+            dp = True  # layers split over the chips, not heads
         else:
             tp, ix = default_tp, math.nan
-        sm = d2l.ServingModel(snap.model_cfg, row, n_chips=tp,
-                              dtype_bytes=w, kv_bytes=kv)
+        copies = tp if d2l._hw_mla(snap.model_cfg) and not dp else 1
+        sm = d2l.ServingModel(snap.model_cfg, row, n_chips=tp, dtype_bytes=w,
+                              kv_bytes=kv, kv_copies=copies)
         predicted = _tps_at(sm, snap.user_tps, snap.context)
         rows[chip] = dict(tp=tp, predicted=predicted, inferencex=ix)
+        if sm.max_batch(snap.context) < 1:
+            unfit.append(chip)
     t = pd.DataFrame(rows).T.astype(float)
     if snap:  # a rank only for the chips the snapshot measured
         ranked = t.inferencex.notna()
@@ -1405,9 +1495,12 @@ def rank_against(snap, specs, chips=('H100 SXM', 'H200 SXM', 'B200', 'MI355X',
     if not snap:
         fmt = _hw_ix_label(snap.dtype_bytes)
         print('InferenceX snapshot not committed yet: predictions only')
-        print(f'(dense 70B, {fmt}, {snap.user_tps:.0f} tokens/s per user, '
+        print(f'({snap.model}, {fmt}, {snap.user_tps:.0f} tokens/s per user, '
               f'context {snap.context:,})')
-    elif len(both) > 1:
+    else:
+        print(f'InferenceX: {snap.model}, {snap.user_tps:.0f} tokens/s per '
+              f'user, context {snap.context:,}')
+    if snap and len(both) > 1:
         x, y = both.predicted.tolist(), both.inferencex.tolist()
         k, n = _pairs_agree(x, y)
         print(f'Kendall tau over {len(both)} chips: {_kendall_tau(x, y):.2f}'
@@ -1418,6 +1511,10 @@ def rank_against(snap, specs, chips=('H100 SXM', 'H200 SXM', 'B200', 'MI355X',
             'predicted at the snapshot\'s most common precision, '
             f'{default[2]}, not ranked (absent from it): ' + ', '.join(absent),
             79))
+    if unfit:
+        print(textwrap.fill(
+            ', '.join(unfit) + ': no prediction (the weights and one '
+            'sequence\'s cache do not fit the chips)', 79))
     for chip in t.index[specs.loc[t.index].mem_type == 'SRAM']:
         compute = ('' if np.isfinite(specs.loc[chip].p16_tflops) else
                    'its compute (no FLOP/s figure in the table) and ')

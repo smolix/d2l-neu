@@ -754,6 +754,34 @@ class Fp4NativeTest(unittest.TestCase):
                              ['lowp', 'lowp-blackwell'])
             self.assertEqual(run.call_count, 2)
 
+    def test_data_mixtures_prints_only_chapter_20(self):
+        """Chapter 20's cell data-mixtures-t2-package loops over the shared
+        campaign manifest, which now also holds 21.3-lowp-blackwell; the
+        page must print only its own 20.* packages (fix lib review,
+        finding 2). The loop runs as written on the page, on the real file."""
+        with open(os.path.join(ROOT, 'chapter_lm-data',
+                               'data-mixtures.md')) as f:
+            text = f.read()
+        cell = re.search(r'```\{\.python \.input #data-mixtures-t2-package\}'
+                         r'\n(.*?)```', text, re.S).group(1)
+        lines = cell.splitlines()
+        start = next(i for i, l in enumerate(lines)
+                     if l.startswith("for e in CAMPAIGNS['campaigns']"))
+        end = next(i for i in range(start + 1, len(lines))
+                   if lines[i] and not lines[i].startswith(' '))
+        printed = []
+        with open(os.path.join(ROOT, 'tools', 'lm_campaigns.yaml')) as f:
+            camps = yaml.safe_load(f)
+        exec('\n'.join(lines[start:end]),
+             {'CAMPAIGNS': camps,
+              'say': lambda *a, sep=' ': printed.append(sep.join(map(str, a)))})
+        ids = [l[:-1] for l in printed if not l.startswith(' ')]
+        self.assertEqual(ids, [c['id'] for c in camps['campaigns']
+                               if c['id'].startswith('20.')])
+        self.assertIn('21.3-lowp-blackwell',
+                      [c['id'] for c in camps['campaigns']])
+        self.assertFalse(any('lowp' in l for l in printed))
+
     def test_cached_run_backend(self):
         """A stored run of an FP4 recipe is reused only on a card that
         takes the same path (finding 1 of the F40 review)."""

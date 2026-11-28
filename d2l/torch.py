@@ -23371,7 +23371,8 @@ def _probe_one(cfg, shards, rank, world, device, warmup, steps):
         torch.cuda.synchronize(device)
         t = time.perf_counter()
         _, micro, n = run.batch(step)
-        out = d2l.pretrain_step(run.model, run.optimizer, micro, cfg, n)
+        out = d2l.pretrain_step(run.model, run.optimizer, micro, cfg, n,
+                                step=step)
         loss, norm = out['loss'].item(), out['grad_norm'].item()
         torch.cuda.synchronize(device)
         return time.perf_counter() - t, loss, norm

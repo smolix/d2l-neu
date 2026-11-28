@@ -436,6 +436,27 @@ class PretrainTest(unittest.TestCase):
         self.assertIn('max_logit_0', log.columns)
         self.assertTrue(log['rms_W_q'].iloc[[1, 3]].notna().all())
 
+    def test_probe_passes_step(self):
+        """The throughput probe hands pretrain_step its step, so a preset's
+        clip_from holds there too (fix lib review, nit 4)."""
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def step_stub(model, opt, micro, cfg, n, step=None):
+            seen.append(step)
+            if len(seen) == 2:
+                raise Stop
+            return {'loss': torch.tensor(1.0), 'grad_norm': torch.tensor(1.0)}
+        with mock.patch.object(d2l, 'pretrain_step', step_stub), \
+                mock.patch.object(torch.cuda, 'synchronize', lambda *a: None), \
+                mock.patch.object(torch.cuda, 'reset_peak_memory_stats',
+                                  lambda *a: None):
+            with self.assertRaises(Stop):
+                d2l._probe_one(toy_config(), self.shards, 0, 1, 'cpu', 2, 3)
+        self.assertEqual(seen, [0, 1])
+
     def test_entropy_and_log_z(self):
         log = self.run_toy(toy_config(steps=3, stats_every=1))
         cols = ['entropy_0', 'entropy_1', 'log_z']

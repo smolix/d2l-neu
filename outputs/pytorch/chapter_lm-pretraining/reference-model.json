@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:f6dabe95c657ea03ac9a2654fa37b80b2a3f25c982ff38409dd0db23a9c0b453",
+    "d2l_lib_fingerprint": "sha256:f110bf107fd85863542975dd1e352a52a0a3b8d2d759417aaafa799773d5a7dc",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -181,7 +181,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-dashboard-1.svg",
           "bytes": 400305,
-          "sha256": "sha256:027f3d4c8692bba83d50c86b60eaf9ee33c27d46c538392cf86fdbfb5d522ee4"
+          "sha256": "sha256:cf1bc2107ce4c06a91465a340826da10a5ca6200b9ba5b1342ffbd82627c4f0a"
         }
       ]
     },
@@ -242,7 +242,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-checkpoint-evals-1.svg",
           "bytes": 26773,
-          "sha256": "sha256:7f2b92f09584c85234db9b53ee3be3c358ad345ce2210e67aa71155125743665"
+          "sha256": "sha256:794ac71ec4ed494b46c36bf4c089331f2e958f2b82e883f744639a949da9894d"
         }
       ]
     },
@@ -281,7 +281,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-domains-1.svg",
           "bytes": 29367,
-          "sha256": "sha256:531d9fa42191a7ae3603c3ce8c611343274df80946d1e516668ea5349e1c1ae0"
+          "sha256": "sha256:e8c48627e76562b0d41c47cfa82aec3aa221042082018d519a0611d86f0eef68"
         }
       ]
     },
@@ -316,7 +316,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-ladder-1.svg",
           "bytes": 31854,
-          "sha256": "sha256:f31925fbbbbc1d8a6d257eec7423ba5fdecf85141250a09b84294fb60fb632f3"
+          "sha256": "sha256:9d520608e149cb11d4d70bcfa9b8d4efb8e5d4c677ab2f49bed34673673ca5c9"
         }
       ]
     },
@@ -432,12 +432,12 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-stable-lr-plot-1.svg",
           "bytes": 105319,
-          "sha256": "sha256:721a91203eeb4f96b91f3905d7ae26b1501ff0daca5367d72c4ede42267c18f3"
+          "sha256": "sha256:be2095919d3317399a65ee2acede8245a82868fe213e53a68ec0b3c34244a347"
         }
       ]
     },
     "reference-model-who-moves-first-at-t1": {
-      "code_fingerprint": "sha256:1c695e7f1dfe28d4a57536d5841d8f81571806a0636846363e5793966d6a7708",
+      "code_fingerprint": "sha256:49f832998544dee417c53c5fd8d8ea8a4edc5fee96575c40320b0972f37469a1",
       "kind": "mixed",
       "outputs": [
         {
@@ -449,36 +449,36 @@
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-who-moves-first-at-t1-1.svg",
-          "bytes": 145609,
-          "sha256": "sha256:2553e1125e2dcef84532f6f8f663de09ed5b85d2d15d65738793f40cf9ab6169"
+          "bytes": 145606,
+          "sha256": "sha256:7dcdcfc85423a4fd7e5cde3d016f565c8d5b3585c88edd9aae5b1c4ea847d253"
         }
       ]
     },
     "reference-model-the-largest-logit-and-model-size-1": {
-      "code_fingerprint": "sha256:251f935d2a57507847bf1e83836f95413e67335b05e5a92e74ab96b84268d9f7",
+      "code_fingerprint": "sha256:3ee54dc6d7f05a14eaf146cd68260b3f56f29292f14ace68a2de8a87e66bb185",
       "kind": "text",
       "outputs": []
     },
     "reference-model-the-largest-logit-and-model-size-2": {
-      "code_fingerprint": "sha256:b550a5cde76b5934a01a905b8fe549bb3a1c81f8bd9199841dca8c019adaceae",
+      "code_fingerprint": "sha256:cdae082beb5a99b6ee26b87542e9c6f12a6a691e621cdfdf12b08b3dd7266d51",
       "kind": "mixed",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "    lr slope ± 95% logit at 113.3M, predicted [95%]  measured\n 0.002  0.98 ± 0.25                    364 [230–578]       377 inside\n 0.004  0.93 ± 0.48                1,655 [674–4,063]     1,380 inside\n 0.008  1.01 ± 0.66            11,669 [3,394–40,117]     9,292 inside\n 0.016  0.75 ± 0.44          55,708 [24,370–127,343]    36,407 inside\n"
+          "text": "    lr  slope ± 95% logit at 113.3M, predicted [95%]  measured\n 0.002  0.98 ± 0.25                    364 [230–578]       377 inside\n 0.004  0.93 ± 0.48                1,655 [674–4,063]     1,380 inside\n 0.008  1.01 ± 0.66            11,669 [3,394–40,117]     9,292 inside\n 0.016  0.75 ± 0.44          55,708 [24,370–127,343]    36,407 inside\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-the-largest-logit-and-model-size-2-1.svg",
           "bytes": 44485,
-          "sha256": "sha256:a6bfe9cb9c5ec712010b7fc49a98a0bd2da20927385d15262007d99d1ee64300"
+          "sha256": "sha256:e416b3fde38e5c8747a9cd07e78e9ab76cefdf34834074f01788281f249ac9f8"
         }
       ]
     },
     "reference-model-ten-x": {
-      "code_fingerprint": "sha256:a9c90ee699fe4f23158051204ab67d21b1057aba8710875224e379b779c58401",
+      "code_fingerprint": "sha256:c047bbdf7fcd91273b46f9a3cfd9b48f7a17a0c459f62b62dc84b0b52aa050b4",
       "kind": "asset",
       "outputs": [
         {
@@ -486,12 +486,12 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-ten-x-1.svg",
           "bytes": 67857,
-          "sha256": "sha256:ed16119c64995861167200f6d61b7bcdda1fba77df4e7a936d0aa4bca28c85b8"
+          "sha256": "sha256:1bb67a3d4555b4f5112663b7314f57a4a96b16c78f4d2c2877c8542b3ad4c502"
         }
       ]
     },
     "reference-model-ten-x-table": {
-      "code_fingerprint": "sha256:77b8d259379cc342343bd41683b017bcdbb8b5fff2210f9173ee0b97c39fdc48",
+      "code_fingerprint": "sha256:958157971731d5bc1ada5d54e4ecb453a6e622fa1c0f798575c483ae3f0c5c37",
       "kind": "text",
       "outputs": [
         {
@@ -502,7 +502,7 @@
       ]
     },
     "reference-model-spike": {
-      "code_fingerprint": "sha256:b47ad4d55cca4c74edc27837cd64b424b67671ee57fea1b8a6a8dc36c81c1e61",
+      "code_fingerprint": "sha256:d660ef85da368464986b6c6efeb4bfdeec5e997c49a1cfa7452f808154ba329f",
       "kind": "asset",
       "outputs": [
         {
@@ -510,12 +510,12 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-spike-1.svg",
           "bytes": 67512,
-          "sha256": "sha256:d08c296b98ef2884353af0b9b2d9eb64b8135b6b73cff89d1a77889afa3e3301"
+          "sha256": "sha256:0798fc4a242e5e86ffdec45f9d572a58a36c43cc998b2a2a76cf1545c5d82fbb"
         }
       ]
     },
     "reference-model-spike-table": {
-      "code_fingerprint": "sha256:bc4eed265b3c5fa0a38ebeef71277af4979eea366d29e2c3460b831800aa7cbb",
+      "code_fingerprint": "sha256:c4933b3c0f92ef456a4b149d82ed063ecf064aef670805fc0cc09b306dce126e",
       "kind": "text",
       "outputs": [
         {
@@ -526,7 +526,7 @@
       ]
     },
     "reference-model-olmo-2-s-repeated-n-gram-rule": {
-      "code_fingerprint": "sha256:0ac776920f6ac1743673507affc8b823a55ddeb77e2d5542f60326fffaff459e",
+      "code_fingerprint": "sha256:1c09c99601da4cef6fe938fbaa05a5fe6ee5e76d6cde75468b25cdcc58433917",
       "kind": "text",
       "outputs": [
         {

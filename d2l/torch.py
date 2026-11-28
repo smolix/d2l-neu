@@ -31170,9 +31170,9 @@ def show_lc_seeds(t1, t2, a='YaRN', b='PI'):
         print(f'{a} − {b}, {tier} ({len(d["seeds"])} seeds): loss '
               f'{f("loss", 3)}\n  near {f("near", 2)}, far {f("far", 2)}')
 
-d2l.DATA_HUB['lm-decode-rates-v1'] = (
-    d2l.LM_DATA_URL + 'lm-decode-rates-v1.json.gz',
-    '880e2466382e722c88cc880fb4cf2cf991cc62de')
+d2l.DATA_HUB['lm-decode-rates-v3'] = (
+    d2l.LM_DATA_URL + 'lm-decode-rates-v3.json.gz',
+    '3f73ed4d9837d80471fc09e7adf69561e68f0bbd')
 
 d2l.PRETRAIN_ARTIFACTS['decode-rates'] = (
     'lm-decode-rates-v3', 'json-table')

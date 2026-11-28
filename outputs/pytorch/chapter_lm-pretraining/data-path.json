@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:702f55468e1cfb126744e37b3e84da07c495b00e57cade337a48866a232a77f2",
+    "d2l_lib_fingerprint": "sha256:899e7c846871179d5d93c613c1795db25f73662992c74be9163d9473175609fe",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -106,7 +106,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-window-cuts-1.svg",
           "bytes": 29390,
-          "sha256": "sha256:59e4b2c4aa46e724b153feb3f958e275c3fa6f2b002f02f1314801cf26cb6b28"
+          "sha256": "sha256:1a104663acea39ba802244dff52db860b56dec64d8e577b4b881f5773e0075da"
         }
       ]
     },
@@ -183,7 +183,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-throughput-1.svg",
           "bytes": 31278,
-          "sha256": "sha256:2bcbfb4a31158801514ca088fac00f4f35a7db23e2354e2e85a02995a2232627"
+          "sha256": "sha256:9fd2fbe1b930dcf42e6012cdc9b8f7088ad3db9a91ac9a4bf217cf9abd3220f5"
         }
       ]
     },
@@ -194,7 +194,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "stream: 1.7 ms per batch (64 × 1,024 tokens)\nt1 training step (NVIDIA GeForce RTX 4090): 379 ms; data wait 0.5% of a step\n"
+          "text": "stream: 1.5 ms per batch (64 × 1,024 tokens)\nt1 training step (NVIDIA GeForce RTX 4090): 379 ms; data wait 0.4% of a step\n"
         }
       ]
     },
@@ -210,20 +210,20 @@
       ]
     },
     "data-path-leak": {
-      "code_fingerprint": "sha256:bd3968861ed7b723e4c6b264f41a54446662fc3632b40f47ed0e64808be82afe",
+      "code_fingerprint": "sha256:74d0ca48d2950ad624dd985e7f55a3b2b4d0c4e44870111ab4192b86b2d66538",
       "kind": "mixed",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "uniform-attention share 0.67; leak below it in 7 of 8 blocks [2, 3, 4, 5, 6, 7, 8]\nleak / uniform share, block 1 to 8: 0.91 0.60 0.54 0.39 0.26 0.20 0.14 0.29\n"
+          "text": "uniform-attention share 0.67; leak below it in 7 of 8 blocks (2–8)\nleak / uniform share, block 1 to 8: 0.91 0.60 0.54 0.39 0.26 0.20 0.14 0.29\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-leak-1.svg",
           "bytes": 25254,
-          "sha256": "sha256:04e25fdd36c544d91895a538c94e0e84b99a45163216eca3c7038427a6dce761"
+          "sha256": "sha256:099f4713429515c7e87280e80160419f20b76ef7cd32af39f752b319593a09f4"
         }
       ]
     }

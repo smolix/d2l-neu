@@ -24,9 +24,9 @@ The hosted results (d2l-data R2), one entry per upload.
 ```{.python .input #budgets-lib-hub}
 %%tab pytorch
 #@save
-d2l.DATA_HUB['lm-decode-rates-v1'] = (
-    d2l.LM_DATA_URL + 'lm-decode-rates-v1.json.gz',
-    '880e2466382e722c88cc880fb4cf2cf991cc62de')
+d2l.DATA_HUB['lm-decode-rates-v3'] = (
+    d2l.LM_DATA_URL + 'lm-decode-rates-v3.json.gz',
+    '3f73ed4d9837d80471fc09e7adf69561e68f0bbd')
 ```
 
 The decode rates are measured on one whole RTX 4090 by
@@ -36,8 +36,8 @@ weights are cached: the compiled stack's autotuning and four vLLM engine
 starts take most of it). Version 3 (fix pass) adds the anatomy of a
 batch-1 step to version 1's rates; version 2 timed the compiled stack on
 the stacked cache (`_per_layer_cache` says why that was slow) and is never
-registered. `lm-decode-rates-v1` stays registered until version 3 is, then
-its registration goes and the pruning tool lists both.
+registered. `lm-decode-rates-v1` was registered until version 3 was; the
+pruning tool lists both.
 
 ```{.python .input #budgets-lib-artifacts}
 %%tab pytorch

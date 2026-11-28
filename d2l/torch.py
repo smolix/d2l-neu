@@ -23961,6 +23961,15 @@ def ladder_evals(ladder, log, tasks):
     (the branches' starting states) of every ladder size and of the
     reference run (log): LadderEvals(points, items, label).
 
+    A normal run reads the registered result. Regenerating it reads every
+    point from the job folders (_ladder_points): the three ladder runs, the
+    reference run's s6000 checkpoint, its plateau states s1275 and s2550 and
+    its branch checkpoints b1500-s1500 and b3000-s3000. The ladder folders,
+    the s6000 name and the states were removed after the result was
+    registered (the branch checkpoints follow), so the regeneration stops
+    with FileNotFoundError until the 'reference-run' and 'ladder'
+    regenerations have re-trained them (main runs and branches).
+
     Defined in :numref:`sec_lm_reference_model`"""
     logs = pd.concat([ladder, log], ignore_index=True)
     config = dict(jobs=sorted(set(logs['job'])) if 'job' in logs else [],

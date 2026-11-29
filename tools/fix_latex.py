@@ -40,6 +40,15 @@ def _h1(rel):
 # followed by the file's CHAPTER_NUMBERING key (build_part_pdfs.py).
 SRC_MARKER = '%D2L-SRC '
 
+
+def heading_re(*titles):
+    r"""Regex alternation (no group) of the headings `titles` as pandoc writes
+    them: it wraps a long heading, so between two words any run of whitespace
+    matches (a two-word references heading came out as
+    `\chapter*{Список` and `літератури}` on two lines)."""
+    return '|'.join(r'\s+'.join(re.escape(w) for w in t.split()) for t in titles)
+
+
 HTML_ONLY_REFS = {
     'sec-utils': 'the utility reference of the online edition',
     'sec-d2l': 'the d2l API reference of the online edition',
@@ -136,7 +145,7 @@ def fix_all(content):
         if file_idx >= len(files):
             # References or extra
             title = re.search(r'\\chapter\{([^}]+)\}', m.group()).group(1)
-            if any(r in title for r in i18n.variants('pdf.references')):
+            if re.search(heading_re(*i18n.variants('pdf.references')), title):
                 tagged.append((m, 'references', None, None))
             else:
                 tagged.append((m, 'extra', None, None))
@@ -261,7 +270,7 @@ def fix_all(content):
     # translation's).
     first_chapter = re.search(
         r'\\setcounter\{chapter\}\{0\}\n\\chapter\{'
-        + re.escape(_h1('chapter_preliminaries/index.md')) + r'\}', content)
+        + heading_re(_h1('chapter_preliminaries/index.md')) + r'\}', content)
     if first_chapter:
         content = (content[:first_chapter.start()] +
                   '\\pagenumbering{arabic}\\setcounter{page}{1}\n' +

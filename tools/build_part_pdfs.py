@@ -52,7 +52,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 from build_date import version_page_tex  # noqa: E402
-from fix_latex import SRC_MARKER  # noqa: E402
+from fix_latex import SRC_MARKER, heading_re  # noqa: E402
 from gen_pdf import PDF_FONTSIZE, PDF_GEOMETRY  # noqa: E402
 from d2l_preprocess import CHAPTER_NUMBERING  # noqa: E402
 import i18n  # noqa: E402
@@ -131,9 +131,8 @@ def slice_part(body, members):
     if i1 < len(markers):
         end = markers[i1][0]
     else:  # the last part: stop at the References chapter
-        end = min(body.index(f'\\chapter*{{{r}}}')
-                  for r in i18n.variants('pdf.references')
-                  if f'\\chapter*{{{r}}}' in body)
+        refs = heading_re(*i18n.variants('pdf.references'))
+        end = re.search(r'\\chapter\*\{(?:' + refs + r')\}', body).start()
     text = body[start:end]
     # The full book switches to arabic page numbers at Preliminaries; a part
     # PDF does so at its own start (\mainmatter).
@@ -240,7 +239,7 @@ def bibliography(entries, text, book_tex):
     kept = [chunk for key, chunk in entries if key in cited]
     if not kept:   # a part that cites nothing gets no empty References page
         return '', 0, cited
-    refs = '|'.join(re.escape(r) for r in i18n.variants('pdf.references'))
+    refs = heading_re(*i18n.variants('pdf.references'))
     head = re.search(r'\\chapter\*\{(?:' + refs + r')\}.*?\\begin\{CSLReferences\}'
                      r'\{[^}]*\}\{[^}]*\}\n', book_tex, re.S).group(0)
     tex = ('\\bookmarksetup{startatroot}\n\n' + head + '\n'.join(kept)

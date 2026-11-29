@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:3f9c8839450d4b15d71d7689b63ea8eba715e4b07128fd19f1d78ca9f493cc13",
+    "d2l_lib_fingerprint": "sha256:f5cfad5b7fdbff6f307db5f5051b4715d4aa08f0d2c5b68bd4d5fbad47d9134c",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -34,7 +34,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (matrix product, 3 s) on RTX 4090: 2 points, largest difference 4%\n"
+          "text": "live check (matrix product, 3 s) on RTX 4090: 2 points, largest difference 3%\n"
         }
       ]
     },
@@ -57,7 +57,7 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-dvfs-1.svg",
           "bytes": 51750,
-          "sha256": "sha256:acb8df27f648fe4b6c9c3d62e28078b3b861fd458ca94f99827d98b36002fc20"
+          "sha256": "sha256:17841cedf54dc80fe8db946d1644fa39407853bf351a83d4508178290cf74116"
         }
       ]
     },
@@ -105,14 +105,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (J/token at b = 1, 64) on RTX 4090: 2 points, largest difference 9%\nL = 512: knee at b = 20; d log(J/token) / d log b -0.84 below, -0.32 above\nL = 2,048: knee at b = 5; d log(J/token) / d log b -0.82 below, -0.22 above\n"
+          "text": "live check (J/token at b = 1, 64) on RTX 4090: 2 points, largest difference 10%\nL = 512: knee at b = 20; d log(J/token) / d log b -0.84 below, -0.32 above\nL = 2,048: knee at b = 5; d log(J/token) / d log b -0.82 below, -0.22 above\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-decode-energy-1.svg",
           "bytes": 42477,
-          "sha256": "sha256:6d0e82e17335678a1ce5c8b5cbe546736711ccdcbc99726ac0fd0a27bc52bbcc"
+          "sha256": "sha256:d1e5390a8c4909c305b0d788731570ecdb0acdc49c8653205d80f30aaf319715"
         }
       ]
     },
@@ -128,7 +128,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (training steps, 3 s) on RTX 4090: 2 points, largest difference 10%\n"
+          "text": "live check (training steps, 3 s) on RTX 4090: 2 points, largest difference 9%\n"
         }
       ]
     },
@@ -200,7 +200,7 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-owned-rented-1.svg",
           "bytes": 46460,
-          "sha256": "sha256:2c38d0cc2ec80d7a485fd28fef82ae6796a6dbd2926608499417cca19946636d"
+          "sha256": "sha256:287c338b9e5bb6c8f3e122fb2f64b19a9611130c13ebcd9bcff095e02e9e9d6c"
         }
       ]
     },

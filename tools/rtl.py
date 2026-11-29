@@ -22,7 +22,8 @@ adds `beamer_preamble` to the deck header. Independently of the fonts, a
 `dir: rtl` locale gets right-to-left paragraphs in its PowerPoint decks
 (`rtl_pptx`).
 
-Standard library only. Tests: tools/test_i18n.py.
+Standard library only, but for Pillow (the build venv's) measuring the
+fonts in `match_scale`. Tests: tools/test_i18n.py.
 """
 from __future__ import annotations
 
@@ -75,12 +76,14 @@ def with_files(cfg: dict) -> dict:
     return dict(cfg, files=files)
 
 
-def _fallbacks(font_dir: str, latin: dict) -> str:
+def _fallbacks(font_dir: str, latin: dict, bold: bool = False) -> str:
     """\\directlua defining the fallback chains d2lfb (Latin text), d2lfbtt
     (code), d2lfbrm and d2lfbsf (Arabic text: the Latin serif or sans first,
-    for punctuation and Greek). A font kpathsea cannot find is left out, so a
-    Beamer bundle builds without the d2l fonts installed. (No #, %, ~ or
-    backslash: TeX reads the Lua code first.)"""
+    for punctuation and Greek), and with `bold` d2lfbrmbf and d2lfbsfbf (the
+    same with the Latin bold first, for the Arabic bold fonts). A font
+    kpathsea cannot find is left out, so a Beamer bundle builds without the
+    d2l fonts installed. (No #, %, ~ or backslash: TeX reads the Lua code
+    first.)"""
     def chain(name, files):
         # TeX Live's Latin Modern Sans last: a chain is never empty
         items = ', '.join([f"'{font_dir}{f}'" for f in files] + ["'lmsans10-regular.otf'"])
@@ -98,6 +101,10 @@ def _fallbacks(font_dir: str, latin: dict) -> str:
             + chain('d2lfb', FALLBACK) + chain('d2lfbtt', FALLBACK_MONO)
             + chain('d2lfbrm', ((rm,) if rm else ()) + FALLBACK)
             + chain('d2lfbsf', ((sf,) if sf else ()) + FALLBACK)
+            + (''.join(chain(f'd2lfb{k}bf', ((f,) if f else ()) + FALLBACK)
+                       for k, f in (('rm', _bold_file(*latin['rm']) if latin.get('rm') else None),
+                                    ('sf', _bold_file(*latin['sf']) if latin.get('sf') else None)))
+               if bold else '')
             + '}\n')
 
 
@@ -110,17 +117,34 @@ def _regular_file(name: str, opts: list) -> str | None:
     return None
 
 
+def _bold_file(name: str, opts: list) -> str | None:
+    """The bold font file of a fontspec font given by file name
+    (BoldFont=*-Bold, Extension=.ttf), else None."""
+    o = dict(x.split('=', 1) for x in opts if '=' in x)
+    if 'Extension' in o and o.get('BoldFont', '').startswith('*'):
+        return name + o['BoldFont'][1:] + o['Extension']
+    return None
+
+
 def _opts(opts: list, *extra) -> str:
     return '[' + ','.join(list(opts) + list(extra)) + ']'
 
 
-def _common(cfg: dict) -> str:
+def _common(cfg: dict, latin_fonts: bool = True) -> str:
+    """babel. With `latin_fonts` False, Latin runs in the language's text
+    switch only the language (hyphenation), not the font: the Arabic fonts'
+    fallback chains set them (d2lfbsf, d2lfbsfbf). The Beamer decks need
+    that: under LuaTeX 1.17 / babel 24.1 the font switches of `onchar=ids
+    fonts` for English corrupt node attribute lists in some list items with
+    inline math ("invalid list tail", "Infinite glue shrinkage", "trying to
+    delete an attribute reference"), about one deck in five."""
     lang = cfg['babel']
+    latin = 'ids fonts' if latin_fonts else 'ids'
     return ('\\usepackage[bidi=basic,layout=tabular.lists.graphics.captions,provide=*]{babel}\n'
             f'\\babelprovide[main,import,onchar=ids fonts]{{{lang}}}\n'
             # no hyphenation of Latin words: in a right-to-left line a
             # hyphenated English word gets its hyphen on the wrong side
-            '\\babelprovide[import,onchar=ids fonts,hyphenrules=nohyphenation]{english}\n'
+            f'\\babelprovide[import,onchar={latin},hyphenrules=nohyphenation]{{english}}\n'
             # onchar's font mapping runs at every \\selectfont and switches
             # families to find the matching font, which LaTeX refuses in math
             # mode (fvextra's line-break arrow sets its font there)
@@ -164,12 +188,52 @@ def resolve(name: str) -> dict | None:
                 **{k: f.name for k, f in out.items() if f.parent == d})
 
 
-def _arabic_font(cfg: dict, fam: str, name: str, fallback: str, by_file_only: bool) -> str:
-    # HarfBuzz: luaotfload's node mode shapes Arabic too, but with babel's
-    # onchar switching and unicode-math it ends some paragraphs with a node
-    # list LuaTeX's line breaker rejects ("invalid list tail").
+# The Beamer decks' Latin sans, whose capitals the Arabic sans is matched to
+LATIN_SANS = Path(__file__).resolve().parent.parent / 'static/fonts/SourceSans3-Regular.ttf'
+
+
+def match_scale(arabic: Path | str, latin: Path | str = LATIN_SANS) -> float | None:
+    """fontspec's Scale for the Arabic font file `arabic` that makes its alef
+    as tall as the capitals of `latin`, to two places; None when they already
+    match (within 2%) or a font cannot be measured. An Arabic face drawn to
+    pair with a Latin one (Noto Sans Arabic with Noto Sans: alef 0.714 em,
+    the cap height) is larger at the same size than the decks' Source Sans 3
+    (cap height 0.660 em), so its text stands taller than the Latin words,
+    math and code beside it, and a deck fits a size step smaller than
+    English. fontspec's Scale=MatchUppercase cannot do this: it reads the
+    OS/2 cap height, which an Arabic font sets to its own Latin or not at
+    all."""
+    try:
+        from PIL import ImageFont
+        a = ImageFont.truetype(str(arabic), 1000)
+        b = ImageFont.truetype(str(latin), 1000)
+        alef = -a.getbbox('\u0627', anchor='ls')[1]
+        cap = -b.getbbox('H', anchor='ls')[1]
+    except (ImportError, OSError, ValueError, TypeError):
+        return None
+    if alef <= 0 or cap <= 0:
+        return None
+    k = cap / alef
+    return None if abs(k - 1) < 0.025 else round(k, 2)
+
+
+def _arabic_font(cfg: dict, fam: str, name: str, fallback: str, by_file_only: bool,
+                 scale: float | None = None, bold: bool = False) -> str:
+    """`bold` (the Beamer decks): the bold shape falls back to the chain with
+    the Latin bold first, since Latin runs keep the Arabic font there
+    (`_common`), and luaotfload's node mode shapes the text."""
+    # The book: HarfBuzz. Node mode shapes Arabic too, but with babel's onchar
+    # font switching and unicode-math it ends some paragraphs with a node
+    # list LuaTeX's line breaker rejects ("invalid list tail"). In the decks,
+    # without the font switching, it is the other way round: HarfBuzz breaks
+    # table cells and list items that hold inline math ("Infinite glue
+    # shrinkage"), node mode does not.
     lang = cfg['babel']
-    feats = f'Renderer=HarfBuzz,RawFeature={{fallback={fallback}}}'
+    feats = (f'UprightFeatures={{RawFeature={{fallback={fallback}}}}},'
+             f'BoldFeatures={{RawFeature={{fallback={fallback}bf}}}}' if bold else
+             f'Renderer=HarfBuzz,RawFeature={{fallback={fallback}}}')
+    if scale:
+        feats = f'Scale={scale:g},' + feats
     by_name = f'\\babelfont[{lang}]{{{fam}}}[{feats}]{{{name}}}'
     files = (cfg.get('files') or {}).get(name)
     if not files:
@@ -185,10 +249,29 @@ def _arabic_font(cfg: dict, fam: str, name: str, fallback: str, by_file_only: bo
             f'  {{{by_file}}}%\n  {{{by_name}}}\n')
 
 
-def _arabic_fonts(cfg: dict, by_file_only: bool = True) -> str:
-    return (_arabic_font(cfg, 'rm', cfg['rm'], 'd2lfbrm', by_file_only)
-            + _arabic_font(cfg, 'sf', cfg['sf'], 'd2lfbsf', by_file_only)
-            + _arabic_font(cfg, 'tt', cfg['sf'], 'd2lfbsf', by_file_only))
+def _arabic_fonts(cfg: dict, by_file_only: bool = True, match: bool = False,
+                  bold: bool = False, sans_only: bool = False) -> str:
+    """The Arabic-script fonts; `match` (the Beamer decks, set in sans)
+    scales the Arabic sans to the Latin sans (`match_scale`). With
+    `sans_only` (the decks) \\rmfamily gets the sans font with the same
+    options, i.e. the same font: a \\textrm{GPU} in math would otherwise use
+    the serif only for its fallback glyphs, and LuaTeX stops on a font with
+    no glyphs of its own ("there are no glyphs in the subset")."""
+    def scale(name):
+        f = (cfg.get('files') or {}).get(name)
+        return match_scale(Path(f['dir']) / f['upright']) if match and f else None
+    rm, rmfb = (cfg['sf'], 'd2lfbsf') if sans_only else (cfg['rm'], 'd2lfbrm')
+    return (_arabic_font(cfg, 'rm', rm, rmfb, by_file_only,
+                         scale(cfg['sf']) if sans_only else None, bold)
+            + _arabic_font(cfg, 'sf', cfg['sf'], 'd2lfbsf', by_file_only, scale(cfg['sf']), bold)
+            + _arabic_font(cfg, 'tt', cfg['sf'], 'd2lfbsf', by_file_only, scale(cfg['sf']), bold))
+
+
+# Equation numbers on the left, as books in Arabic script set them: amsmath's
+# leqno switch (\tag too). babel's bidi=basic leaves them at the right
+# margin, i.e. at the start of a right-to-left line. \csname: no
+# \makeatletter needed, and \relax where amsmath is not loaded.
+EQNO_LEFT = '\\csname tagsleft@true\\endcsname\n'
 
 
 LTR_ENVS = ('Shaded', 'Highlighting', 'verbatim', 'Verbatim')
@@ -197,14 +280,17 @@ LTR_ENVS = ('Shaded', 'Highlighting', 'verbatim', 'Verbatim')
 def _ltr(envs=LTR_ENVS) -> str:
     """Code, cell output and the bibliography left to right in English;
     \\texttt too, or its parentheses mirror; URLs, which url.sty sets in
-    math mode, where the Arabic font has no Latin letters and no fallback."""
+    math mode, where the Arabic font has no Latin letters and no fallback.
+    \\texttt in math (`\\[\\texttt{mask} = ...\\]`) stays as it is: the
+    language switch selects a font family, which LaTeX refuses in math mode."""
     return ('\\usepackage{etoolbox}\n'
             '\\AtBeginDocument{\\def\\UrlFont{\\csname otherlanguage*\\endcsname{english}}}\n'
             + ''.join(f'\\AtBeginEnvironment{{{e}}}{{\\selectlanguage{{english}}}}\n'
                       for e in envs)
             + '\\AtBeginEnvironment{CSLReferences}{\\selectlanguage{english}\\let\\emph\\textit}\n'
             '\\let\\dtlrtltexttt\\texttt\n'
-            '\\renewcommand{\\texttt}[1]{\\foreignlanguage{english}{\\dtlrtltexttt{#1}}}\n')
+            '\\renewcommand{\\texttt}[1]{\\ifmmode\\dtlrtltexttt{#1}\\else'
+            '\\foreignlanguage{english}{\\dtlrtltexttt{#1}}\\fi}\n')
 
 
 # babel caption names (babel-<lang>.ini keys) set from Quarto's words that
@@ -254,6 +340,7 @@ def book_preamble(cfg: dict, latin: dict, quarto: dict | None = None) -> str:
             out.append(f'\\{cmd}{_opts(opts)}{{{name}}}\n')
     out.append(_ltr())
     out.append(_captions(cfg, quarto))
+    out.append(EQNO_LEFT)
     return ''.join(out)
 
 
@@ -267,12 +354,12 @@ def beamer_preamble(cfg: dict) -> str:
              'tt': ('Inconsolata', ['Extension=.ttf', 'UprightFont=*-Regular',
                                     'BoldFont=*-Bold'])}
     out = ['% Right-to-left text with LuaLaTeX and babel (build with lualatex).\n',
-           _fallbacks('', latin), _common(cfg)]
+           _fallbacks('', latin, bold=True), _common(cfg, latin_fonts=False)]
     for k, fb in (('sf', 'd2lfb'), ('tt', 'd2lfbtt')):
         name, opts = latin[k]
         out.append(f'\\IfFontExistsTF{{{name}-Regular.ttf}}{{\\babelfont{{{k}}}'
                    f'{_opts(opts, f"RawFeature={{fallback={fb}}}")}{{{name}}}}}{{}}\n')
-    out.append(_arabic_fonts(cfg, by_file_only=False))
+    out.append(_arabic_fonts(cfg, by_file_only=False, match=True, bold=True, sans_only=True))
     out.append('\\setmathrm{Latin Modern Roman}\n')
     out.append(_ltr(LTR_ENVS + ('Output',)))
     return ''.join(out)

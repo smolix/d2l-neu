@@ -14,14 +14,14 @@ OUTPUT_MANIFESTS := $(wildcard outputs/*/*/*.json)
 # ── UI strings (i18n) ──────────────────────────────────────
 # The _d2l-*.html includes are templates of the UI strings in i18n/en.yml;
 # tools/i18n.py renders them into _i18n/ for the selected language (D2L_LANG,
-# D2L_LOCALE_FILE; English by default), localizes _quarto.yml, and writes
-# _i18n/catalog.json, the effective catalog that the PDF, slide, and notebook
-# rules depend on. It runs on every make, but rewrites only files whose
+# D2L_LOCALE_FILE; English by default), localizes _quarto.yml and the title
+# of references.qmd, and writes _i18n/catalog.json, the effective catalog
+# that the PDF, slide, and notebook rules depend on. It runs on every make, but rewrites only files whose
 # content changes, so an unchanged language leaves their mtimes alone
 # (docs/build-guide.md §4.14).
 I18N_TEMPLATES := _d2l-favicon.html _d2l-tabs.html _d2l-notebooks.html \
 	_d2l-mobilenav.html _d2l-languages.html _d2l-slides-overlay.html
-I18N_FILES := $(addprefix _i18n/,$(I18N_TEMPLATES)) _i18n/catalog.json 404.qmd
+I18N_FILES := $(addprefix _i18n/,$(I18N_TEMPLATES)) _i18n/catalog.json 404.qmd references.qmd
 
 $(I18N_FILES) &: FORCE
 	@python3 tools/i18n.py render

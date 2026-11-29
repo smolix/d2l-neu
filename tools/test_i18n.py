@@ -102,6 +102,11 @@ class EnglishIsIdentity(unittest.TestCase):
     def test_english_catalog_checks_clean(self):
         self.assertEqual(i18n.check_file(i18n.CATALOG), [])
 
+    def test_references_page_untouched(self):
+        with Env():
+            self.assertEqual(i18n.references_page(),
+                             (REPO / 'references.qmd').read_text(encoding='utf-8'))
+
 
 class PseudoLocale(unittest.TestCase):
     def test_fill_and_plural(self):
@@ -179,6 +184,8 @@ class PseudoLocale(unittest.TestCase):
             head = (root / '_i18n' / '_d2l-favicon.html').read_text()
             self.assertIn('Noto+Sans+JP', head)
             self.assertIn('Page not found', (root / '404.qmd').read_text())
+            self.assertEqual((root / 'references.qmd').read_text().splitlines()[0],
+                             '# References {.unnumbered}')
             langs = (root / '_i18n' / '_d2l-languages.html').read_text()
             self.assertIn("var CURRENT = 'ja';", langs)
 
@@ -226,6 +233,41 @@ class PseudoLocale(unittest.TestCase):
             self.assertIn('title: "ディープラーニング入門"', yml)
             self.assertIn('static/d2l-i18n-preamble.tex', yml)
             self.assertTrue(re.search(r'mainfont: "SourceSerif4"', yml))
+
+    def test_quarto_words(self):
+        with Env():
+            self.assertEqual(i18n.quarto_words(), {})
+        with tempfile.TemporaryDirectory() as tmp:
+            with Env(D2L_LANG='ja', D2L_LOCALE_FILE=str(pseudo_file(tmp))):
+                words = i18n.quarto_words()
+                self.assertEqual(words['crossref-ch-prefix'], '章')   # the override
+                self.assertEqual(list(words), sorted(words))
+                if i18n._quarto_language_dir():                     # Quarto's ja file
+                    self.assertEqual(words['crossref-fig-title'], '図')
+                    self.assertEqual(words['crossref-eq-prefix'], '式')
+                    self.assertEqual(words['toc-title-document'], '目次')
+
+    def test_gen_pdf_language_block(self):
+        """Every localized PDF gets Quarto's words and the chapter word, with
+        or without a pandoc `lang` (ja sets none: no babel for CJK)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            loc = Path(tmp) / 'xx.yml'
+            loc.write_text(PSEUDO + 'pdf.chapter: 章\n', encoding='utf-8')
+            env = {**os.environ, 'D2L_LANG': 'ja', 'D2L_LOCALE_FILE': str(loc)}
+            code = ('import sys; from pathlib import Path; sys.path.insert(0, %r)\n'
+                    'import gen_pdf\n'
+                    'gen_pdf._write_quarto_yml(Path(%r), "pytorch", [])\n'
+                    % (str(TOOLS), tmp))
+            r = subprocess.run([sys.executable, '-c', code], env=env,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            yml = (Path(tmp) / '_quarto.yml').read_text(encoding='utf-8')
+            self.assertNotIn('    lang:', yml)
+            self.assertIn('\nlanguage:\n', yml)
+            self.assertIn('  crossref-ch-prefix: "章"\n', yml)
+            pre = (Path(tmp) / 'static' / 'd2l-i18n-preamble.tex').read_text(encoding='utf-8')
+            self.assertIn('\\AtBeginDocument{\\renewcommand*\\chaptername{章}}\n', pre)
+            self.assertIn('\\usepackage{xeCJK}', pre)
 
 
 ARABIC = """\
@@ -281,6 +323,39 @@ class RightToLeft(unittest.TestCase):
                                capture_output=True, text=True)
             self.assertEqual(r.stdout.strip(), 'lualatex', r.stderr)
 
+    def test_html_chrome(self):
+        # previous/next arrows, the collapsed sidebar chevron and the
+        # breadcrumb divider in the reading direction; nothing for English
+        # or a left-to-right locale
+        import gen_slides
+        with Env():
+            self.assertNotIn('[dir=rtl]', i18n._head_extras())
+            self.assertEqual(gen_slides._localized_deck_css(), '')
+        with tempfile.TemporaryDirectory() as tmp:
+            with Env(D2L_LANG='ja', D2L_LOCALE_FILE=str(pseudo_file(tmp))):
+                self.assertNotIn('[dir=rtl]', i18n._head_extras())
+            with Env(D2L_LANG='ar', D2L_LOCALE_FILE=str(arabic_file(tmp))):
+                head = i18n._head_extras()
+                self.assertIn(i18n.RTL_HTML_CSS, head)
+                for sel in ('[dir=rtl] .nav-page .bi-arrow-left-short::before',
+                            '[dir=rtl] .nav-page .bi-arrow-right-short::before',
+                            '.sidebar-item-toggle[aria-expanded=false] .bi-chevron-right',
+                            '[dir=rtl] .breadcrumb-item + .breadcrumb-item::before'):
+                    self.assertIn(sel, head)
+                # every selector is scoped to right-to-left pages
+                for rule in i18n.RTL_HTML_CSS.splitlines():
+                    for sel in rule.split('{')[0].split(','):
+                        self.assertTrue(sel.strip().startswith('[dir=rtl] '), sel)
+                self.assertEqual(head.count('<style>'), 1)
+                self.assertIn(i18n.RTL_DECK_CSS, gen_slides._localized_deck_css())
+
+    def test_references_title(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with Env(D2L_LANG='ar', D2L_LOCALE_FILE=str(arabic_file(
+                    tmp, 'pdf.references: المراجع\n'))):
+                self.assertEqual(i18n.references_page(),
+                                 '# المراجع {.unnumbered}\n\n::: {#refs}\n:::\n')
+
     def test_broken_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             for extra, lang in (('dir: ltr\n', 'ar'), ('fonts.pdf.cjk: Noto Serif CJK JP\n', 'ar'),
@@ -305,9 +380,16 @@ class RightToLeft(unittest.TestCase):
                      'Renderer=HarfBuzz,RawFeature={fallback=d2lfbrm}]{Naskh-Regular.ttf}\n',
                      '\\setmathrm[Path=static/fonts/,Extension=.ttf,UprightFont=*-Regular,'
                      'BoldFont=*-Bold]{SourceSerif4}\n',
-                     '\\AtBeginEnvironment{Shaded}{\\selectlanguage{english}}\n'):
+                     '\\AtBeginEnvironment{Shaded}{\\selectlanguage{english}}\n',
+                     # the book's Latin runs switch the font too
+                     '\\babelprovide[import,onchar=ids fonts,hyphenrules=nohyphenation]{english}\n',
+                     # \\texttt keeps its plain meaning in math
+                     '\\renewcommand{\\texttt}[1]{\\ifmmode\\dtlrtltexttt{#1}\\else'
+                     '\\foreignlanguage{english}{\\dtlrtltexttt{#1}}\\fi}\n'):
             self.assertIn(line, tex)
         self.assertNotIn('XeTeX', tex)
+        # equation numbers on the left of the right-to-left page
+        self.assertIn('\\csname tagsleft@true\\endcsname\n', tex)
         # TeX reads \directlua's argument first: no comment, parameter or
         # active characters, no control sequences; chains never empty
         for tex in (tex, rtl.beamer_preamble(self.cfg())):
@@ -320,10 +402,39 @@ class RightToLeft(unittest.TestCase):
     def test_beamer_preamble(self):
         import rtl
         tex = rtl.beamer_preamble(self.cfg())
-        self.assertIn('\\IfFileExists{/f/Naskh-Regular.ttf}%\n', tex)
-        self.assertIn('{\\babelfont[arabic]{rm}[Renderer=HarfBuzz,'
-                      'RawFeature={fallback=d2lfbrm}]{Noto Naskh Arabic}}\n', tex)
+        # Under LuaTeX 1.17 / babel 24.1 the book's settings stopped one deck
+        # in five (node-list errors in list items and table cells with inline
+        # math). Latin runs switch the language only and take their glyphs
+        # from the Arabic fonts' fallback chains (a bold chain for the bold
+        # shape); node mode, not HarfBuzz; the sans for \\rmfamily.
+        self.assertIn('\\babelprovide[import,onchar=ids,hyphenrules=nohyphenation]{english}\n',
+                      tex)
+        self.assertNotIn('HarfBuzz', tex)
+        self.assertNotIn('Naskh', tex)
+        feats = ('UprightFeatures={RawFeature={fallback=d2lfbsf}},'
+                 'BoldFeatures={RawFeature={fallback=d2lfbsfbf}}')
+        self.assertIn('\\IfFileExists{/f/Sans-Regular.ttf}%\n', tex)
+        self.assertIn('{\\babelfont[arabic]{rm}[' + feats + ']{Noto Sans Arabic}}\n',
+                      tex)                                     # elsewhere: by name
+        self.assertIn("add_fallback('d2lfbsfbf', chain({'SourceSans3-Bold.ttf'", tex)
+        self.assertIn('\\renewcommand{\\texttt}[1]{\\ifmmode\\dtlrtltexttt{#1}\\else', tex)
         self.assertIn('\\AtBeginEnvironment{Output}{\\selectlanguage{english}}\n', tex)
+
+    def test_beamer_arabic_scale(self):
+        import rtl
+        sans = rtl.resolve('Noto Sans Arabic')
+        if not sans or not rtl.LATIN_SANS.exists():
+            self.skipTest('Noto Sans Arabic or static/fonts/SourceSans3 missing')
+        # alef 0.714 em against Source Sans 3's capitals 0.660 em
+        self.assertEqual(rtl.match_scale(Path(sans['dir']) / sans['upright']), 0.92)
+        self.assertIsNone(rtl.match_scale(rtl.LATIN_SANS, rtl.LATIN_SANS))
+        self.assertIsNone(rtl.match_scale('/nonexistent.ttf'))
+        cfg = dict(self.cfg(), files={'Noto Naskh Arabic': FONT_FILES['Noto Naskh Arabic'],
+                                      'Noto Sans Arabic': sans})
+        tex = rtl.beamer_preamble(cfg)
+        # rm (the sans, in the decks), sf and tt, each by file and by name
+        self.assertEqual(tex.count('Scale=0.92,UprightFeatures='), 6)
+        self.assertNotIn('Scale=0.92', rtl.book_preamble(cfg, LATIN))
 
     def test_luatex_preamble(self):
         import rtl
@@ -377,6 +488,91 @@ class RightToLeft(unittest.TestCase):
                           pre)
             self.assertNotIn('\\XeTeXinterchartokenstate',
                              (static / 'd2l-preamble-luatex.tex').read_text(encoding='utf-8'))
+
+
+class VersionPage(unittest.TestCase):
+    def test_space_after_small(self):
+        import build_date
+        with Env():
+            self.assertIn('\\noindent{\\small\\textit{', build_date.version_page_tex())
+        with tempfile.TemporaryDirectory() as tmp:
+            with Env(D2L_LANG='ar', D2L_LOCALE_FILE=str(arabic_file(
+                    tmp, 'pdf.version: "كتاب {book}، الإصدار {date}."\n'))):
+                # under LuaTeX "\smallكتاب" would be one undefined control sequence
+                self.assertIn('\\noindent{\\small كتاب \\textit{', build_date.version_page_tex())
+
+
+class PptxScripts(unittest.TestCase):
+    """The PowerPoint fit (tools/pptx_fit.py) for CJK and Arabic-script text."""
+
+    def setUp(self):
+        import pptx_fit
+        self.f = pptx_fit
+
+    def test_latin_unchanged(self):
+        f = self.f
+        with Env():
+            self.assertEqual(f.text_width('Linear algebra', 20),
+                             f._font('Carlito-Regular.ttf', 20).getlength('Linear algebra') / 10)
+            self.assertEqual(f.line_height([('Linear', False), ('algebra', True)]), f.LINE)
+            self.assertEqual(f._pieces('torch.Tensor'), ['torch.Tensor'])
+            self.assertEqual(f.mono_width('x = 1', 10), 5 * f.MONO_EM * 10)
+            self.assertIsNone(f.locale_font('ea'))
+            theme = ('<a:minorFont><a:latin typeface="Arial"/><a:ea typeface=""/>'
+                     '<a:cs typeface=""/></a:minorFont>')
+            self.assertEqual(f._restyle_theme(theme), theme.replace('Arial', 'Calibri'))
+            p = '<a:p><a:pPr lvl="0" /><a:r><a:t>Linear algebra</a:t></a:r></a:p>'
+            self.assertEqual(f._pitch(p, 20), p)
+
+    def test_cjk(self):
+        f = self.f
+        # a CJK character is about 1 em wide (Carlito measures half that)
+        self.assertGreater(f.text_width('線形代数', 20), 4 * 20 * 0.95)
+        self.assertEqual(f._pieces('テンソルtorch.Tensorの'),
+                         ['テ', 'ン', 'ソ', 'ル', 'torch.Tensor', 'の'])
+        # no spaces, yet the line breaks between characters
+        self.assertEqual(f.wrap_lines([('線形代数' * 5, False)], 200, 20), 2)
+        self.assertEqual(f.line_height([('線形代数', False)]), f.LINE_WIDE)
+        # Korean wraps at spaces: a Hangul word stays whole, 1 em a character
+        self.assertEqual(f._pieces('선형대수'), ['선형대수'])
+        self.assertGreater(f.text_width('선형대수', 20), 4 * 20 * 0.9)
+        # Korean wraps at spaces: a Hangul word stays whole, 1 em a character
+        self.assertEqual(f._pieces('선형대수'), ['선형대수'])
+        self.assertGreater(f.text_width('선형대수', 20), 4 * 20 * 0.9)
+        self.assertGreater(f.mono_width('x = 1  # 行列', 10), 12 * f.MONO_EM * 10)
+
+    def test_pitch(self):
+        f = self.f
+        self.assertEqual(
+            f._set_pitch('<a:p><a:pPr lvl="0" /><a:r><a:t>x</a:t></a:r></a:p>', 25),
+            '<a:p><a:pPr lvl="0"><a:lnSpc><a:spcPts val="2500"/></a:lnSpc></a:pPr>'
+            '<a:r><a:t>x</a:t></a:r></a:p>')
+        self.assertEqual(
+            f._set_pitch('<a:p><a:pPr marL="0"><a:buNone /></a:pPr><a:r/></a:p>', 25),
+            '<a:p><a:pPr marL="0"><a:lnSpc><a:spcPts val="2500"/></a:lnSpc>'
+            '<a:buNone /></a:pPr><a:r/></a:p>')
+        p = f._set_pitch('<a:p><a:r><a:t>x</a:t></a:r></a:p>', 25)
+        self.assertEqual(p, '<a:p><a:pPr><a:lnSpc><a:spcPts val="2500"/></a:lnSpc></a:pPr>'
+                            '<a:r><a:t>x</a:t></a:r></a:p>')
+        self.assertEqual(f._set_pitch(p, 30), p)
+        ar = '<a:p><a:r><a:t>الجبر الخطي</a:t></a:r></a:p>'
+        self.assertIn(f'<a:spcPts val="{int(round(f.LINE_RTL * 20 * 100))}"/>',
+                      f._pitch(ar, 20))
+
+    def test_theme_fonts(self):
+        f = self.f
+        theme = ('<a:majorFont><a:latin typeface="Arial"/><a:ea typeface=""/>'
+                 '<a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Arial"/>'
+                 '<a:ea typeface=""/><a:cs typeface=""/></a:minorFont>')
+        with tempfile.TemporaryDirectory() as tmp:
+            with Env(D2L_LANG='ja', D2L_LOCALE_FILE=str(pseudo_file(tmp))):
+                out = f._restyle_theme(theme)
+                self.assertEqual(out.count('<a:ea typeface="Noto Serif CJK JP"/>'), 2)
+                self.assertEqual(out.count('<a:cs typeface=""/>'), 2)
+            with Env(D2L_LANG='ar', D2L_LOCALE_FILE=str(arabic_file(tmp))):
+                out = f._restyle_theme(theme)
+                self.assertEqual(out.count('<a:cs typeface="Noto Sans Arabic"/>'), 2)
+                self.assertEqual(f.line_height([('الجبر', False)]), f.LINE_RTL)
 
 
 if __name__ == '__main__':

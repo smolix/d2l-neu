@@ -52,7 +52,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 from build_date import version_page_tex  # noqa: E402
-from fix_latex import SRC_MARKER  # noqa: E402
+from fix_latex import SRC_MARKER, heading_re  # noqa: E402
 from gen_pdf import PDF_FONTSIZE, PDF_GEOMETRY  # noqa: E402
 from d2l_preprocess import CHAPTER_NUMBERING  # noqa: E402
 import i18n  # noqa: E402
@@ -131,9 +131,8 @@ def slice_part(body, members):
     if i1 < len(markers):
         end = markers[i1][0]
     else:  # the last part: stop at the References chapter
-        end = min(body.index(f'\\chapter*{{{r}}}')
-                  for r in i18n.variants('pdf.references')
-                  if f'\\chapter*{{{r}}}' in body)
+        refs = heading_re(*i18n.variants('pdf.references'))
+        end = re.search(r'\\chapter\*\{(?:' + refs + r')\}', body).start()
     text = body[start:end]
     # The full book switches to arabic page numbers at Preliminaries; a part
     # PDF does so at its own start (\mainmatter).
@@ -233,6 +232,15 @@ def part_preamble(preamble, title):
     return pre + '\\usepackage{pdfpages}\n'
 
 
+def toc_title(book_tex):
+    """The full book's table-of-contents heading, which Quarto writes (in
+    the book's language, toc-title-document) just before \\tableofcontents."""
+    toc = re.search(r'(?m)^\\tableofcontents\s*$', book_tex)
+    names = re.findall(r'\\renewcommand\*\\contentsname\{([^}]*)\}',
+                       book_tex[:toc.start() if toc else len(book_tex)])
+    return names[-1] if names else 'Table of contents'
+
+
 def bibliography(entries, text, book_tex):
     cited = set()
     for m in re.finditer(r'\\(?:citeproc|cite)\{([^}]*)\}', text):
@@ -240,7 +248,7 @@ def bibliography(entries, text, book_tex):
     kept = [chunk for key, chunk in entries if key in cited]
     if not kept:   # a part that cites nothing gets no empty References page
         return '', 0, cited
-    refs = '|'.join(re.escape(r) for r in i18n.variants('pdf.references'))
+    refs = heading_re(*i18n.variants('pdf.references'))
     head = re.search(r'\\chapter\*\{(?:' + refs + r')\}.*?\\begin\{CSLReferences\}'
                      r'\{[^}]*\}\{[^}]*\}\n', book_tex, re.S).group(0)
     tex = ('\\bookmarksetup{startatroot}\n\n' + head + '\n'.join(kept)
@@ -269,7 +277,7 @@ def build_part(slug, fw, pdf_dir, out_dir, book_tex, full_labels):
            + f'\\includepdf[pages=1]{{{cover.relative_to(pdf_dir)}}}\n'
            # the back of the cover: the version (build date) at its foot
            + version_page_tex() + '\n'
-           + '\\renewcommand*\\contentsname{Table of contents}\n'
+           + f'\\renewcommand*\\contentsname{{{toc_title(book_tex)}}}\n'
            + '{\n\\setcounter{tocdepth}{2}\n\\tableofcontents\n}\n'
            + '\\mainmatter\n'
            + '\\bookmarksetup{startatroot}\n\n'

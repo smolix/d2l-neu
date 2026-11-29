@@ -730,12 +730,15 @@ def _emit_slide(slide, source_cells, framework, slide_path, warnings,
 
 def _localized_deck_css():
     """<style> for the In/Out tags of code cells when the locale renames
-    them (_d2l-slides.scss sets the English ones), else ''."""
+    them (_d2l-slides.scss sets the English ones) and for a right-to-left
+    locale's progress bar (i18n.RTL_DECK_CSS), else ''."""
     rules = []
     for key, sel in (('slides.code_label', '.reveal .cell .sourceCode.cell-code::before'),
                      ('slides.output_label', '.reveal .cell-output::before')):
         if i18n.t(key) != i18n.en(key):
             rules.append(f'{sel} {{ content: {json.dumps(i18n.t(key), ensure_ascii=False)} !important; }}')
+    if i18n.setting('dir') == 'rtl':
+        rules.append(i18n.RTL_DECK_CSS)
     return '<style>' + ' '.join(rules) + '</style>' if rules else ''
 
 

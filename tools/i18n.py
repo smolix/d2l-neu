@@ -20,9 +20,10 @@ for a JavaScript string literal) placeholders, rendered into `_i18n/` by
     python3 tools/i18n.py render
 
 which also localizes `_quarto.yml` in place (navbar labels, `lang`, `dir`, the
-language menu's fallback links, Quarto language overrides). With English
-selected every rendered file is byte-identical to its template's English text
-and `_quarto.yml` is the committed one, so an English build is unchanged.
+language menu's fallback links, Quarto language overrides) and the title of
+`references.qmd`. With English selected every rendered file is byte-identical
+to its template's English text and `_quarto.yml` and `references.qmd` are the
+committed ones, so an English build is unchanged.
 
 Other commands:
 
@@ -240,6 +241,26 @@ def quarto_overrides() -> dict:
             if k.startswith('quarto.')}
 
 
+def quarto_words() -> dict:
+    """{quarto language key: value}: the words the HTML book shows in the
+    language, i.e. Quarto's language file for `lang` where it differs from
+    Quarto's English, and the locale's quarto.* overrides; {} for English.
+    gen_pdf.py gives them to the PDF as Quarto's `language:` block: the PDF's
+    `lang` is often unset (pdf.lang: no babel for CJK), which would leave
+    "Figure 1.5:", "Table~\\ref", "Equation~\\ref" and "Table of contents"
+    in English."""
+    if is_english():
+        return {}
+    base = dict(_QUARTO_EN)
+    d = _quarto_language_dir()
+    if d is not None and (d / '_language.yml').exists():
+        base.update(yaml.safe_load((d / '_language.yml').read_text(encoding='utf-8')) or {})
+    out = {k: v for k, v in _quarto_language().items()
+           if isinstance(v, str) and base.get(k) != v}
+    out.update(quarto_overrides())
+    return dict(sorted(out.items()))
+
+
 # ── Escaping and templates ────────────────────────────────────────────────
 
 def html_text(s: str) -> str:
@@ -265,6 +286,39 @@ def render_template(text: str, name: str = '<template>') -> str:
     return _TEMPLATE.sub(sub, text)
 
 
+# Right-to-left pages (`dir: rtl`). Quarto mirrors the layout but not its
+# directional icons and Bootstrap's breadcrumb divider: the previous/next
+# page arrows pointed against the reading direction ("previous <-", "next ->"),
+# a collapsed sidebar section's chevron pointed right, and the breadcrumb
+# divider floated to the left end of the item it precedes. These rules turn
+# the arrows and the collapsed chevron round and set the divider before its
+# item, as "<" left to right (Bootstrap's ">" points left only where the
+# browser mirrors it). Arrows point in the reading direction.
+RTL_HTML_CSS = (
+    '[dir=rtl] .nav-page .bi-arrow-left-short::before, '
+    '[dir=rtl] .nav-page .bi-arrow-right-short::before { transform: scaleX(-1); }\n'
+    '[dir=rtl] .sidebar-item .sidebar-item-toggle .bi-chevron-right::before, '
+    '[dir=rtl] .sidebar-item .sidebar-item-toggle[aria-expanded=false] '
+    '.bi-chevron-right::before { transform: rotate(180deg); }\n'
+    '[dir=rtl] .sidebar-item .sidebar-item-toggle[aria-expanded=true] '
+    '.bi-chevron-right::before { transform: rotate(90deg); }\n'
+    '[dir=rtl] .breadcrumb-item + .breadcrumb-item { padding-left: 0; '
+    'padding-right: var(--bs-breadcrumb-item-padding-x); }\n'
+    '[dir=rtl] .breadcrumb-item + .breadcrumb-item::before { float: right; '
+    'padding-right: 0; padding-left: var(--bs-breadcrumb-item-padding-x); '
+    'content: "<"; direction: ltr; unicode-bidi: isolate; }\n'
+    '[dir=rtl] .quarto-page-breadcrumbs .breadcrumb-item, '
+    '[dir=rtl] .quarto-page-breadcrumbs .breadcrumb-item + .breadcrumb-item '
+    '{ padding-right: 0; padding-left: .33em; }\n'
+    '[dir=rtl] .quarto-page-breadcrumbs .breadcrumb-item::before '
+    '{ padding-right: 0; padding-left: .33em; }')
+
+# The reveal.js decks of a `dir: rtl` locale: the progress bar fills from the
+# right. (reveal's own `rtl` mode would also do that, but it sets the slides
+# in `font-family: sans-serif` and makes the left arrow key go forward.)
+RTL_DECK_CSS = '[dir=rtl] .reveal .progress span { transform-origin: 100% 0; }'
+
+
 def _head_extras() -> str:
     """Extra <head> markup for a locale: fonts and text direction."""
     cat, base = catalog(), english()
@@ -281,6 +335,8 @@ def _head_extras() -> str:
         css.append(f'code, pre, kbd, samp {{ font-family: {cat["fonts.html.mono"]}; }}')
     if emphasis() == 'bold':
         css.append('em { font-style: normal; font-weight: bold; }')
+    if cat['dir'] == 'rtl':
+        css.append(RTL_HTML_CSS)
     if css:
         out.append('<style>\n' + '\n'.join(css) + '\n</style>')
     return ''.join(x + '\n' for x in out)
@@ -306,6 +362,14 @@ def not_found_page() -> str:
         '```\n')
 
 
+def references_page() -> str:
+    """The site's references.qmd (tracked): the HTML bibliography page, whose
+    title is also its sidebar entry, in the language (pdf.references, the
+    word the PDF's bibliography has). English gives the committed file."""
+    return (f'# {t("pdf.references")} {{.unnumbered}}\n\n'
+            '::: {#refs}\n:::\n')
+
+
 def _write_if_changed(dst: Path, text: str) -> bool:
     if dst.exists() and dst.read_text(encoding='utf-8') == text:
         return False
@@ -315,8 +379,9 @@ def _write_if_changed(dst: Path, text: str) -> bool:
 
 def render_includes(root: Path = REPO, verbose: bool = True) -> list:
     """Render the HTML templates into root/_i18n/, the effective catalog into
-    root/_i18n/catalog.json and the 404 page into root/404.qmd; write only
-    changed files. Returns the paths written."""
+    root/_i18n/catalog.json, the 404 page into root/404.qmd and the title of
+    root/references.qmd; write only changed files. Returns the paths
+    written."""
     out_dir = root / OUT_DIR
     out_dir.mkdir(exist_ok=True)
     outputs = {}
@@ -329,10 +394,11 @@ def render_includes(root: Path = REPO, verbose: bool = True) -> list:
     outputs[out_dir / 'catalog.json'] = json.dumps(
         catalog(), ensure_ascii=False, indent=1, sort_keys=True) + '\n'
     outputs[root / '404.qmd'] = not_found_page()
+    outputs[root / 'references.qmd'] = references_page()
     written = [p for p, text in outputs.items() if _write_if_changed(p, text)]
     if verbose:
         print(f'i18n: {code()} — rendered {len(TEMPLATES)} includes, '
-              f'catalog.json and 404.qmd ({len(written)} changed)')
+              f'catalog.json, 404.qmd and references.qmd ({len(written)} changed)')
     return written
 
 

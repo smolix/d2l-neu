@@ -1962,8 +1962,8 @@ What changes for such a locale (the code is in `tools/rtl.py`):
 
 - **`gen_pdf.py`** writes `pdf-engine: lualatex`, no `mainfont`/`sansfont`/
   `monofont` lines and no `lang`/`dir` (pandoc would load bidi or a second
-  babel), Quarto's `language:` block from the locale's `quarto.*` keys (so
-  figure and table captions read "الشكل 2.2"), and two generated headers in
+  babel), Quarto's `language:` block as for every localized PDF (§6.6d; the
+  captions read "الشكل 2.2"), and two generated headers in
   place of `static/d2l-preamble.tex`: `static/d2l-rtl-preamble.tex`
   (`rtl.book_preamble`) and `static/d2l-preamble-luatex.tex`
   (`rtl.luatex_preamble`: `d2l-preamble.tex` without its XeTeX-only font
@@ -1971,7 +1971,9 @@ What changes for such a locale (the code is in `tools/rtl.py`):
   `\XeTeXinterchartokenstate=1`; it fails if that block moves).
 - **`build_one_pdf.sh`** and **`build_part_pdfs.py`** compile with the engine.
 - **`slides_to_beamer.py`** appends `rtl.beamer_preamble` to the deck header,
-  compiles with the engine, and the bundle README names LuaLaTeX.
+  compiles with the engine, and the bundle README names LuaLaTeX. The deck's
+  Arabic sans gets `Scale=` from `rtl.match_scale` (its alef as tall as
+  Source Sans 3's capitals: 0.92 for Noto Sans Arabic; docs/slides.md).
 - **`slides_to_pptx.py`** (for any `dir: rtl` locale) sets `rtl="1"` and right
   alignment on every paragraph with a right-to-left letter (`rtl.rtl_pptx`);
   pandoc's pptx writer leaves them left to right.
@@ -1988,6 +1990,21 @@ Arabic test renders, 2026-11):
 - The Arabic fonts use `Renderer=HarfBuzz`: luaotfload's node mode with
   babel's onchar switching and unicode-math ends some paragraphs with a node
   list LuaTeX's line breaker rejects (`invalid list tail`).
+- The Beamer decks differ from the book in three settings
+  (`rtl.beamer_preamble`), because the book's stopped about one deck in five
+  under LuaTeX 1.17 / babel 24.1 (TeX Live 2023) with node-list errors in
+  list items and table cells that hold inline math (`Infinite glue
+  shrinkage`, `invalid list tail`, `trying to delete an attribute
+  reference`). Latin runs in the Arabic text switch the language only
+  (`onchar=ids`, no font switch) and take their glyphs from the Arabic
+  fonts' fallback chains (`d2lfbsf`, and `d2lfbsfbf` with Source Sans 3 Bold
+  for the bold shape, at the Arabic font's scale). The Arabic fonts are
+  shaped in luaotfload's node mode: without the font switching it is
+  HarfBuzz that breaks those cells and items. `\rmfamily` is the Arabic sans:
+  a `\textrm{GPU}` in math would otherwise leave Noto Naskh with no glyphs
+  of its own, and LuaTeX stops on a font with an empty subset. With these
+  settings the 37 Arabic decks that failed build (d2l-localization 9c525e7,
+  2026-11-29).
 - They are loaded **by file** (`rtl.resolve` asks `fc-list` at generation
   time): the Beamer build sets `OSFONTDIR=static/fonts`, and luaotfload then
   rebuilds its name database without the system fonts and finds no
@@ -2003,7 +2020,9 @@ Arabic test renders, 2026-11):
   is wrapped in `\ifmmode`.
 - Code blocks, cell output, `\texttt` and the bibliography are set as English
   left-to-right text (`\AtBeginEnvironment`), the bibliography with italic
-  `\emph` even under `fonts.emphasis: bold`. So are URLs (`\UrlFont`):
+  `\emph` even under `fonts.emphasis: bold`. In math `\texttt` keeps its
+  plain meaning (`\[\texttt{mask} = …\]`): the language switch selects a
+  font family, which LaTeX refuses in math mode. So are URLs (`\UrlFont`):
   url.sty sets them in math mode, where the Arabic font has no Latin letters
   and luaotfload's fallbacks do not apply.
 - Caption names come from babel's language file (`\setlocalecaption`), with
@@ -2015,6 +2034,11 @@ Arabic test renders, 2026-11):
   block were captioned "شكل" instead of "الشكل", and the running heads read
   "باب 9" while the text says "الفصل 9". The babel names are applied once
   more at the end of `\begin{document}`, after Quarto's English defaults.
+- Equation numbers go on the left, as books in Arabic script set them:
+  amsmath's `leqno` switch, `\csname tagsleft@true\endcsname` (`\tag`s
+  too; `\eqref` keeps its parentheses in reading order). babel's
+  `bidi=basic` leaves them at the right margin, the start of a right-to-left
+  line.
 
 Test renders (2026-11-29; Arabic at en-2026.11.27 through d2l-localization's
 build-time copy of this code; LuaHBTeX 1.17, babel 24.1). The full PyTorch
@@ -2024,10 +2048,71 @@ about 10 minutes for the book. The log's only `Missing character`s are the
 ones the English XeLaTeX build has too: 🚀 and ױ in Inconsolata, ȩ in Source
 Serif. An Arabic Beamer deck (linear regression, 19 frames) fits with no
 overflow and no missing glyphs. Its LaTeX bundle compiles standalone with
-`lualatex`, falling back to TeX Live's Source Sans Pro. The deck's fitted
-sizes are about one step smaller than the English deck's, because the Arabic
-sans is scaled to the Latin x-height. Tests: `RightToLeft` in
-`tools/test_i18n.py`.
+`lualatex`, falling back to TeX Live's Source Sans Pro. Before the Arabic
+sans was scaled to the Latin one (2026-11-29), decks fitted about one size
+step smaller than English (mean frame 8.9 pt against 9.7 pt over six decks;
+9.65 pt since). Tests: `RightToLeft` in `tools/test_i18n.py`.
+
+**The HTML book and the reveal.js decks** of a `dir: rtl` locale need no
+LuaLaTeX, only CSS. Quarto writes `dir="rtl"` and mirrors the layout, but
+not its directional icons: the previous/next page links read "previous ←"
+and "next →", against the reading direction; a collapsed sidebar section's
+chevron pointed right; and Bootstrap floats the breadcrumb divider to the
+left end of the item it precedes. `i18n.RTL_HTML_CSS`, which
+`_head_extras` adds to `_i18n/_d2l-favicon.html` only for `dir: rtl`,
+mirrors the two arrows, turns the collapsed chevron to the left (expanded
+stays down), and sets the divider "<" before its item. Every selector starts
+with `[dir=rtl]`, and English gets no rule, so its pages are unchanged. The
+decks (`gen_slides._localized_deck_css`, `i18n.RTL_DECK_CSS`) fill their
+progress bar from the right; they have no arrow controls (`controls:
+false`). reveal.js's own `rtl` option is not used: it sets the slides in
+`font-family: sans-serif` and makes the left arrow key go forward.
+
+### 6.6d Localized PDFs: Quarto's words, the chapter word
+
+The HTML book takes Quarto's words in the language ("図 1.5", "式 2.3",
+"目次") from Quarto's language file for `lang` and the `quarto.*`
+overrides. The PDF project `gen_pdf.py` writes sets `lang` only from
+`pdf.lang`, which a language babel lacks under XeLaTeX (Japanese) leaves
+unset, so before 2026-11-29 a translated PDF printed "Figure 1.5:",
+"Figure~\ref", "Table~\ref", "Equation~\ref" and "Table of contents".
+Now every localized PDF `_quarto.yml` ends with a `language:` block of
+`i18n.quarto_words()`: Quarto's language file for `lang` where it differs
+from Quarto's English, then the `quarto.*` overrides (the words the HTML
+shows; `{}` for English, so the English file is unchanged). Quarto has no
+file for some codes (Ukrainian is `ua` there, not `uk`; none for Arabic):
+such a locale sets the `quarto.crossref-*`, `section-title-references` and
+`toc-title-document` keys itself.
+
+The bibliography's title is `pdf.references` in the PDF (`gen_pdf.py`
+writes the PDF project's own `references.qmd`) and, since 2026-11-29, in the
+HTML book too: `tools/i18n.py render` rewrites the title line of the tracked
+`references.qmd` (`i18n.references_page()`), which is also the sidebar
+entry and the page's `<title>`. Before, the localized sites showed
+"References" there. English writes the committed file unchanged (only files
+whose content changes are written), and the file is one of `I18N_FILES`, so
+a language switch re-renders the HTML.
+
+The chapter openings and running heads ("CHAPTER 1. …") come from book.cls's
+`\chaptername`, which babel sets only for a `pdf.lang` it has a module for.
+So a localized XeLaTeX PDF also gets `\AtBeginDocument{\renewcommand*
+\chaptername{<pdf.chapter>}}` in `static/d2l-i18n-preamble.tex` (not with
+TeX special characters in the word; an Arabic-script PDF sets its names
+through babel, §6.6c). The section and chapter references (`pdf.section`,
+`pdf.chapter`) were already the locale's. Word order where the number
+comes first or inside ("第 1 章") is d2l-localization's `xref.*` templates.
+
+The version line on the back of the cover is `{\small <pdf.version>}`, with
+a space after `\small` unless the text starts with a control sequence: under
+LuaTeX an Arabic letter is a letter, and `\smallكتاب` was one undefined
+control sequence.
+
+Checked on Japanese and Arabic PDFs built from translated chapters
+(2026-11-29): no English caption, reference, contents or running-head word
+is left (`pdftotext` against Figure/Table/Equation/Chapter/Section/
+Contents/References); English `_quarto.yml` and preambles are byte for byte
+as before. Tests: `test_quarto_words`, `test_gen_pdf_language_block`,
+`VersionPage` in `tools/test_i18n.py`.
 
 ### 6.7 Resource-aware scheduling (GPU / CPU / RAM autodetect)
 

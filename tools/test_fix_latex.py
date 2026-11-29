@@ -6,8 +6,10 @@ import unittest
 from d2l_preprocess import CHAPTER_NUMBERING, PDF_CHAPTER_FILES
 from pathlib import Path
 
+import re
+
 from fix_latex import (BOOK_COVER, SRC_MARKER, add_book_cover,
-                       add_frontmatter_page_numbering, fix_all)
+                       add_frontmatter_page_numbering, fix_all, heading_re)
 
 
 class AddFrontmatterPageNumberingTest(unittest.TestCase):
@@ -123,6 +125,38 @@ class OverfullPreventionTest(unittest.TestCase):
             '\\texttt{torch.\\allowbreak{}distributed.\\allowbreak{}optim.\\allowbreak{}ZeroRedundancyOptimizer}',
             out,
         )
+
+
+class HeadingReTest(unittest.TestCase):
+    """pandoc wraps a long heading; a localized multi-word heading must still
+    be found (uk: the part PDFs could not find "Список літератури")."""
+
+    def test_wrapped_heading_matches(self):
+        tex = '\\chapter*{Список\nлітератури}\\label{x}'
+        pat = r'\\chapter\*\{(?:' + heading_re('References', 'Список літератури') + r')\}'
+        self.assertIsNotNone(re.search(pat, tex))
+        self.assertIsNotNone(re.search(pat, '\\chapter*{Список літератури}'))
+        self.assertIsNotNone(re.search(pat, '\\chapter*{References}'))
+
+    def test_words_stay_literal(self):
+        pat = heading_re('Math (a+b)')
+        self.assertIsNotNone(re.fullmatch(pat, 'Math\n(a+b)'))
+        self.assertIsNone(re.fullmatch(pat, 'Math aab'))
+        self.assertIsNone(re.fullmatch(heading_re('A B'), 'AB'))
+
+
+class PartTocTitleTest(unittest.TestCase):
+    """A part PDF takes the full book's table-of-contents heading (it had
+    "Table of contents" hard-coded, in every language)."""
+
+    def test_heading_from_full_book(self):
+        from build_part_pdfs import toc_title
+        tex = ('% typeset later, at \\tableofcontents.\n'
+               '\\renewcommand*\\contentsname{Зміст}\n\\begin{document}\n'
+               '\\renewcommand*\\contentsname{Зміст}\n{\n'
+               '\\setcounter{tocdepth}{2}\n\\tableofcontents\n}\n')
+        self.assertEqual(toc_title(tex), 'Зміст')
+        self.assertEqual(toc_title('\\begin{document}\n'), 'Table of contents')
 
 
 if __name__ == '__main__':

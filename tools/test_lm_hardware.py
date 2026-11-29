@@ -2578,7 +2578,7 @@ class TestCommittedClaims(unittest.TestCase):
 
     def test_m1_m2_lines(self):
         """M1's plateau label names a range over copies (not an interval):
-        pinned h2d 23 GB/s, range 21-24, 72% of 31.5; M2: about 36 GB/s per
+        pinned h2d 23 GB/s, range 21-25, 73% of 31.5 (v2); M2: about 36 GB/s per
         host bridge, four cards 98% of 2 x 36."""
         if not d2l.hw_registered('box-storage'):
             self.skipTest('box-storage is not registered yet')
@@ -2590,7 +2590,7 @@ class TestCommittedClaims(unittest.TestCase):
         d2l.plt.close('all')
         self.assertIn('the median of the copies of 256 MiB and more, and '
                       'their range', lines[0])
-        self.assertIn('beta 23 GB/s (range 21-24), 72% of 31.5', lines[1])
+        self.assertIn('beta 23 GB/s (range 21-25), 73% of 31.5', lines[1])
         lines, _ = lines_of(self, d2l._show_concurrent, agg)
         self.assertIn('per host bridge: about 36 GB/s h2d (two cards behind '
                       'it); all 4: 98% of 2 x 36', lines)
@@ -4969,8 +4969,8 @@ class TestEnergyCost(unittest.TestCase):
         self.assertEqual(list(t.attrs['caps']['cap W']),
                          [450, 375, 300, 225, 150])
         self.assertTrue(t.attrs['caps'].attrs['drift_ok'])
-        self.assertIn('450 W cap (the default limit, run with the caps): '
-                      'training 1.000x, decode 1.000x, within noise', lines)
+        self.assertIn('drift: the 450 W cap against the default run: '
+                      'training 1.000x, decode 1.000x (within noise)', lines)
         # the reference is the default limit, not the limit read at the end
         late = clock_log(caps=True)
         late.attrs.update(power_limit_w=300.0)
@@ -5584,7 +5584,8 @@ class TestClockSweep(unittest.TestCase):
         for name in ('smoke', 't2'):
             self.assertEqual(c[name]['caps'], (), name)
         self.assertEqual(d2l.HW_ARTIFACTS['box-clocksweep'],
-                         ('lm-hw-buildbox-clocksweep-v1', 'tar'))
+                         ('lm-hw-buildbox-clocksweep-v2', 'tar'))
+        self.assertNotIn('lm-hw-buildbox-clocksweep-v1', d2l.DATA_HUB)
         self.assertEqual(d2l.HW_JOBS['box-clocksweep'][0], 'hw_clock_regen')
         self.assertEqual(d2l.HW_CONFIG_LOGS[('box-clocksweep', 't2')],
                          'a100-clocksweep')
@@ -5979,7 +5980,7 @@ with mock.patch.object(d2l, 'hw_run', run), \\
                          'committed sweep on the RTX 4090 (3 processes)')
         old = dict(cfg, clocks=cfg['clocks'][1:])
         with self.assertRaisesRegex(ValueError, 'differs from the committed '
-                                    'run lm-hw-buildbox-clocksweep-v1: clocks'):
+                                    'run lm-hw-buildbox-clocksweep-v2: clocks'):
             load(dict(config=old, run='box'))
         smoke = d2l._jsonable(dict(config='smoke',
                                    **d2l._HW_CLOCK_CONFIGS['smoke']))
@@ -6072,8 +6073,17 @@ with mock.patch.object(d2l, 'hw_run', run), \\
         self.assertFalse(scope['near'])  # E4 as pre-registered misses
         self.assertTrue(scope['knee'])  # restated: least energy at the knee
         self.assertEqual((fit.f_min, fit.f_knee), (2.1, 2.1))
-        self.assertIsNone(scope['floor'])  # E5: decode slows everywhere
-        self.assertTrue(scope['same'])
+        # E5 on caps (v2): batch-1 decode within its noise down to a 225 W
+        # cap, against the 450 W cap run with the caps; the training step
+        # there takes about 1.2x as long; at every lowered clock lock decode
+        # slows beyond its noise
+        self.assertEqual(scope['floor'], 225)
+        self.assertGreater(scope['row']['train x'], 1.15)
+        self.assertIsNone(scope['effect'].attrs['decode_floor'])
+        caps = scope['caps']
+        self.assertEqual(list(caps['cap W']), [450, 375, 300, 225, 150])
+        self.assertEqual(caps.attrs['default_w'], 450.0)
+        self.assertLess(max(caps.attrs['drift']), 1.01)  # under 1% drift
 
 
 def load_tool(name, path):

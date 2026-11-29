@@ -282,8 +282,7 @@ trade-off per job. -->
 ```{.python .input #energy-cost-cap-effect}
 %%tab pytorch
 effect = d2l.clock_effect(sweep)  # against the default clocks, then caps
-caps = effect.attrs['caps']  # the power-cap arm, at the default clocks
-assert caps.attrs['drift_ok']  # the 450 W cap reproduces the default run
+caps = effect.attrs['caps']  # against the 450 W cap, run with the caps
 floor = caps.attrs['decode_floor']  # lowest cap: decode within its noise
 row = caps.set_index('cap W').loc[floor] if floor else None
 assert floor is None or row['train x'] - 1 > row['train noise']  # E5

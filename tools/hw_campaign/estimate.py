@@ -135,7 +135,8 @@ def estimates(d2l):
         d2l._hw_model_config('Qwen/Qwen3-8B'), chip).decode_step(1, 2048)
     control_s = work['control-Qwen3-8B'] * sm(a100) / sm(box)
     clocks = {c: len(d2l._HW_CLOCK_CONFIGS[c]['clocks']) + 1
-              for c in ('box', 't2')}  # + the edge lock
+              + len(d2l._HW_CLOCK_CONFIGS[c]['caps'])
+              for c in ('box', 't2')}  # + the edge lock, + the power caps
     sweep_s = (sum(box_seconds(d2l, 'box-clocksweep').values())
                * clocks['t2'] / clocks['box'])
     w8 = d2l.ServingModel(d2l._hw_model_config('Qwen/Qwen3-8B'),

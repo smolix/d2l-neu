@@ -37481,12 +37481,12 @@ def regen_moe(config='box'):
 d2l.DATA_HUB['lm-hw-tiers-v1'] = (
     d2l.LM_DATA_URL + 'lm-hw-tiers-v1.csv',
     '039aaa0d909e4d22fe1a6be28dd7cb00f2b2f050')
-d2l.DATA_HUB['lm-hw-buildbox-storage-v1'] = (
-    d2l.LM_DATA_URL + 'lm-hw-buildbox-storage-v1.tar',
-    '9b17b56e6491970add49b436659a297f39b12e56')
+d2l.DATA_HUB['lm-hw-buildbox-storage-v2'] = (  # bound threads, spread
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-storage-v2.tar',
+    'c0898f9777434c1f0bd5e9fc2d9731e0b092f843')
 
 d2l.HW_STATIC['hw-tiers'] = ('lm-hw-tiers-v1', 'csv')
-d2l.HW_ARTIFACTS['box-storage'] = ('lm-hw-buildbox-storage-v1', 'tar')
+d2l.HW_ARTIFACTS['box-storage'] = ('lm-hw-buildbox-storage-v2', 'tar')
 d2l.HW_CAMPAIGNS['node-storage'] = (
     'lm-hw-node-storage-v1', 'tar', 'C-T3', 'one 8 x A100 40 GB node')
 
@@ -42869,13 +42869,13 @@ d2l.DATA_HUB['lm-hw-prices-v1'] = (
 d2l.DATA_HUB['lm-hw-buildbox-power-v1'] = (
     d2l.LM_DATA_URL + 'lm-hw-buildbox-power-v1.tar',
     'bb1534b3ab70a875afa35916b673df4a30df420b')
-d2l.DATA_HUB['lm-hw-buildbox-clocksweep-v1'] = (
-    d2l.LM_DATA_URL + 'lm-hw-buildbox-clocksweep-v1.tar',
-    '0f4ade57068fcd2d3dab488a8b24430a591c7fdf')
+d2l.DATA_HUB['lm-hw-buildbox-clocksweep-v2'] = (  # with the power caps
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-clocksweep-v2.tar',
+    'ad5c1d56773a5763c8a8f74be783c5c76f8dbe60')
 
 d2l.HW_STATIC['hw-prices'] = ('lm-hw-prices-v1', 'csv')
 d2l.HW_ARTIFACTS['box-power'] = ('lm-hw-buildbox-power-v1', 'tar')
-d2l.HW_ARTIFACTS['box-clocksweep'] = ('lm-hw-buildbox-clocksweep-v1', 'tar')
+d2l.HW_ARTIFACTS['box-clocksweep'] = ('lm-hw-buildbox-clocksweep-v2', 'tar')
 d2l.HW_CAMPAIGNS['mfu-table'] = (
     'lm-mfu-table-v1', 'json', 'chapter 23', 'measured MFU per layout')
 d2l.HW_CAMPAIGNS['par-goodput'] = (
@@ -43874,19 +43874,24 @@ def _step_spread(log):
     s = pd.Series(np.nan_to_num(np.asarray(s, float), nan=0.0))
     return s.reindex(log.index).fillna(0.0)
 
-def _effect_table(log, kind, train, decode):
+def _effect_table(log, kind, train, decode, ref=None):
     """Per setting of kind (descending): the training step's clock as run,
     power and step time, the batch-1 decode step time, each time as a
-    ratio x to the default-clock run, and its noise (R4: the lock and the
-    default rows were not run back to back, the default clocks unlocked):
-    the larger of 5 x the larger median absolute deviation over the
-    default's step and either row's spread across processes.
+    ratio x to the reference run, and its noise (R4: the setting and the
+    reference rows were not run back to back): the larger of 5 x the larger
+    median absolute deviation over the reference's step and either row's
+    spread across processes. The reference is the default-clock run, or
+    with ref the row of setting ref of kind itself (the default power
+    limit among the caps, measured next to them).
 
     Defined in :numref:`sec_lm_energy_cost`"""
     log = log.assign(step_spread=_step_spread(log))
     t, d = _clock_column(log, kind, train), _clock_column(log, kind, decode)
-    t0 = _clock_column(log, 'default', train).iloc[0]
-    d0 = _clock_column(log, 'default', decode).iloc[0]
+    if ref is None:
+        t0 = _clock_column(log, 'default', train).iloc[0]
+        d0 = _clock_column(log, 'default', decode).iloc[0]
+    else:
+        t0, d0 = t.loc[ref], d.loc[ref]
     noise = lambda g, g0: np.maximum(np.maximum(
         5 * np.maximum(g.step_mad_ms, g0.step_mad_ms) / g0.step_ms,
         g.step_spread), g0.step_spread)  # a Series on g's settings
@@ -43960,23 +43965,27 @@ def clock_effect(log, train='train-8192', decode='decode-b1'):
         print(f'decode at b = 1 within its noise down to {floor:,} MHz; the '
               f'training step there takes {r["train x"]:.2f}x as long')
     if (log.kind == 'cap').any():
-        caps = _effect_table(log, 'cap', train, decode)[0]
-        d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
         top = float(log.attrs.get('power_default_limit_w')
-                    or log.attrs.get('power_limit_w') or caps['cap W'].max())
+                    or log.attrs.get('power_limit_w')
+                    or log.loc[log.kind == 'cap', 'setting'].max())
+        on = log[(log.kind == 'cap') & (log.setting == top)]
+        ref = top if len(on) else None  # the default limit, run with the caps
+        caps = _effect_table(log, 'cap', train, decode, ref)[0]
+        d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
         cap = _decode_floor(caps, 'cap W', top, decode)
         caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, top
-        print(f'caps at the default clocks; x against the default '
-              f'({top:.0f} W)')
-        at = caps[caps['cap W'] == int(round(top))]
-        if len(at):  # the default limit, measured next to the caps: drift
-            r = at.iloc[0]
+        print(f'caps at the default clocks; x against the {top:.0f} W '
+              'default limit' + (', run with the caps' if ref else ''))
+        if ref:  # the drift between the default run and the caps' end
+            r = _effect_table(log, 'cap', train, decode)[0].set_index(
+                'cap W').loc[int(round(top))]
             drift = bool(math.fabs(r['train x'] - 1) <= r['train noise'] and
                          math.fabs(r['decode x'] - 1) <= r['decode noise'])
+            caps.attrs['drift'] = (float(r['train x']), float(r['decode x']))
             caps.attrs['drift_ok'] = drift
-            print(f'{top:.0f} W cap (the default limit, run with the caps): '
-                  f'training {r["train x"]:.3f}x, decode {r["decode x"]:.3f}x,'
-                  f' {"within" if drift else "beyond"} noise')
+            print(f'drift: the {top:.0f} W cap against the default run: '
+                  f'training {r["train x"]:.3f}x, decode {r["decode x"]:.3f}x '
+                  f'({"within" if drift else "beyond"} noise)')
         if cap is None:
             print('decode at b = 1 slows beyond its noise under every '
                   'lowered cap')

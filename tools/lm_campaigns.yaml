@@ -90,7 +90,7 @@ campaigns:
       - Triton of the pinned torch (the kernels section's sweeps)
     runs: three processes per regeneration (the microbenchmark contract); 3 regenerations
     flop: 5.9e15  # one run of the Qwen3-8B grid on the A100's capacity: decode 64 steps x flops_per_token(cfg, L) / 3 x b per kept point (and the eager points), prefill 5 x flops_per_token(cfg, n, causal_half) / 3 x n, training 13 steps x TrainStepModel.flops_per_token(s) x b s per depth; the microbenchmarks and the clock sweep run for fixed times
-    predicted_hours: 0.56  # microbench 0.10 (box seconds, fixed-time windows) + workloads 0.12 (box grid seconds x predicted A100 / predicted 4090 time of the grids, + the weight control) + clock sweep 0.30 (box seconds x 9 / 10 locks) + 16 GB of weights at 100 MB/s 0.05
+    predicted_hours: 0.56  # microbench 0.10 (box seconds, fixed-time windows) + workloads 0.12 (box grid seconds x predicted A100 / predicted 4090 time of the grids, + the weight control) + clock sweep 0.30 (box seconds x 10 / 15 settings: the t2 locks and edge against the box's, which add five power caps) + 16 GB of weights at 100 MB/s 0.05
     memory_gib: 34  # the grid keeps points within 0.9 x 40 GB (ServingModel.max_batch); the microbenchmarks stay under 24 GiB (they ran on the RTX 4090)
     stop_hours: 1.5
     outputs:
@@ -173,7 +173,7 @@ campaigns:
       - lm-fwedu-shards-100m-v1 (shard read and the object-store probe)
     runs: three processes per regeneration; 2 regenerations
     bytes: 2.9e13  # three processes x (10 + 50 iterations) x nccl_busbw_factor(op, k) x the sizes 8 B to 4 GiB, per series of _HW_P2P['t3'] (a 'pairs' series x 4 relation classes at most), bytes per GPU's link; fio and nvbandwidth run for fixed times
-    predicted_hours: 1.44  # storage: box seconds (fixed-time fio windows, CPU-bound offload; the concurrent copies twice for 8 cards) 0.77; raw tools 0.14 (nvbandwidth: up to 8 NUMA nodes x 2 test cases x 30 s, assumed; gdsio; fio); collectives: bytes / 300 GB/s (NVSwitch, per direction), or / the box's measured NCCL shared-memory beta (about 2.2 GB/s busbw) for the two NCCL_P2P_DISABLE=1 series, 0.50; captures
+    predicted_hours: 1.46  # storage: box seconds (fixed-time fio windows, CPU-bound offload; the concurrent copies twice for 8 cards; box-storage v2) 0.79; raw tools 0.14 (nvbandwidth: up to 8 NUMA nodes x 2 test cases x 30 s, assumed; gdsio; fio); collectives: bytes / 300 GB/s (NVSwitch, per direction), or / the box's measured NCCL shared-memory beta (about 2.2 GB/s busbw) for the two NCCL_P2P_DISABLE=1 series, 0.50; captures
     memory_gib: 14  # the toy offloaded run's peak on the box (attrs peak_gib); the collectives' two 4 GiB buffers
     stop_hours: 2.0
     outputs:

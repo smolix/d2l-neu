@@ -60,7 +60,8 @@ Stages:
                    The licence is re-read from the card on every build,
                    also when split.json is reused. Replay and general validation
                    are rebuilt byte-equal to cpt-qwen-v1's (layout hashes
-                   checked against lm-cpt-qwen-manifest-v1).
+                   checked against the registered manifest, whose replay
+                   and general validation hashes equal v1's).
   --stage cpt-t1-traces  the R2-tokenized (uint16) T1 slices, hosted: the
                    same selection as plain text ("User: ...\\nAssistant:
                    ..."), training documents in id order to 12M tokens and
@@ -1143,13 +1144,15 @@ def check_traces(stage):
             ('val_domain', pairs['heldout'][:n_val]))}
         lines.append((all(got[p] == split['counts'][p]['endings']
                           for p in got), 'endings recounted from the texts'))
-        if 'lm-cpt-qwen-manifest-v1' in d2l.DATA_HUB:
-            with d2l._quiet():
-                v1 = d2l._read_result(d2l.download_keyed(
-                    'lm-cpt-qwen-manifest-v1'), 'json-table')
-            for k in ('replay', 'val_general'):
-                lines.append((d2l._layout_hash(shards[k]) == v1.layout[k],
-                              f'{k}: bytes equal to cpt-qwen-v1'))
+        # replay and general validation never change between manifest
+        # versions (v1's layout hashes equal v4's): compare with the
+        # registered manifest
+        key = d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'][0]
+        with d2l._quiet():
+            man = d2l._read_result(d2l.download_keyed(key), 'json-table')
+        for k in ('replay', 'val_general'):
+            lines.append((d2l._layout_hash(shards[k]) == man.layout[k],
+                          f'{k}: bytes equal to the hosted {key}'))
     else:
         with d2l._quiet():
             hosted = d2l._layout_hash(d2l.load_artifact(

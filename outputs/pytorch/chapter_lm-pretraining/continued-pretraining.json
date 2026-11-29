@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:53882bf062f402a9030e3622a85542b452295c8fb7322506e22728e24a6e3574",
+    "d2l_lib_fingerprint": "sha256:18c0161072a997abbe02d0dc88518feeb5f42bc20b2a3e5f1e870c00bec710d8",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -23,18 +23,18 @@
       "outputs": []
     },
     "continued-pretraining-opening": {
-      "code_fingerprint": "sha256:9f73c555bdb9636c7605aa7934314a738ceeda7df250482523a01d78dd5bd682",
+      "code_fingerprint": "sha256:6e463ce0bb19d293013564459c396d6d6b2fe88c5f7bf73b4f1ded83b4a12428",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "after 3.9M tokens (arm A): held-out book loss 2.05 → 1.87 nats/token\ngeneral web text: 2.65 → 2.75\nsuite (6 tasks, mean accuracy): 61.6% → 60.8%\n"
+          "text": "after 3.9M trace tokens (arm A): held-out trace loss 1.63 → 1.43 nats/token\ngeneral web text: 2.65 → 2.86\nsuite (6 tasks, mean accuracy): 61.6% → 63.0%\n"
         }
       ]
     },
     "continued-pretraining-quadratic": {
-      "code_fingerprint": "sha256:cd3b3831999443fe8c10462f9306920c775c798622a07cc05e32faea087e2449",
+      "code_fingerprint": "sha256:cf88c0268bb70e7151514cea54626381b4a35bb3b407f55b67955cdb2eb8c015",
       "kind": "mixed",
       "outputs": [
         {
@@ -47,22 +47,22 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-quadratic-1.svg",
           "bytes": 26206,
-          "sha256": "sha256:33c3445600807101752a2dec0e5a5b84fd49124ae9d8264a4b5dc16cc13493e2"
+          "sha256": "sha256:f18c104bfa60497983c7ec9b7d3b081ee415acabc504a4ed53f7fcf6bdac1a29"
         }
       ]
     },
     "continued-pretraining-mixstream": {
-      "code_fingerprint": "sha256:119f744bb68cffb8ddef65e4e5d0ba4de315b68b5f9cd821b15a6fd6c5aa241c",
+      "code_fingerprint": "sha256:8b36325daada6b3fe3075f51c424fe509f4da1ff3e67d455c204ceac25f2447a",
       "kind": "text",
       "outputs": []
     },
     "continued-pretraining-mix-streams": {
-      "code_fingerprint": "sha256:de6628c11792e1e26725d73630bba777fceae47bc34860ce0b50c99519cda7c1",
+      "code_fingerprint": "sha256:87376d07244f985b9983b8e7b6c5bba07d41eb298e535b96408eba1af1ee6edb",
       "kind": "text",
       "outputs": []
     },
     "continued-pretraining-mix-check": {
-      "code_fingerprint": "sha256:c9d37762a48576cd4357f0cebe3889e4bc3c6f7cf1294d1df22defc780a1c2cb",
+      "code_fingerprint": "sha256:ccaae21698ebe664c7478566185133aa263cac5fda6ffc7e945d3647aad69388",
       "kind": "text",
       "outputs": [
         {
@@ -78,12 +78,12 @@
       ]
     },
     "continued-pretraining-forgetting-gain": {
-      "code_fingerprint": "sha256:95426d82169e8f684b92e7ec372f2ea5be89fb4d1220860bc88198c7d39a80df",
+      "code_fingerprint": "sha256:db3637f40488c2ae253b00e7d07b552adeb69db201c8a7abd195b7d33e6f5951",
       "kind": "text",
       "outputs": []
     },
     "continued-pretraining-estimator-check": {
-      "code_fingerprint": "sha256:0e60c33c23c4982b6a3adef94ac7332356253fd4a99b341d460412cb609db28e",
+      "code_fingerprint": "sha256:dffe3af8f629ecc91e72d011952f615b1b33a8e667b45216a9bed44cdcf65f59",
       "kind": "text",
       "outputs": [
         {
@@ -94,7 +94,7 @@
       ]
     },
     "continued-pretraining-adopt": {
-      "code_fingerprint": "sha256:a68be609a2f0ad9efc0830275a81189ae0f97a719aca89391c289b6b5c0e444e",
+      "code_fingerprint": "sha256:95286524b2ce9199c54faa6fb2f8c1967c47cf8bc0a5a1251ab00259e2865795",
       "kind": "text",
       "outputs": [
         {
@@ -105,81 +105,103 @@
       ]
     },
     "continued-pretraining-data": {
-      "code_fingerprint": "sha256:0458851f9d914f35a8541290081922e118a95fdfd8e152c521f98f162c2dd6a4",
+      "code_fingerprint": "sha256:e32abe9afa6c7a820bb4e4ce469ab6ab428edf384e7355a4a96ddc8a6485363d",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "              stream documents tokens (Qwen)                 source      licence\n       domain: peS2o   289,635    80,000,148         peS2o v2 train       ODC-By\ndomain: book (train)       186     1,420,123          book sections CC BY-SA 4.0\n replay: FineWeb-Edu    23,247    24,000,050   FineWeb-Edu file 005       ODC-By\n          val: peS2o     7,076     2,200,131    peS2o v2 validation       ODC-By\n    val: FineWeb-Edu     8,341     8,218,474 FineWeb-Edu validation       ODC-By\n       held-out book        46       386,078    every fifth section CC BY-SA 4.0\n"
+          "text": "                  stream documents tokens (Qwen)                     source      licence\ndomain: reasoning traces     7,603    84,004,498 OpenThoughts3-1.2M, ChatML   Apache-2.0\n     replay: FineWeb-Edu    23,247    24,000,050       FineWeb-Edu file 005       ODC-By\n    val: held-out traces       196     2,204,992          question-disjoint   Apache-2.0\n        val: FineWeb-Edu     8,341     8,218,474     FineWeb-Edu validation       ODC-By\n           held-out book        46       386,078              never trained CC BY-SA 4.0\n"
         }
       ]
     },
     "continued-pretraining-arms": {
-      "code_fingerprint": "sha256:dfea872a861cdb474d7ddf662f46d85ef3015e4b63e6b75d36a36636640f0903",
+      "code_fingerprint": "sha256:741c2ae6aadc064e42947758b3ffe19816948bdacb69321bddea0cebaa7ef30a",
       "kind": "mixed",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": " arm  domain loss  general loss  held-out book loss suite mean\nbase        2.453         2.650               2.052      61.6%\n   A        2.407         2.750               2.388      61.0%\n   B        2.413         2.684               2.055      61.6%\n   C        2.415         2.677               1.793      60.7%\n  A′        2.407         2.749               2.355      61.0%\n"
+          "text": " arm  trace loss  general loss  book loss suite mean GSM8K chat\nbase       1.663         2.650      2.052      61.6%       6.2%\n   A       1.302         2.881      2.214      60.6%       0.0%\n   B       1.313         2.694      2.152      61.5%       0.0%\n   C       1.357         2.716      2.120      62.0%       0.0%\n  A′       1.302         2.879      2.211      61.7%       0.0%\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-arms-1.svg",
-          "bytes": 53078,
-          "sha256": "sha256:ca4eaec244ca40182de629dd188de80d2876adcb14f603f71ec0b7cc53aec234"
+          "bytes": 55057,
+          "sha256": "sha256:4f330541a368ae0d1fd27e54f6fc5e0a2a138792195dd7c12fa94d07d69946bd"
         }
       ]
     },
-    "continued-pretraining-rewarm-bump": {
-      "code_fingerprint": "sha256:da17744a7a25ce18591ae46ef96fac533152b815ef6fbe5d03bba21f5c6f47ad",
-      "kind": "text",
-      "outputs": []
-    },
-    "continued-pretraining-bump-table": {
-      "code_fingerprint": "sha256:164d2746729359a2c698046cf920f4dd4e787d41ef25ebdc04a595bcd764df0d",
+    "continued-pretraining-gsm8k": {
+      "code_fingerprint": "sha256:e7f00a0bf69710aac1f8edcba0c25c307a91cf09b49cc37d95d0cb632c9b8194",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "arm peak lr  bump (nats)  step of the peak healed by the end\n  A   1e-04        0.106                24             0.008\n  B   1e-04 no transient                30                 –\n  C   1e-05        0.024                18            -0.002\n A′   1e-04        0.102                21             0.004\n"
+          "text": "model 8-shot chat forced  cut no </think> 8-shot chat tokens\n base  60.2% 6.2%  13.0%  86%          0%                 0%\n    A  46.8% 0.0%  38.0% 100%        100%                 0%\n    B  50.2% 0.0%  44.8% 100%        100%                 0%\n    C  59.6% 0.0%  48.2% 100%        100%                 0%\n   A′  45.6% 0.0%  44.6% 100%        100%                 0%\nchange against the base, points [95% CI, paired items]\narm               8-shot              chat               forced\n  A  -13.4 [-17.8, -9.0] -6.2 [-8.4, -4.2] +25.0 [+20.0, +30.0]\n  B  -10.0 [-14.2, -5.6] -6.2 [-8.4, -4.2] +31.8 [+26.8, +36.6]\n  C    -0.6 [-4.6, +3.4] -6.2 [-8.4, -4.2] +35.2 [+30.2, +40.2]\n A′ -14.6 [-19.0, -10.2] -6.2 [-8.4, -4.2] +31.6 [+26.6, +36.6]\n"
+        }
+      ]
+    },
+    "continued-pretraining-rewarm-bump": {
+      "code_fingerprint": "sha256:6e08aa1a13f9d72d83e1a4e2dbb438644eee881298b81f9fc02c296c6c0776ad",
+      "kind": "text",
+      "outputs": []
+    },
+    "continued-pretraining-bump-table": {
+      "code_fingerprint": "sha256:df4ec653fd9e299d62e8606b32d76676feb6b3e9371f4c3619a818c872f58e27",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "arm peak lr  bump (nats)  step of the peak healed by the end\n  A   1e-04        0.219                 9            -0.007\n  B   1e-04 no transient                30                 –\n  C   1e-05        0.071                18             0.008\n A′   1e-04        0.215                 9            -0.010\n"
         }
       ]
     },
     "continued-pretraining-frontier": {
-      "code_fingerprint": "sha256:d0de45bc61c564c368c8fa184a26139cf522ca8efe4ae319587af1e0abc57bb2",
+      "code_fingerprint": "sha256:88152357afa1b95ce4dd787e6037fd171a893fced21d2aa49680e75221948641",
       "kind": "mixed",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "arm  gain [95% CI]           forgetting [95% CI]\nA    0.047 [0.046, 0.048]    0.099 [0.097, 0.102]\nB    0.040 [0.039, 0.041]    0.033 [0.032, 0.035]\nC    0.038 [0.037, 0.039]    0.026 [0.025, 0.027]\nA′   0.046 [0.045, 0.047]    0.099 [0.096, 0.102]\nseed spread (A vs A′): gain 0.001, forgetting 0.000\nB: 85% [85%, 86%] of A's gain, 34% [32%, 35%] of A's forgetting\nB above the line from the base through C: -0.008 [-0.011, -0.005]\n"
+          "text": "arm gain [95% CI]           forgetting [95% CI]\nA   0.361 [0.352, 0.369]    0.230 [0.227, 0.234]\nB   0.350 [0.342, 0.359]    0.043 [0.042, 0.045]\nC   0.307 [0.300, 0.313]    0.066 [0.064, 0.067]\nA′  0.361 [0.353, 0.370]    0.228 [0.224, 0.232]\nseed spread (A vs A′): gain 0.000, forgetting 0.002\nB: 97% [97%, 97%] of A's gain, 19% [18%, 20%] of A's forgetting\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-frontier-1.svg",
-          "bytes": 41991,
-          "sha256": "sha256:0b15f20b2b8a20f799ccfad69538fa415ad41af69a2e029f8ac8b51c6501dad2"
+          "bytes": 36697,
+          "sha256": "sha256:1b9d0b3b62784a37197ea1566de53b6c738de87983fd492257ed680ee1dc6994"
         }
       ]
     },
-    "continued-pretraining-equal-tokens": {
-      "code_fingerprint": "sha256:fdef6abb6d33eafe1a17efee62120dea5937f0485a4fb46d8b5a832d63418308",
+    "continued-pretraining-frontier-chord": {
+      "code_fingerprint": "sha256:e2ddec96b1a8001138292df2ca4ac15a19b66037a3c49c8270f7fbcd9fe4b3a3",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "domain loss at 60M domain tokens: A 2.416 (A′ 2.416), B 2.413\ngeneral loss at the same point: A 2.754 (A′ 2.753), B 2.684\nlearning rate there, share of the peak: A 24%, B 10%\n"
+          "text": "B − no-replay reference (base → C segment): +0.148 [+0.136, +0.159] nats/token\nseed spread (A vs A′): gain 0.000; C → A′ chord: none, B forgets less than C\n"
+        }
+      ]
+    },
+    "continued-pretraining-equal-tokens": {
+      "code_fingerprint": "sha256:6f0ed23207b5fa484bbe1aae77f83c0c88b485497218b9d338176d6de5c5ecae",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "domain loss at 60M domain tokens: A 1.314 (A′ 1.313), B 1.313\ngeneral loss at the same point: A 2.886 (A′ 2.881), B 2.694\nlearning rate there, share of the peak: A 24%, B 10%\n"
         }
       ]
     },
     "continued-pretraining-suite-deltas": {
-      "code_fingerprint": "sha256:8fa89a106aaab07649ea7ff1727a1c5445423b38002ed60d0d9b35bd7f614316",
+      "code_fingerprint": "sha256:87c1a6e90d3b97b7c02ecd92dc970b673f55bc30180b8b8a900ba5bac260e75a",
       "kind": "text",
       "outputs": [
         {
@@ -190,91 +212,86 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "A                      -0.6  [-1.3, +0.0]\n"
+          "text": "A                      -1.1  [-1.8, -0.3]\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "B                      -0.0  [-0.6, +0.6]\n"
+          "text": "B                      -0.1  [-0.8, +0.5]\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "C                      -0.9  [-1.4, -0.4]\n"
+          "text": "C                      +0.4  [-0.2, +0.9]\n"
         }
       ]
     },
     "continued-pretraining-t1-arms": {
-      "code_fingerprint": "sha256:fcc3399f2bf172698572c9d010a32ac21879921f30e07e0fb75b7663c8c7c54d",
+      "code_fingerprint": "sha256:e4032d41d3ac37ac4433a9b78fea2fafe8892a5d9e5a681971a10cd611fc7d9a",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "losses and bump in nats per token (–: no transient bump)\n   arm  bump  domain  general  book\n  base     –   3.167    3.087 3.713\n     A     –   2.987    3.236 2.398\n    A′     –   2.988    3.237 2.403\n    A″ 0.164   2.988    3.237 2.397\n     B     –   3.004    3.159 2.459\n  cold 0.587   3.008    3.352 2.354\nbranch 0.195   3.026    3.353 2.372\n"
+          "text": "         arm  bump  trace  general  book\n        base     –  2.968    3.087 3.713\n           A     –  2.035    3.571 3.286\n          A′     –  2.035    3.577 3.297\n          A″     –  2.035    3.575 3.284\n           B     –  2.064    3.192 3.197\n        cold 0.943  2.017    3.909 3.388\ncold-plateau 0.617  2.035    3.879 3.404\n      branch     –  2.022    3.683 3.341\nlargest general-loss gap over steps 1-40 (nats/token)\n           comparison   gap  step\ncold-plateau − branch 0.589     1\n             cold − A 0.943     1\n    between A's seeds 0.035    40\n"
         }
       ]
     },
     "continued-pretraining-smollm3": {
-      "code_fingerprint": "sha256:a8624a330e8af0be15c653a59bf9cc140bfece92dfdcd34048f4a5ed89299c43",
+      "code_fingerprint": "sha256:1a61a8a17ca4d52eb080fd7a9517685f3021b8d1bd177353a8c1c243e4ebb070",
       "kind": "mixed",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "  checkpoint tokens ctx  hswag  arc-e  arc-c  piqa  wino  mmlu\n stage 1 end   8.1T  4K   72.3   73.5   46.0  79.1  67.5  53.2\n stage 2 end   9.9T  4K   71.9   75.5   49.1  78.4  68.7  55.6\n stage 3 end  11.1T  4K   75.4   77.7   52.9  78.8  69.7  60.1\n      LC 32K  11.2T 32K   75.2   77.6   52.6  78.9  69.4  59.9\n      LC 64K  11.2T 64K   75.2   76.9   52.6  78.5  67.9  61.8\nmid-training  11.4T 64K   68.2   69.1   48.0  72.2  57.7  55.5\n  checkpoint   web  science  book\n stage 1 end 0.699    0.686 0.768\n stage 2 end 0.703    0.687 0.747\n stage 3 end 0.671    0.672 0.691\n      LC 32K 0.672    0.667 0.691\n      LC 64K 0.672    0.665 0.692\nmid-training 0.909    0.871 1.198\n"
+          "text": "  checkpoint tokens ctx cloze 8-shot chat forced cut   web science  book traces\n stage 1 end   8.1T  4K  65.3     19    0      2  77 0.692   0.661 0.767  0.646\n stage 2 end   9.9T  4K  66.6     41    0      3  99 0.695   0.662 0.745  0.619\n stage 3 end  11.1T  4K  69.1     70    0      2  98 0.664   0.649 0.690  0.462\n      LC 32K  11.2T 32K  68.9     69   63     83  24 0.666   0.650 0.690  0.401\n      LC 64K  11.2T 64K  68.8     70   77     86  13 0.667   0.651 0.691  0.393\nmid-training  11.4T 64K  61.8     77   62     89  35 0.884   0.831 1.185  0.273\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-smollm3-1.svg",
-          "bytes": 59650,
-          "sha256": "sha256:b32b15e337f231794388babed6e643d193a8ce52ef57d3ee7f75597b8dea2e38"
+          "bytes": 64881,
+          "sha256": "sha256:6c3827b89c1f9e05cac8f971a3e58320593360a25b9938881fd645af3220165c"
         }
       ]
     },
     "continued-pretraining-stage-deltas": {
-      "code_fingerprint": "sha256:882e1e9dbffe12ec5ee3efebcda3d7b1397ee4dfd87fccfc5388392435ec3857",
+      "code_fingerprint": "sha256:b3217a12c542ac205753740471781d6cd282fa023da12075ce67c9d31398972a",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "transition    Δ suite mean, points [95% CI]\nS1 → S2       +1.3 [+0.6, +2.0]\nS2 → S3       +2.5 [+1.8, +3.3]\nS3 → LC32K    -0.1 [-0.6, +0.2]\nLC32K → LC64K -0.1 [-0.6, +0.3]\nLC64K → mid   -7.0 [-7.9, -6.1]\ntransition    Δ BPB web, %          Δ BPB science, %      Δ BPB book, %\nS1 → S2       +0.5 [+0.3, +0.8]     +0.2 [+0.0, +0.3]     -2.8 [-3.3, -2.3]\nS2 → S3       -4.5 [-4.9, -4.2]     -2.1 [-2.3, -2.0]     -7.4 [-7.7, -7.1]\nS3 → LC32K    +0.1 [-0.0, +0.2]     -0.8 [-0.9, -0.7]     -0.1 [-0.1, -0.0]\nLC32K → LC64K -0.0 [-0.1, +0.1]     -0.4 [-0.4, -0.3]     +0.2 [+0.2, +0.3]\nLC64K → mid   +35.3 [+32.8, +37.7]  +31.1 [+30.1, +32.2]  +73.1 [+70.4, +75.6]\n"
+          "text": "Δ points      cloze [95% CI]       GSM8K 8-shot   GSM8K chat     chat, forced\nS1 → S2       +1.3 [+0.6, +2.0]    +22 [+17, +26] -0 [-1, +0]    +0 [-2, +2]\nS2 → S3       +2.5 [+1.8, +3.3]    +29 [+24, +34] +0 [+0, +1]    -0 [-2, +1]\nS3 → LC32K    -0.1 [-0.6, +0.2]    -0 [-3, +2]    +62 [+58, +67] +81 [+78, +85]\nLC32K → LC64K -0.1 [-0.6, +0.3]    +1 [-2, +4]    +15 [+10, +19] +2 [-1, +5]\nLC64K → mid   -7.0 [-7.9, -6.1]    +7 [+3, +11]   -15 [-19, -10] +3 [+0, +7]\nΔ BPB, %      web       science   book      traces\nS1 → S2       +0.5*     +0.2*     -2.9*     -4.2*\nS2 → S3       -4.5*     -2.0*     -7.4*     -25.3*\nS3 → LC32K    +0.4*     +0.2*     +0.0      -13.3*\nLC32K → LC64K +0.1*     +0.1*     +0.2*     -2.0*\nLC64K → mid   +32.5*    +27.7*    +71.4*    -30.5*\n* the 95% interval excludes 0 (documents paired; points: items)\n"
+        }
+      ]
+    },
+    "continued-pretraining-smollm3-calibration": {
+      "code_fingerprint": "sha256:a1f0c88c4f2733e5fa14777e7c77729d539bcb37caea3a5391fbdd8eba61be06",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "  checkpoint domain  loss entropy top-1 best T loss at best T recovered\n      LC 64K    web 2.171   2.175 0.519      1          2.171         –\n      LC 64K   book 1.714   1.705 0.612      1          1.714         –\n      LC 64K traces 1.022   0.884 0.708      1          1.022         –\nmid-training    web 2.877   1.659 0.458   1.25          2.717       23%\nmid-training   book 2.939   0.976 0.539    1.5          2.524       34%\nmid-training traces 0.710   0.696 0.775      1          0.710         –\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "continued-pretraining/continued-pretraining-smollm3-calibration-1.svg",
+          "bytes": 36741,
+          "sha256": "sha256:769dd3ae2dcd3bf1b538a1d85cfa8f505a4dad918a38a706837ccb99a277c6a2"
         }
       ]
     },
     "continued-pretraining-smollm3-live": {
-      "code_fingerprint": "sha256:355dee58e96f68f275033ae0c82344224710d92331490ffe23f87d4d605de8ec",
+      "code_fingerprint": "sha256:1c94e617212a1c36c02df53646449ec4ee69e0a4ba87cdc98355f3a124d15052",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "checkpoint    live suite mean (n = 500) [95% CI]    committed\n"
-        },
-        {
-          "type": "stream",
-          "name": "stdout",
-          "text": "stage 3 end   68.8 [67.2, 70.5]                     69.1\n"
-        },
-        {
-          "type": "stream",
-          "name": "stdout",
-          "text": "mid-training  61.8 [60.1, 63.6]                     61.8\n"
-        }
-      ]
-    },
-    "continued-pretraining-capability-bpb": {
-      "code_fingerprint": "sha256:ab4d667f65bcec33dae50f912afdd450044e86ae1947636854677da63fec9a28",
-      "kind": "asset",
-      "outputs": [
-        {
-          "type": "display_data",
-          "mime": "image/svg+xml",
-          "asset": "continued-pretraining/continued-pretraining-capability-bpb-1.svg",
-          "bytes": 41292,
-          "sha256": "sha256:6d3673e618c365c530a56f3ca9aa98e1f004a7946974b4783bc12ad097d865fe"
+          "text": "checkpoint    format  live (n = 32) [95% CI]  committed: same items  all items\nLC 64K        8-shot  66% [48, 80]            66%                    70%\nLC 64K        chat    84% [68, 93]            84%                    77%\nmid-training  8-shot  72% [55, 84]            72%                    77%\nmid-training  chat    53% [36, 69]            53%                    62%\n"
         }
       ]
     }

@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:57e906bcdbac3faa7b5def60dd08d392906ff805fddc063035e844f228a3f102",
+    "d2l_lib_fingerprint": "sha256:b2340521d71c7b18a48d190f300d285cd1d6f8291f5b60abfd9f69743a492212",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -67,7 +67,7 @@
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-scheme-checks-1.svg",
           "bytes": 28245,
-          "sha256": "sha256:e06c37bbb3afa94a7255e0dfbf94e190c9857ddd0b23df3b73afb3be06a1eb42"
+          "sha256": "sha256:574228e3fd04db6bfef95cf1c4dd8943a5eb3d8c2b0a5f0a8315ee353030e1ba"
         }
       ]
     },
@@ -133,7 +133,7 @@
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-reach-train-1.svg",
           "bytes": 60031,
-          "sha256": "sha256:bfb99862ca615f75657d922d5dfebf74e0a4f47a93714a718e6faa50693b309c"
+          "sha256": "sha256:7a22e20556a2fd7e0290d8131d66ec153975e2663e4c79cc9cab91111905e384"
         }
       ]
     },
@@ -205,7 +205,7 @@
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-arms-1.svg",
           "bytes": 53080,
-          "sha256": "sha256:cb0a2481c4c9cc51e623887ec7fc08bfab4c086d964557ee53f42d02a6e0dfcc"
+          "sha256": "sha256:fa80996cd5972220f984b1235272a9e02a335fa6d9a397bcdfbcddb418b218af"
         }
       ]
     },
@@ -218,7 +218,7 @@
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-position-1.svg",
           "bytes": 76025,
-          "sha256": "sha256:aaab48f3f79b8d41713826b542ef14d3e3f5a08329a955fa0aa899a21fb0bb6e"
+          "sha256": "sha256:be302857481beec0bfb4e4b30ef0d58ee1e8a7e041cb1f459a29d6705b7bd478"
         }
       ]
     },
@@ -236,7 +236,7 @@
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-recall-grid-1.svg",
           "bytes": 62008,
-          "sha256": "sha256:b179af03ad429d79b8254f25aa5cb61e8859507586f978776df64955828c9dbd"
+          "sha256": "sha256:f7eee3687e43bef618677986214ac37063da19ebcf4e303aa6dbf32d1054b3a1"
         }
       ]
     },
@@ -254,7 +254,7 @@
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-gain-1.svg",
           "bytes": 39807,
-          "sha256": "sha256:35f801eca63476ce64ea2651e6477aba7a397d5fe3d746de134479e915af78a6"
+          "sha256": "sha256:a07d6a71836996d5838c7e50baf1e49f06776286ce6d0d0602ce2a21c4619179"
         }
       ]
     },

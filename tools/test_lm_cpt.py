@@ -767,7 +767,7 @@ class ArmsEndToEndTest(Fixtures):
                  mock.patch.object(d2l, 'score_gsm8k', score),
                  mock.patch.object(d2l, 'gsm8k_items', lambda n, seed: [])]
         # the toy T2 parts stand on their own: hide the committed T1 result
-        # (lm-cpt-t1-v2, registered in the run step), which a pending T2
+        # (lm-cpt-t1-v3, registered in the run step), which a pending T2
         # call shows as its stand-in after checking it against the page's
         # T1 configuration, not this toy one
         t1_key = d2l.PRETRAIN_ARTIFACTS['cpt-t1'][0]
@@ -2134,6 +2134,14 @@ class PageCellsTest(unittest.TestCase):
                'lm-cpt-t1-v1', 'lm-smollm3-trajectory-v1'}
         keys = {v[0] for v in d2l.PRETRAIN_ARTIFACTS.values()}
         self.assertFalse(old & keys)
+        # run step (2026-11-29): the replaced keys are deregistered, except
+        # SmolLM3's v1, whose cloze scores the v2 regeneration copies
+        self.assertEqual(old & set(d2l.DATA_HUB),
+                         {'lm-smollm3-trajectory-v1'})
+        for name in ('cpt-qwen-manifest', 'cpt-traces-12m', 'cpt-traces-val',
+                     'cpt-fwedu-replay-12m', 'cpt-t1', 'cpt-runs',
+                     'smollm3-trajectory'):
+            self.assertIn(d2l.PRETRAIN_ARTIFACTS[name][0], d2l.DATA_HUB)
         for name, new in (('cpt-runs', 'lm-cpt-runs-v2'),
                           ('cpt-t1', 'lm-cpt-t1-v3'),
                           ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v4'),

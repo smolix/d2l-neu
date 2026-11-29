@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:b3cbe20f504b72050cc49f0dae212c4bb27e013da7b706f8814fbf9001247744",
+    "d2l_lib_fingerprint": "sha256:c8d24c0b2bb3c75c5f2f121a15fa3a339ae8ce17c112c331bfeb5b08ba9a4780",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -34,7 +34,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (matrix product, 3 s) on RTX 4090: 2 points, largest difference 4%\n"
+          "text": "live check (matrix product, 3 s) on RTX 4090: 2 points, largest difference 3%\n"
         }
       ]
     },
@@ -57,7 +57,7 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-dvfs-1.svg",
           "bytes": 51750,
-          "sha256": "sha256:e988be252bab016adc0ca792fade55a6aedde90c8fd7362fb6e1bb7a3215fd0d"
+          "sha256": "sha256:1ddd02a48057029b00afd31765115b9dc71bcf58b95096804d2c7505293a293c"
         }
       ]
     },
@@ -66,24 +66,35 @@
       "kind": "text",
       "outputs": []
     },
-    "energy-cost-cap-effect": {
-      "code_fingerprint": "sha256:7addaec4a1f72eabc52e5ffc1fb5fb701518edc9b2adc2f15ee58325cbb9cc38",
+    "energy-cost-clock-effect": {
+      "code_fingerprint": "sha256:e478deabb2baa5815b933ef8b0d9f36de4581d6bac62d34148621561b2c066ba",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "clock MHz train MHz train W train ms train x train noise decode ms decode x decode noise\n    3,000     2,805     357    159.8   1.004       0.008      3.42    1.002        0.002\n    2,700     2,700     323    162.4   1.020       0.008      3.51    1.028        0.001\n    2,400     2,400     255    173.0   1.087       0.008      3.76    1.101        0.001\n    2,100     2,100     227    186.3   1.170       0.008      4.07    1.193        0.002\n    1,800     1,800     209    205.3   1.290       0.009      4.51    1.320        0.001\n    1,500     1,500     187    237.5   1.492       0.008      5.25    1.537        0.001\n    1,200     1,200     167    274.2   1.722       0.013      5.92    1.734        0.002\n      900       900     145    335.8   2.109       0.015      6.99    2.047        0.001\n      600       600     130    393.0   2.469       0.013      7.96    2.332        0.002\nx: step time over the default clocks' (training 159 ms at 2,805 MHz, decode 3.41 ms)\nnoise: the larger of 5 x the larger median absolute deviation and the spread across processes\nthe 600 MHz lock ran the SM at about 736 MHz (the product's rate), not as reported\ndecode at b = 1 slows beyond its noise at every lowered clock\ncap W train MHz train W train ms train x train noise decode ms decode x decode noise\n  450     2,805     357    159.9   1.000       0.011      3.42    1.000        0.001\n  375     2,790     351    160.3   1.003       0.011      3.42    0.998        0.002\n  300     2,625     297    166.1   1.039       0.020      3.42    0.999        0.002\n  225     1,935     223    194.2   1.214       0.060      3.42    1.000        0.002\n  150       915     151    321.2   2.009       0.032      3.64    1.063        0.022\ncaps at the default clocks; x against the 450 W default limit, run with the caps\ndrift: the 450 W cap against the default run: training 1.004x, decode 1.003x (beyond noise)\ndecode at b = 1 within its noise down to a 225 W cap; the training step there takes 1.21x as long\n"
+          "text": "clock MHz train MHz train W train ms train x train noise decode ms decode x decode noise\n    3,000     2,805     357    159.8   1.004       0.008      3.42    1.002        0.002\n    2,700     2,700     323    162.4   1.020       0.008      3.51    1.028        0.001\n    2,400     2,400     255    173.0   1.087       0.008      3.76    1.101        0.001\n    2,100     2,100     227    186.3   1.170       0.008      4.07    1.193        0.002\n    1,800     1,800     209    205.3   1.290       0.009      4.51    1.320        0.001\n    1,500     1,500     187    237.5   1.492       0.008      5.25    1.537        0.001\n    1,200     1,200     167    274.2   1.722       0.013      5.92    1.734        0.002\n      900       900     145    335.8   2.109       0.015      6.99    2.047        0.001\n      600       600     130    393.0   2.469       0.013      7.96    2.332        0.002\nx: step time over the default clocks' (training 159 ms at 2,805 MHz, decode 3.41 ms)\nnoise: the larger of 5 x the larger median absolute deviation and the spread across processes\nthe 600 MHz lock ran the SM at about 736 MHz (the product's rate), not as reported\ndecode at b = 1 slows beyond its noise at every lowered clock\n"
+        }
+      ]
+    },
+    "energy-cost-cap-effect": {
+      "code_fingerprint": "sha256:c18bbb55669cbd12dd7e913222fb4b0cd85ec8ce9d80dd13d7d063740b91da54",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "cap W train MHz train W train ms train x train noise decode ms decode x decode noise\n  450     2,805     357    159.9   1.000       0.011      3.42    1.000        0.001\n  375     2,790     351    160.3   1.003       0.011      3.42    0.998        0.002\n  300     2,625     297    166.1   1.039       0.020      3.42    0.999        0.002\n  225     1,935     223    194.2   1.214       0.060      3.42    1.000        0.002\n  150       915     151    321.2   2.009       0.032      3.64    1.063        0.022\ncaps at the default clocks; x against the 450 W default limit, run with the caps\ndrift: the 450 W cap against the default run: training 1.004x, decode 1.003x (beyond noise)\ndecode at b = 1 within its noise down to a 225 W cap; the training step there takes 1.21x as long\n"
         }
       ]
     },
     "energy-cost-energy-per-token-def": {
-      "code_fingerprint": "sha256:0aded066ce7f689aff6f5afc94206652ddfcfb9e378120479e101524caa3e712",
+      "code_fingerprint": "sha256:e7dfd302eadf0f3321b94edaeda648b1d7671e690e728a68a4513a93fb60b6b6",
       "kind": "text",
       "outputs": []
     },
     "energy-cost-decode-energy": {
-      "code_fingerprint": "sha256:a95d2c26b92f467d3bdf51f7a174a5e478c99f96d10a4085ac63e87fe88bbcc3",
+      "code_fingerprint": "sha256:be482bd526c2e3f6dc925f4e360966e2afebd8a42cdba69acdae6dd31713858c",
       "kind": "mixed",
       "outputs": [
         {
@@ -101,12 +112,12 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-decode-energy-1.svg",
           "bytes": 42477,
-          "sha256": "sha256:c9d1aa274e0e3dcabb178be124e605c97118dae66bc9bba5dd81458db4a18093"
+          "sha256": "sha256:09cb0bc50af84f377647e9da88e48874a784d394848b09def919b03065b88785"
         }
       ]
     },
     "energy-cost-train-energy": {
-      "code_fingerprint": "sha256:5ec3d5d0bf010aa2364b376dca603e671f0a9cab4efccb06db45d2a39e224089",
+      "code_fingerprint": "sha256:291a6d355f4a05179b39fa74d3bface2efddd293be8d8abf550336df19ae797f",
       "kind": "text",
       "outputs": [
         {
@@ -122,7 +133,7 @@
       ]
     },
     "energy-cost-prices": {
-      "code_fingerprint": "sha256:41d23b3da7a15db8c97dace6ea395391d4a6333d3c4b74d7a57ea05a26f423c1",
+      "code_fingerprint": "sha256:8bd803d3590330bd8d632d92b06b3250864c532ed898f311198ff4910f900899",
       "kind": "text",
       "outputs": [
         {
@@ -133,12 +144,12 @@
       ]
     },
     "energy-cost-cost-defs": {
-      "code_fingerprint": "sha256:98f6bda186ad3d0a7c966dd8d0842bf61e39d62ecdfbd12848c2ecc3e2a84de7",
+      "code_fingerprint": "sha256:cb28b662a81cc27aa6522bd16a1b27a213e9757c59d8bb513e039ba3ceea46cd",
       "kind": "text",
       "outputs": []
     },
     "energy-cost-six-nd": {
-      "code_fingerprint": "sha256:89170de536473c9cd488326510f832990283745b2aab5eb8cf484d8bbac2de4b",
+      "code_fingerprint": "sha256:3243844a6be470e179d2da5d27ee810c2e042de0ecda21134e053475372068ca",
       "kind": "text",
       "outputs": [
         {
@@ -149,7 +160,7 @@
       ]
     },
     "energy-cost-train-cost": {
-      "code_fingerprint": "sha256:a3b84fab07f60e9d6a9f28220ff8a7a263c5e1feb80536a440bac9d283ebe24e",
+      "code_fingerprint": "sha256:d84761ca4fbcae6e49f1e6ce0fa008b47c88772a26992b9f34b67037b5a93c54",
       "kind": "text",
       "outputs": [
         {
@@ -160,7 +171,7 @@
       ]
     },
     "energy-cost-serve-cost": {
-      "code_fingerprint": "sha256:60b90b52b7140692c69cb9b03e4bbb1f080f379927ae0b631a893192a1064bd2",
+      "code_fingerprint": "sha256:6f663f57c3f8e3d48758a491a83639b2f23f2954071303b4273c2f3c0852cc7e",
       "kind": "text",
       "outputs": [
         {
@@ -171,12 +182,12 @@
       ]
     },
     "energy-cost-owned-def": {
-      "code_fingerprint": "sha256:c400f839020f86e3364971c157e8f577b21b2c93fbab362bf9f593c58b0cdcd1",
+      "code_fingerprint": "sha256:44e9339da9293d4c25d8fb288627a806b2b971fed85acb6ec4ed19779dc602aa",
       "kind": "text",
       "outputs": []
     },
     "energy-cost-owned-rented": {
-      "code_fingerprint": "sha256:16fcdf424ae6a6dc12801e18dc685cc12bc5d97a5628753139d954ecd1c46e6d",
+      "code_fingerprint": "sha256:858aca91d462ec03d898956e79c1f73a9a26724623893ea13c3e01ea0482a09a",
       "kind": "mixed",
       "outputs": [
         {
@@ -189,12 +200,12 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-owned-rented-1.svg",
           "bytes": 46460,
-          "sha256": "sha256:7b926d9c5f9b862de8795b93eb9d16fdffe410be22eca4943176ccbe461b1468"
+          "sha256": "sha256:b0faf2391a2434f4fd686717bb2a6e0a3ee52afc20af0d02e9be98003515284f"
         }
       ]
     },
     "energy-cost-units": {
-      "code_fingerprint": "sha256:e4f91f894baef99187778bb603e70e110b7000dd17fc80f14ca06c5e0f44a341",
+      "code_fingerprint": "sha256:bdb4f187de833493ed33dbe00495036b059fed97628e03b7ce3e846af8d1f887",
       "kind": "text",
       "outputs": [
         {

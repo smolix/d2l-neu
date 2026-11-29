@@ -42,7 +42,8 @@ opening's symptoms, alpha_beta.json's records, the hierarchical display.
 Section 22.8: energy_per_token (trapezoid), the clock-event fractions,
 dvfs_fit (the plan's synthetic numbers exactly, a noisy sweep recovered,
 a box-like sweep at the clock as run), plot_dvfs's lines, E4's edge rule,
-clock_effect (E5's floor, decode slow everywhere, the cap arm's table),
+clock_effect and cap_effect (E5's floor, decode slow everywhere, the cap
+arm's table),
 the page's E4/E5 cells on a fixture and the short page sweep, the
 decode knee slopes, the cost functions (6 N D / (MFU P 3600) exactly, the
 serving cost), owned_vs_rented's identity, owned_inputs from the price table,
@@ -5294,6 +5295,7 @@ class TestEnergyCost(unittest.TestCase):
         cells = {i: re.search(r'```\{\.python \.input #' + i + r'\}\n'
                               r'(.*?)```', text, re.S).group(1)
                  for i in ('energy-cost-dvfs', 'energy-cost-cap-effect',
+                           'energy-cost-clock-effect',
                            'energy-cost-clock-sweep-def')}
         log = clock_log(caps=True)
         log.attrs.update(source='committed sweep', a100=None)
@@ -5312,7 +5314,8 @@ class TestEnergyCost(unittest.TestCase):
             return buf.getvalue()
         with mock.patch.object(d2l, 'hw_clock_sweep_log', lambda: log), \
                 quiet():
-            for i in ('energy-cost-dvfs', 'energy-cost-cap-effect'):
+            for i in ('energy-cost-dvfs', 'energy-cost-clock-effect',
+                      'energy-cost-cap-effect'):
                 exec(cells[i].replace('%%tab pytorch\n', ''), scope)
         d2l.plt.close('all')
         self.assertEqual(scope['effect'].attrs['decode_floor'], 1200)
@@ -5349,6 +5352,14 @@ class TestEnergyCost(unittest.TestCase):
             (free.kind == 'default') & t, 'step_ms'].iloc[0]
         with self.assertRaises(AssertionError):
             run('energy-cost-cap-effect', free)
+        # the locks' cell prints no cap table; cap_effect needs cap rows
+        out = run('energy-cost-clock-effect', log)
+        self.assertNotIn('cap W', out)
+        self.assertIn('clock MHz', out)
+        with self.assertRaisesRegex(ValueError, 'no power-cap rows'):
+            d2l.cap_effect(log[log.kind != 'cap'])
+        with quiet():
+            self.assertNotIn('caps', d2l.clock_effect(log, caps=False).attrs)
         # the method on the page stays short: no guard, poll or retry code
         sweep = cells['energy-cost-clock-sweep-def']
         self.assertLessEqual(len(sweep.splitlines()), 16)
@@ -5890,7 +5901,8 @@ class TestClockSweep(unittest.TestCase):
         self.assertEqual(d2l.HW_CONFIG_LOGS[('box-clocksweep', 't2')],
                          'a100-clocksweep')
         self.assertNotIn('box-clocksweep', d2l.HW_CAMPAIGNS)
-        for name in ('cap_effect', 'hw_root_sweep', '_synthetic_sweep'):
+        # removed names (cap_effect is back, for the -pl arm's table)
+        for name in ('hw_root_sweep', '_synthetic_sweep'):
             self.assertFalse(hasattr(d2l, name), name)
         os.environ.pop('D2L_HW_CONFIG', None)
         os.environ.pop('D2L_HW_OUT', None)
@@ -6358,11 +6370,13 @@ with mock.patch.object(d2l, 'hw_run', run), \\
         self.assertEqual(len(effect), len(want))
         self.assertTrue(all(len(x) <= 100
                             for x in out.getvalue().splitlines()))
-        # the page's cells 5 and 6, asserts included, on the committed data
+        # the page's cells energy-cost-dvfs, -clock-effect and -cap-effect,
+        # asserts included, on the committed data
         text = read(os.path.join(CHAPTER, 'energy-cost.md'))
         scope = dict(d2l=d2l, np=np, pd=pd)
         with quiet():
-            for i in ('energy-cost-dvfs', 'energy-cost-cap-effect'):
+            for i in ('energy-cost-dvfs', 'energy-cost-clock-effect',
+                      'energy-cost-cap-effect'):
                 exec(re.search(r'```\{\.python \.input #' + i + r'\}\n'
                                r'(.*?)```', text, re.S).group(1).replace(
                                    '%%tab pytorch\n', ''), scope)

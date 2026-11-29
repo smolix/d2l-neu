@@ -22,7 +22,7 @@ explains in a sentence but does not show (docs/code-guide.md 7.1):
   `_ClockWatchdog`), the guarded `nvidia-smi` (`hw_smi_card`), the windows
   (`_sweep_rows`), the power-cap arm (`_cap_sweep`, off in every
   configuration), E4's edge rule (`_clock_edge`) and the readers and
-  displays (`hw_clock_sweep_log`, `plot_dvfs`, `clock_effect`);
+  displays (`hw_clock_sweep_log`, `plot_dvfs`, `clock_effect`, `cap_effect`);
 - the price table (`hw_prices`, `rent_per_hour`), the MFU and goodput
   readers (`training_mfu`, `training_goodput`), the serving points
   (`frontier_points`, `prefill_seconds`), the owned-versus-rented inputs,
@@ -1196,12 +1196,11 @@ def _decode_floor(table, col, top, decode='decode-b1'):
     return floor
 
 #@save
-def clock_effect(log, train='train-8192', decode='decode-b1'):
+def clock_effect(log, train='train-8192', decode='decode-b1', caps=True):
     """What a lower SM clock costs (E5): the training step and batch-1
     decode at each locked clock against the default-clock run (and, if
-    the power-cap arm ran, the same under each cap in attrs['caps'], whose
-    attrs['decode_floor'] is the lowest cap below the default limit down
-    to which decode stays within its noise). attrs['decode_floor']:
+    the power-cap arm ran and caps, cap_effect's table in attrs['caps'],
+    printed after this one). attrs['decode_floor']:
     the lowest lock down to which every lowered lock keeps decode within
     its noise (None if decode slows at every lowered clock; noise as in
     _effect_table); attrs['decode_mhz']: the clock decode ran at by
@@ -1227,37 +1226,51 @@ def clock_effect(log, train='train-8192', decode='decode-b1'):
         r = table.set_index('clock MHz').loc[floor]
         print(f'decode at b = 1 within its noise down to {floor:,} MHz; the '
               f'training step there takes {r["train x"]:.2f}x as long')
-    if (log.kind == 'cap').any():
-        top = float(log.attrs.get('power_default_limit_w')
-                    or log.attrs.get('power_limit_w')
-                    or log.loc[log.kind == 'cap', 'setting'].max())
-        on = log[(log.kind == 'cap') & (log.setting == top)]
-        ref = top if len(on) else None  # the default limit, run with the caps
-        caps = _effect_table(log, 'cap', train, decode, ref)[0]
-        d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
-        cap = _decode_floor(caps, 'cap W', top, decode)
-        caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, top
-        print(f'caps at the default clocks; x against the {top:.0f} W '
-              'default limit' + (', run with the caps' if ref else ''))
-        if ref:  # the drift between the default run and the caps' end
-            r = _effect_table(log, 'cap', train, decode)[0].set_index(
-                'cap W').loc[int(round(top))]
-            drift = bool(math.fabs(r['train x'] - 1) <= r['train noise'] and
-                         math.fabs(r['decode x'] - 1) <= r['decode noise'])
-            caps.attrs['drift'] = (float(r['train x']), float(r['decode x']))
-            caps.attrs['drift_ok'] = drift
-            print(f'drift: the {top:.0f} W cap against the default run: '
-                  f'training {r["train x"]:.3f}x, decode {r["decode x"]:.3f}x '
-                  f'({"within" if drift else "beyond"} noise)')
-        if cap is None:
-            print('decode at b = 1 slows beyond its noise under every '
-                  'lowered cap')
-        else:
-            r = caps.set_index('cap W').loc[cap]
-            print(f'decode at b = 1 within its noise down to a {cap} W cap; '
-                  f'the training step there takes {r["train x"]:.2f}x as long')
-        table.attrs['caps'] = caps
+    if caps and (log.kind == 'cap').any():
+        table.attrs['caps'] = cap_effect(log, train, decode)
     return table
+
+#@save
+def cap_effect(log, train='train-8192', decode='decode-b1'):
+    """What a power cap costs (E5): the training step and batch-1 decode
+    under each cap at the default clocks, against the default limit's own
+    row run with the caps (or the default-clock run if the caps lack it;
+    noise as in _effect_table), and the drift between that row and the
+    default-clock run (attrs['drift'], attrs['drift_ok']).
+    attrs['decode_floor']: the lowest cap below the default limit
+    (attrs['default_w']) down to which decode stays within its noise
+    (None if it slows under every lowered cap)."""
+    if not (log.kind == 'cap').any():
+        raise ValueError('the sweep log has no power-cap rows')
+    top = float(log.attrs.get('power_default_limit_w')
+                or log.attrs.get('power_limit_w')
+                or log.loc[log.kind == 'cap', 'setting'].max())
+    on = log[(log.kind == 'cap') & (log.setting == top)]
+    ref = top if len(on) else None  # the default limit, run with the caps
+    caps = _effect_table(log, 'cap', train, decode, ref)[0]
+    d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
+    cap = _decode_floor(caps, 'cap W', top, decode)
+    caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, top
+    print(f'caps at the default clocks; x against the {top:.0f} W '
+          'default limit' + (', run with the caps' if ref else ''))
+    if ref:  # the drift between the default run and the caps' end
+        r = _effect_table(log, 'cap', train, decode)[0].set_index(
+            'cap W').loc[int(round(top))]
+        drift = bool(math.fabs(r['train x'] - 1) <= r['train noise'] and
+                     math.fabs(r['decode x'] - 1) <= r['decode noise'])
+        caps.attrs['drift'] = (float(r['train x']), float(r['decode x']))
+        caps.attrs['drift_ok'] = drift
+        print(f'drift: the {top:.0f} W cap against the default run: '
+              f'training {r["train x"]:.3f}x, decode {r["decode x"]:.3f}x '
+              f'({"within" if drift else "beyond"} noise)')
+    if cap is None:
+        print('decode at b = 1 slows beyond its noise under every '
+              'lowered cap')
+    else:
+        r = caps.set_index('cap W').loc[cap]
+        print(f'decode at b = 1 within its noise down to a {cap} W cap; '
+              f'the training step there takes {r["train x"]:.2f}x as long')
+    return caps
 ```
 
 ## Prices

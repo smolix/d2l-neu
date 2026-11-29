@@ -275,8 +275,8 @@ against their own 450 W row). E5 as stated: batch-1 decode stays within
 its noise down to a 225 W cap (it draws about 192 W, so a cap above that
 never binds), where the training step takes 1.21x as long at 223 W instead
 of 357 W, about 24% less energy per step; at 150 W decode slows 1.06x and
-training 2.0x. The cell asserts that the training step slows beyond its
-noise at the decode floor. Quote the floor and the ratio from the output.
+training 2.0x. The cap cell asserts that the training step slows beyond
+its noise at the decode floor. Quote the floor and the ratio from the output.
 Never quote the 600 MHz row as 600 MHz: the SM ran at about 740 MHz there
 (the line under the table). The 3,000 MHz lock is not "the default":
 training ran at the same 2,805 MHz and the same step time, but drew 357 W
@@ -285,10 +285,14 @@ also drew 357 W, so the difference is between sessions of the sweep, not
 the lock; no claim uses either power. One setting for both workloads is
 the usual error. Zeus measures the same energy-time trade-off per job. -->
 
+```{.python .input #energy-cost-clock-effect}
+%%tab pytorch
+effect = d2l.clock_effect(sweep, caps=False)  # against the default clocks
+```
+
 ```{.python .input #energy-cost-cap-effect}
 %%tab pytorch
-effect = d2l.clock_effect(sweep)  # against the default clocks, then caps
-caps = effect.attrs['caps']  # against the 450 W cap, run with the caps
+caps = d2l.cap_effect(sweep)  # against the 450 W cap, run with the caps
 floor = caps.attrs['decode_floor']  # lowest cap: decode within its noise
 row = caps.set_index('cap W').loc[floor] if floor else None
 assert floor is None or row['train x'] - 1 > row['train noise']  # E5

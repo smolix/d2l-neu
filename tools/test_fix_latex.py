@@ -145,5 +145,19 @@ class HeadingReTest(unittest.TestCase):
         self.assertIsNone(re.fullmatch(heading_re('A B'), 'AB'))
 
 
+class PartTocTitleTest(unittest.TestCase):
+    """A part PDF takes the full book's table-of-contents heading (it had
+    "Table of contents" hard-coded, in every language)."""
+
+    def test_heading_from_full_book(self):
+        from build_part_pdfs import toc_title
+        tex = ('% typeset later, at \\tableofcontents.\n'
+               '\\renewcommand*\\contentsname{Зміст}\n\\begin{document}\n'
+               '\\renewcommand*\\contentsname{Зміст}\n{\n'
+               '\\setcounter{tocdepth}{2}\n\\tableofcontents\n}\n')
+        self.assertEqual(toc_title(tex), 'Зміст')
+        self.assertEqual(toc_title('\\begin{document}\n'), 'Table of contents')
+
+
 if __name__ == '__main__':
     unittest.main()

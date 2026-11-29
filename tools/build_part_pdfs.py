@@ -232,6 +232,15 @@ def part_preamble(preamble, title):
     return pre + '\\usepackage{pdfpages}\n'
 
 
+def toc_title(book_tex):
+    """The full book's table-of-contents heading, which Quarto writes (in
+    the book's language, toc-title-document) just before \\tableofcontents."""
+    toc = re.search(r'(?m)^\\tableofcontents\s*$', book_tex)
+    names = re.findall(r'\\renewcommand\*\\contentsname\{([^}]*)\}',
+                       book_tex[:toc.start() if toc else len(book_tex)])
+    return names[-1] if names else 'Table of contents'
+
+
 def bibliography(entries, text, book_tex):
     cited = set()
     for m in re.finditer(r'\\(?:citeproc|cite)\{([^}]*)\}', text):
@@ -268,7 +277,7 @@ def build_part(slug, fw, pdf_dir, out_dir, book_tex, full_labels):
            + f'\\includepdf[pages=1]{{{cover.relative_to(pdf_dir)}}}\n'
            # the back of the cover: the version (build date) at its foot
            + version_page_tex() + '\n'
-           + '\\renewcommand*\\contentsname{Table of contents}\n'
+           + f'\\renewcommand*\\contentsname{{{toc_title(book_tex)}}}\n'
            + '{\n\\setcounter{tocdepth}{2}\n\\tableofcontents\n}\n'
            + '\\mainmatter\n'
            + '\\bookmarksetup{startatroot}\n\n'

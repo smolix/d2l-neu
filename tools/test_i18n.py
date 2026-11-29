@@ -465,6 +465,61 @@ class RightToLeft(unittest.TestCase):
                          .replace('<a:pPr algn="ctr"/>', '<a:pPr algn="ctr" rtl="1"/>'))
         self.assertEqual(rtl.rtl_pptx_xml(out), out)
 
+    def test_pptx_code_ltr(self):
+        import rtl
+        mono = '<a:rPr sz="1000"><a:latin typeface="Consolas" /></a:rPr>'
+        lre, pdf = '‪', '‬'
+        x = ('<p:txBody>'
+             # inline code in Arabic text: embedded left to right, code font for digits
+             '<a:p><a:pPr lvl="0"/><a:r><a:rPr /><a:t>بالشكل </a:t></a:r>'
+             f'<a:r>{mono}<a:t>(256, 1, 28)</a:t></a:r></a:p>'
+             # a list item of inline code only: joins the right-to-left list
+             '<a:p><a:pPr lvl="0"><a:buAutoNum type="arabicPeriod" /></a:pPr>'
+             f'<a:r>{mono}<a:t>x[:64, ::2]</a:t></a:r></a:p>'
+             # a code block (code font only, no bullet) stays, Arabic comment or not
+             '<a:p><a:pPr marL="0"><a:lnSpc><a:spcPts val="1062"/></a:lnSpc><a:buNone /></a:pPr>'
+             f'<a:r>{mono}<a:t>y = f(x)  # تعليق</a:t></a:r></a:p>'
+             # display math and an empty paragraph stay
+             '<a:p><a:pPr><a:buNone /></a:pPr><a14:m><m:oMathPara><m:r><m:t>x</m:t></m:r>'
+             '</m:oMathPara></a14:m></a:p><a:p><a:pPr lvl="0"/></a:p>'
+             '</p:txBody>'
+             # a body without right-to-left text stays
+             f'<a:tc><a:txBody><a:p><a:r>{mono}<a:t>f(1)</a:t></a:r></a:p></a:txBody></a:tc>')
+        out = rtl.rtl_pptx_xml(x)
+        paras, before = rtl.PARA.findall(out), rtl.PARA.findall(x)
+        self.assertIn('<a:latin typeface="Consolas" /><a:cs typeface="Consolas" /></a:rPr>'
+                      f'<a:t>{lre}(256, 1, 28){pdf}</a:t>', paras[0])
+        self.assertIn('<a:pPr lvl="0" rtl="1" algn="r"/>', paras[0])
+        self.assertIn('rtl="1"', paras[1])
+        self.assertIn(f'<a:t>{lre}x[:64, ::2]{pdf}</a:t>', paras[1])
+        for i in (2, 3, 4, 5):
+            self.assertEqual(paras[i], before[i])
+        self.assertEqual(rtl.rtl_pptx_xml(out), out)
+        latin = x.replace('بالشكل', 'shape').replace('تعليق', 'note')
+        self.assertEqual(rtl.rtl_pptx_xml(latin), latin)        # no right-to-left text
+
+    def test_pptx_fallback_follows_choice(self):
+        import rtl
+        # an inline-math list item turns; a display equation, plain text in
+        # the Fallback, stays as its Choice counterpart does
+        choice = ('<mc:Choice Requires="a14"><p:txBody>'
+                  '<a:p><a:r><a:t>نص</a:t></a:r></a:p>'
+                  '<a:p><a:pPr lvl="1" /><a14:m><m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath></a14:m></a:p>'
+                  '<a:p><a:pPr lvl="0" /><a14:m><m:oMathPara><m:r><m:t>y=2</m:t></m:r>'
+                  '</m:oMathPara></a14:m></a:p></p:txBody></mc:Choice>')
+        fallback = ('<mc:Fallback><p:txBody><a:p><a:r><a:t>نص</a:t></a:r></a:p>'
+                    '<a:p><a:pPr lvl="1" /><a:r><a:rPr/><a:t>x=1</a:t></a:r></a:p>'
+                    '<a:p><a:pPr lvl="0" /><a:r><a:rPr/><a:t>y=2</a:t></a:r></a:p>'
+                    '</p:txBody></mc:Fallback>')
+        out = rtl.rtl_pptx_xml(f'<mc:AlternateContent>{choice}{fallback}</mc:AlternateContent>')
+        cut = out.index('<mc:Fallback>')
+        ch, fb = rtl.PARA.findall(out[:cut]), rtl.PARA.findall(out[cut:])
+        self.assertIn('rtl="1"', ch[1])
+        self.assertNotIn('rtl="1"', ch[2])
+        self.assertIn('<a:pPr lvl="1" rtl="1" algn="r"/>', fb[1])
+        self.assertIn('<a:t>‪x=1‬</a:t>', fb[1])
+        self.assertEqual(fb[2], rtl.PARA.findall(fallback)[2])
+
     def test_gen_pdf(self):
         import rtl
         if not (rtl.resolve('Noto Naskh Arabic') and rtl.resolve('Noto Sans Arabic')):

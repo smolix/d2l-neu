@@ -186,6 +186,7 @@ slides_index.part_fallback: "This part has no {fw} decks; its decks open in {fir
 # ── PDF books (tools/gen_pdf.py, fix_latex.py, build_part_pdfs.py) ───────────
 pdf.subtitle: "{fw} Edition"
 pdf.blurb: An interactive deep learning book with code, math, and discussions.
+# The bibliography's title in the PDFs and the HTML book (references.qmd).
 pdf.references: References
 pdf.chapter: Chapter
 pdf.section: Section

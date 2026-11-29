@@ -749,9 +749,14 @@ the `_d2l-*.html` templates (`{{t:key}}`, `{{tjs:key}}`) into `_i18n/`, the
 (which the PDF, slide and PowerPoint/Beamer rules depend on, so a language
 switch rebuilds them), and localizes `_quarto.yml` in place: navbar labels,
 the language menu's fallback links, and a delimited block with `lang`, `dir`
-and `language:` at the end. English renders every include byte for byte as
-the template's English text and leaves `_quarto.yml` as committed; an
-English run after a localized one restores it.
+and `language:` at the end; and the title of `references.qmd`
+(`pdf.references`, the HTML bibliography page and its sidebar entry). A
+`dir: rtl` locale's head include also gets the CSS that turns Quarto's
+page arrows, sidebar chevrons and breadcrumb dividers to the reading
+direction (build-system §6.6c). English renders every include byte for byte
+as the template's English text and leaves `_quarto.yml` and
+`references.qmd` as committed; an English run after a localized one
+restores them.
 
 What stays as it is:
 

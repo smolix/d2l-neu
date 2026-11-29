@@ -1990,6 +1990,21 @@ Arabic test renders, 2026-11):
 - The Arabic fonts use `Renderer=HarfBuzz`: luaotfload's node mode with
   babel's onchar switching and unicode-math ends some paragraphs with a node
   list LuaTeX's line breaker rejects (`invalid list tail`).
+- The Beamer decks differ from the book in three settings
+  (`rtl.beamer_preamble`), because the book's stopped about one deck in five
+  under LuaTeX 1.17 / babel 24.1 (TeX Live 2023) with node-list errors in
+  list items and table cells that hold inline math (`Infinite glue
+  shrinkage`, `invalid list tail`, `trying to delete an attribute
+  reference`). Latin runs in the Arabic text switch the language only
+  (`onchar=ids`, no font switch) and take their glyphs from the Arabic
+  fonts' fallback chains (`d2lfbsf`, and `d2lfbsfbf` with Source Sans 3 Bold
+  for the bold shape, at the Arabic font's scale). The Arabic fonts are
+  shaped in luaotfload's node mode: without the font switching it is
+  HarfBuzz that breaks those cells and items. `\rmfamily` is the Arabic sans:
+  a `\textrm{GPU}` in math would otherwise leave Noto Naskh with no glyphs
+  of its own, and LuaTeX stops on a font with an empty subset. With these
+  settings the 37 Arabic decks that failed build (d2l-localization 9c525e7,
+  2026-11-29).
 - They are loaded **by file** (`rtl.resolve` asks `fc-list` at generation
   time): the Beamer build sets `OSFONTDIR=static/fonts`, and luaotfload then
   rebuilds its name database without the system fonts and finds no
@@ -2005,7 +2020,9 @@ Arabic test renders, 2026-11):
   is wrapped in `\ifmmode`.
 - Code blocks, cell output, `\texttt` and the bibliography are set as English
   left-to-right text (`\AtBeginEnvironment`), the bibliography with italic
-  `\emph` even under `fonts.emphasis: bold`. So are URLs (`\UrlFont`):
+  `\emph` even under `fonts.emphasis: bold`. In math `\texttt` keeps its
+  plain meaning (`\[\texttt{mask} = …\]`): the language switch selects a
+  font family, which LaTeX refuses in math mode. So are URLs (`\UrlFont`):
   url.sty sets them in math mode, where the Arabic font has no Latin letters
   and luaotfload's fallbacks do not apply.
 - Caption names come from babel's language file (`\setlocalecaption`), with
@@ -2036,6 +2053,21 @@ sans was scaled to the Latin one (2026-11-29), decks fitted about one size
 step smaller than English (mean frame 8.9 pt against 9.7 pt over six decks;
 9.65 pt since). Tests: `RightToLeft` in `tools/test_i18n.py`.
 
+**The HTML book and the reveal.js decks** of a `dir: rtl` locale need no
+LuaLaTeX, only CSS. Quarto writes `dir="rtl"` and mirrors the layout, but
+not its directional icons: the previous/next page links read "previous ←"
+and "next →", against the reading direction; a collapsed sidebar section's
+chevron pointed right; and Bootstrap floats the breadcrumb divider to the
+left end of the item it precedes. `i18n.RTL_HTML_CSS`, which
+`_head_extras` adds to `_i18n/_d2l-favicon.html` only for `dir: rtl`,
+mirrors the two arrows, turns the collapsed chevron to the left (expanded
+stays down), and sets the divider "<" before its item. Every selector starts
+with `[dir=rtl]`, and English gets no rule, so its pages are unchanged. The
+decks (`gen_slides._localized_deck_css`, `i18n.RTL_DECK_CSS`) fill their
+progress bar from the right; they have no arrow controls (`controls:
+false`). reveal.js's own `rtl` option is not used: it sets the slides in
+`font-family: sans-serif` and makes the left arrow key go forward.
+
 ### 6.6d Localized PDFs: Quarto's words, the chapter word
 
 The HTML book takes Quarto's words in the language ("図 1.5", "式 2.3",
@@ -2051,6 +2083,15 @@ shows; `{}` for English, so the English file is unchanged). Quarto has no
 file for some codes (Ukrainian is `ua` there, not `uk`; none for Arabic):
 such a locale sets the `quarto.crossref-*`, `section-title-references` and
 `toc-title-document` keys itself.
+
+The bibliography's title is `pdf.references` in the PDF (`gen_pdf.py`
+writes the PDF project's own `references.qmd`) and, since 2026-11-29, in the
+HTML book too: `tools/i18n.py render` rewrites the title line of the tracked
+`references.qmd` (`i18n.references_page()`), which is also the sidebar
+entry and the page's `<title>`. Before, the localized sites showed
+"References" there. English writes the committed file unchanged (only files
+whose content changes are written), and the file is one of `I18N_FILES`, so
+a language switch re-renders the HTML.
 
 The chapter openings and running heads ("CHAPTER 1. …") come from book.cls's
 `\chaptername`, which babel sets only for a `pdf.lang` it has a module for.

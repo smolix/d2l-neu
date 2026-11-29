@@ -102,6 +102,11 @@ class EnglishIsIdentity(unittest.TestCase):
     def test_english_catalog_checks_clean(self):
         self.assertEqual(i18n.check_file(i18n.CATALOG), [])
 
+    def test_references_page_untouched(self):
+        with Env():
+            self.assertEqual(i18n.references_page(),
+                             (REPO / 'references.qmd').read_text(encoding='utf-8'))
+
 
 class PseudoLocale(unittest.TestCase):
     def test_fill_and_plural(self):
@@ -179,6 +184,8 @@ class PseudoLocale(unittest.TestCase):
             head = (root / '_i18n' / '_d2l-favicon.html').read_text()
             self.assertIn('Noto+Sans+JP', head)
             self.assertIn('Page not found', (root / '404.qmd').read_text())
+            self.assertEqual((root / 'references.qmd').read_text().splitlines()[0],
+                             '# References {.unnumbered}')
             langs = (root / '_i18n' / '_d2l-languages.html').read_text()
             self.assertIn("var CURRENT = 'ja';", langs)
 
@@ -316,6 +323,39 @@ class RightToLeft(unittest.TestCase):
                                capture_output=True, text=True)
             self.assertEqual(r.stdout.strip(), 'lualatex', r.stderr)
 
+    def test_html_chrome(self):
+        # previous/next arrows, the collapsed sidebar chevron and the
+        # breadcrumb divider in the reading direction; nothing for English
+        # or a left-to-right locale
+        import gen_slides
+        with Env():
+            self.assertNotIn('[dir=rtl]', i18n._head_extras())
+            self.assertEqual(gen_slides._localized_deck_css(), '')
+        with tempfile.TemporaryDirectory() as tmp:
+            with Env(D2L_LANG='ja', D2L_LOCALE_FILE=str(pseudo_file(tmp))):
+                self.assertNotIn('[dir=rtl]', i18n._head_extras())
+            with Env(D2L_LANG='ar', D2L_LOCALE_FILE=str(arabic_file(tmp))):
+                head = i18n._head_extras()
+                self.assertIn(i18n.RTL_HTML_CSS, head)
+                for sel in ('[dir=rtl] .nav-page .bi-arrow-left-short::before',
+                            '[dir=rtl] .nav-page .bi-arrow-right-short::before',
+                            '.sidebar-item-toggle[aria-expanded=false] .bi-chevron-right',
+                            '[dir=rtl] .breadcrumb-item + .breadcrumb-item::before'):
+                    self.assertIn(sel, head)
+                # every selector is scoped to right-to-left pages
+                for rule in i18n.RTL_HTML_CSS.splitlines():
+                    for sel in rule.split('{')[0].split(','):
+                        self.assertTrue(sel.strip().startswith('[dir=rtl] '), sel)
+                self.assertEqual(head.count('<style>'), 1)
+                self.assertIn(i18n.RTL_DECK_CSS, gen_slides._localized_deck_css())
+
+    def test_references_title(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with Env(D2L_LANG='ar', D2L_LOCALE_FILE=str(arabic_file(
+                    tmp, 'pdf.references: المراجع\n'))):
+                self.assertEqual(i18n.references_page(),
+                                 '# المراجع {.unnumbered}\n\n::: {#refs}\n:::\n')
+
     def test_broken_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             for extra, lang in (('dir: ltr\n', 'ar'), ('fonts.pdf.cjk: Noto Serif CJK JP\n', 'ar'),
@@ -340,7 +380,12 @@ class RightToLeft(unittest.TestCase):
                      'Renderer=HarfBuzz,RawFeature={fallback=d2lfbrm}]{Naskh-Regular.ttf}\n',
                      '\\setmathrm[Path=static/fonts/,Extension=.ttf,UprightFont=*-Regular,'
                      'BoldFont=*-Bold]{SourceSerif4}\n',
-                     '\\AtBeginEnvironment{Shaded}{\\selectlanguage{english}}\n'):
+                     '\\AtBeginEnvironment{Shaded}{\\selectlanguage{english}}\n',
+                     # the book's Latin runs switch the font too
+                     '\\babelprovide[import,onchar=ids fonts,hyphenrules=nohyphenation]{english}\n',
+                     # \\texttt keeps its plain meaning in math
+                     '\\renewcommand{\\texttt}[1]{\\ifmmode\\dtlrtltexttt{#1}\\else'
+                     '\\foreignlanguage{english}{\\dtlrtltexttt{#1}}\\fi}\n'):
             self.assertIn(line, tex)
         self.assertNotIn('XeTeX', tex)
         # equation numbers on the left of the right-to-left page
@@ -357,9 +402,22 @@ class RightToLeft(unittest.TestCase):
     def test_beamer_preamble(self):
         import rtl
         tex = rtl.beamer_preamble(self.cfg())
-        self.assertIn('\\IfFileExists{/f/Naskh-Regular.ttf}%\n', tex)
-        self.assertIn('{\\babelfont[arabic]{rm}[Renderer=HarfBuzz,'
-                      'RawFeature={fallback=d2lfbrm}]{Noto Naskh Arabic}}\n', tex)
+        # Under LuaTeX 1.17 / babel 24.1 the book's settings stopped one deck
+        # in five (node-list errors in list items and table cells with inline
+        # math). Latin runs switch the language only and take their glyphs
+        # from the Arabic fonts' fallback chains (a bold chain for the bold
+        # shape); node mode, not HarfBuzz; the sans for \\rmfamily.
+        self.assertIn('\\babelprovide[import,onchar=ids,hyphenrules=nohyphenation]{english}\n',
+                      tex)
+        self.assertNotIn('HarfBuzz', tex)
+        self.assertNotIn('Naskh', tex)
+        feats = ('UprightFeatures={RawFeature={fallback=d2lfbsf}},'
+                 'BoldFeatures={RawFeature={fallback=d2lfbsfbf}}')
+        self.assertIn('\\IfFileExists{/f/Sans-Regular.ttf}%\n', tex)
+        self.assertIn('{\\babelfont[arabic]{rm}[' + feats + ']{Noto Sans Arabic}}\n',
+                      tex)                                     # elsewhere: by name
+        self.assertIn("add_fallback('d2lfbsfbf', chain({'SourceSans3-Bold.ttf'", tex)
+        self.assertIn('\\renewcommand{\\texttt}[1]{\\ifmmode\\dtlrtltexttt{#1}\\else', tex)
         self.assertIn('\\AtBeginEnvironment{Output}{\\selectlanguage{english}}\n', tex)
 
     def test_beamer_arabic_scale(self):
@@ -374,8 +432,8 @@ class RightToLeft(unittest.TestCase):
         cfg = dict(self.cfg(), files={'Noto Naskh Arabic': FONT_FILES['Noto Naskh Arabic'],
                                       'Noto Sans Arabic': sans})
         tex = rtl.beamer_preamble(cfg)
-        # the sans families only (the decks' text and code comments)
-        self.assertEqual(tex.count('Scale=0.92,Renderer=HarfBuzz'), 4)
+        # rm (the sans, in the decks), sf and tt, each by file and by name
+        self.assertEqual(tex.count('Scale=0.92,UprightFeatures='), 6)
         self.assertNotIn('Scale=0.92', rtl.book_preamble(cfg, LATIN))
 
     def test_luatex_preamble(self):

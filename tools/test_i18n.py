@@ -342,9 +342,13 @@ class RightToLeft(unittest.TestCase):
                             '.sidebar-item-toggle[aria-expanded=false] .bi-chevron-right',
                             '[dir=rtl] .breadcrumb-item + .breadcrumb-item::before'):
                     self.assertIn(sel, head)
-                # every selector is scoped to right-to-left pages
-                for rule in i18n.RTL_HTML_CSS.splitlines():
-                    for sel in rule.split('{')[0].split(','):
+                # the desktop logo box moves to the right edge
+                self.assertIn('[dir=rtl] body.nav-sidebar #quarto-sidebar .sidebar-header '
+                              '{ left: auto !important; right: 0 !important;', head)
+                # every selector is scoped to right-to-left pages (including
+                # those inside the desktop @media block)
+                for group in re.findall(r'([^{}]+)\{[^{}]*\}', i18n.RTL_HTML_CSS):
+                    for sel in group.split(','):
                         self.assertTrue(sel.strip().startswith('[dir=rtl] '), sel)
                 self.assertEqual(head.count('<style>'), 1)
                 self.assertIn(i18n.RTL_DECK_CSS, gen_slides._localized_deck_css())

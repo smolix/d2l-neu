@@ -47,15 +47,20 @@ renting one. Idea in one sentence: a token's price is the chip-hour price
 divided by tokens per chip-hour and its energy is the chip's power divided
 by the same rate, so both are set by utilization first. -->
 
-<!-- Placeholder (prose): fix pass F11: the box measures a lower SM clock,
-not a power cap (ruling H1 covers clock locks; the -pl arm was not run), so
-the opening asks what a lower clock does to each workload and names a power
-cap only as the lever that lowers the clock on a compute-bound kernel. The
-answer (E5 on the committed sweep) is that batch-1 decode slows about as
-much as the training step, so do not promise "free" energy savings for
-decode here. The plan's numbers (P_s = 80 W, k = 80 W/GHz^3, f* = 0.79 GHz)
-appear only as the worked example of the spec's derivation D3
-(P = P_s + k f^3), never as the box's result. -->
+<!-- Placeholder (prose): fix pass F11, run 2 (author ruling 2026-11-28:
+power caps allowed under H1's rules): the box measures both levers, a
+lowered SM clock lock and a power cap (nvidia-smi -pl, 150-450 W, at the
+default clocks), so the opening asks what each does to each workload. The
+answer (E5 on caps, committed sweep v2): a power cap is close to free for
+batch-1 decode, which draws about 192 W and is not throttled until the cap
+falls below that (within its noise down to a 225 W cap, 1.06x at 150 W),
+while the training step slows (1.04x at 300 W, 1.21x at 225 W) and spends
+less energy per step (about 14% and 24% less, from the table's power and
+step time); a lowered clock lock, in contrast, slows decode about as much
+as training. Promise decode savings only from a cap above its draw, never
+from a clock lock. The plan's numbers (P_s = 80 W, k = 80 W/GHz^3,
+f* = 0.79 GHz) appear only as the worked example of the spec's derivation
+D3 (P = P_s + k f^3), never as the box's result. -->
 
 ```{.python .input #energy-cost-imports}
 %%tab pytorch
@@ -252,32 +257,33 @@ def hw_clock_sweep(clocks, workloads, device=0):  #@save
     return pd.DataFrame(rows)
 ```
 
-<!-- Placeholder (prose): what a lower clock costs (claim E5, restated on
-clocks by the coordinator until the author rules; a power cap pulls the
-same lever on a compute-bound kernel, and the -pl arm is off: ruling H1
-covers clocks only). The table: each lock from the top down, the training
-step's clock as run, its power and step time, the batch-1 decode step time,
-each as a ratio x to the default-clock run with its noise (the larger of
-5 x the larger median absolute deviation and the spread across the three
-processes: the locks and the default clocks are not run back to back).
-The training step slows about in proportion to
-the clock; batch-1 decode, bound by memory and per-kernel fixed costs,
-stays within its noise down to the clock the last line names (quote it and
-the training step's ratio there from the output; if decode slows at every
-lowered clock, the line says so and the text states it as measured; the
-committed sweep (F4) does: decode at b = 1 slows about as much as the
-training step, its step-time ratio within about 5% of training's at every
-lowered lock (x 1.03 at 2,700 MHz, 2.05 against 2.10 at 900 MHz): a
-lowered clock costs decode about what it costs training. E5 as restated
-(coordinator proposal until the author rules): decode slows at every
-lowered clock, with its ratio within 10% of training's; the cell asserts
-that. Never quote the 600 MHz row as 600 MHz: the SM ran at about 740 MHz
-there (the line under the table). The 3,000 MHz lock is not "the default":
+<!-- Placeholder (prose): what a lower clock and a power cap cost (claim
+E5, author ruling 2026-11-28: stated on caps, as measured). Two tables.
+The locks: each lock from the top down, the training step's clock as run,
+its power and step time, the batch-1 decode step time, each as a ratio x to
+the default-clock run with its noise (the larger of 5 x the larger median
+absolute deviation and the spread across the three processes: the locks
+and the default clocks are not run back to back). A lowered clock lock
+slows decode about as much as training (x 1.03 at 2,700 MHz against 1.02,
+2.05 against 2.11 at 900 MHz): the line under the table says decode slows
+beyond its noise at every lowered clock. The caps: the same columns at the
+default clocks under caps of 450, 375, 300, 225 and 150 W, each as a ratio
+to the 450 W cap (the default limit), run next to the caps; the drift line
+compares that row with the default-clock run an hour earlier (training
+1.004x, decode 1.003x: beyond decode's 0.1% noise, so the caps are read
+against their own 450 W row). E5 as stated: batch-1 decode stays within
+its noise down to a 225 W cap (it draws about 192 W, so a cap above that
+never binds), where the training step takes 1.21x as long at 223 W instead
+of 357 W, about 24% less energy per step; at 150 W decode slows 1.06x and
+training 2.0x. The cell asserts that the training step slows beyond its
+noise at the decode floor. Quote the floor and the ratio from the output.
+Never quote the 600 MHz row as 600 MHz: the SM ran at about 740 MHz there
+(the line under the table). The 3,000 MHz lock is not "the default":
 training ran at the same 2,805 MHz and the same step time, but drew 357 W
-against 335 W, so a locked clock seems to change the card's voltage or
-power state at the same frequency; no claim uses that row. One setting for
-both workloads is the usual error. Zeus measures the same energy-time
-trade-off per job. -->
+against the default run's 335 W; the 450 W cap row, at the default clocks,
+also drew 357 W, so the difference is between sessions of the sweep, not
+the lock; no claim uses either power. One setting for both workloads is
+the usual error. Zeus measures the same energy-time trade-off per job. -->
 
 ```{.python .input #energy-cost-cap-effect}
 %%tab pytorch

@@ -293,7 +293,8 @@ def render_template(text: str, name: str = '<template>') -> str:
 # divider floated to the left end of the item it precedes. These rules turn
 # the arrows and the collapsed chevron round and set the divider before its
 # item, as "<" left to right (Bootstrap's ">" points left only where the
-# browser mirrors it). Arrows point in the reading direction.
+# browser mirrors it). Arrows point in the reading direction. The desktop
+# logo box moves to the right edge, above the sidebar.
 RTL_HTML_CSS = (
     '[dir=rtl] .nav-page .bi-arrow-left-short::before, '
     '[dir=rtl] .nav-page .bi-arrow-right-short::before { transform: scaleX(-1); }\n'
@@ -311,7 +312,17 @@ RTL_HTML_CSS = (
     '[dir=rtl] .quarto-page-breadcrumbs .breadcrumb-item + .breadcrumb-item '
     '{ padding-right: 0; padding-left: .33em; }\n'
     '[dir=rtl] .quarto-page-breadcrumbs .breadcrumb-item::before '
-    '{ padding-right: 0; padding-left: .33em; }')
+    '{ padding-right: 0; padding-left: .33em; }\n'
+    # Desktop header (_d2l-theme.scss, min-width 992px): the logo box is pinned
+    # over the 280px sidebar column at the left edge and the navbar starts at
+    # its right edge. Quarto moves the sidebar to the right, so the logo moves
+    # with it, the navbar ends at its left edge, and search sits at the far end.
+    '@media (min-width: 992px) { '
+    '[dir=rtl] body.nav-sidebar #quarto-header { left: 0 !important; right: 280px !important; } '
+    '[dir=rtl] body.nav-sidebar #quarto-sidebar .sidebar-header { left: auto !important; '
+    'right: 0 !important; border-right: none; border-left: 1px solid #E7E9EC; } '
+    '[dir=rtl] body.nav-sidebar #quarto-header .navbar #quarto-search '
+    '{ margin-left: 0; margin-right: auto; } }')
 
 # The reveal.js decks of a `dir: rtl` locale: the progress bar fills from the
 # right. (reveal's own `rtl` mode would also do that, but it sets the slides

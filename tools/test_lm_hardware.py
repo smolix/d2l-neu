@@ -2878,7 +2878,7 @@ class TestCommittedClaims(unittest.TestCase):
 
     def test_m1_m2_lines(self):
         """M1's plateau label names a range over copies (not an interval):
-        pinned h2d 23 GB/s, range 21-25, 73% of 31.5 (v2); M2: about 36 GB/s per
+        pinned h2d 23 GB/s, range 21-24, 73% of 31.5 (v3); M2: about 36 GB/s per
         host bridge, four cards 98% of 2 x 36."""
         if not d2l.hw_registered('box-storage'):
             self.skipTest('box-storage is not registered yet')
@@ -2890,14 +2890,14 @@ class TestCommittedClaims(unittest.TestCase):
         d2l.plt.close('all')
         self.assertIn('the median of the copies of 256 MiB and more, and '
                       'their range', lines[0])
-        self.assertIn('beta 23 GB/s (range 21-25), 73% of 31.5', lines[1])
+        self.assertIn('beta 23 GB/s (range 21-24), 73% of 31.5', lines[1])
         lines, _ = lines_of(self, d2l._show_concurrent, agg)
         self.assertIn('per host bridge: about 36 GB/s h2d (two cards behind '
                       'it); all 4: 98% of 2 x 36', lines)
 
     def test_s1_fraction(self):
         """S1: P2P refused, GPU-to-GPU copies staged through host memory at
-        0.85-0.96 of the pinned host link (PHB pairs to NODE pairs, against
+        0.85-0.95 of the pinned host link (PHB pairs to NODE pairs, against
         the pinned h2d plateau; unrounded medians)."""
         if not (d2l.hw_registered('box-p2p')
                 and d2l.hw_registered('box-storage')):
@@ -2912,7 +2912,7 @@ class TestCommittedClaims(unittest.TestCase):
         by = d2l._by_relation(mat)
         frac = {c: by[c] / pinned for c in ('PHB', 'NODE')}
         self.assertEqual((round(frac['PHB'], 2), round(frac['NODE'], 2)),
-                         (0.85, 0.96))
+                         (0.85, 0.95))  # box-storage v3: 23.0 GB/s
 
     def test_s2_line(self):
         """S2: NODE pair 3.52 GB/s, PHB pair 2.42, intervals disjoint."""

@@ -194,7 +194,7 @@ assert links.loc[('pageable', 'h2d'), 'beta'] < beta_pinned  # staging costs
 ```
 
 <!-- Placeholder (prose): fix pass F11 (claim M1, as measured): pinned h2d
-reaches 23 GB/s (range 21-25 over the copies of 256 MiB and more) = 73% of
+reaches 23 GB/s (range 21-24 over the copies of 256 MiB and more) = 73% of
 the 31.5 GB/s per-direction line rate, not "within 20%"; in 2 MiB pages 25
 (79%); NVIDIA's nvbandwidth, copy engines alone, 25 (79%); d2h 20 (65%);
 pageable h2d 15 (48%), markedly slower. The link ran at Gen 4 x16 during
@@ -231,7 +231,7 @@ below uses it. -->
 
 <!-- Placeholder (prose): fix pass F2: the host-link lines now label the
 plateau as "the median of the copies of 256 MiB and more, and their range"
-(M1: pinned h2d 23 GB/s, range 21-25, is not a confidence interval), and
+(M1: pinned h2d 23 GB/s, range 21-24, is not a confidence interval), and
 the four-card output gains a per-bridge line (M2: about 36 GB/s h2d per host
 bridge, two cards behind it; all four cards 98% of 2 x 36: the bridge
 binds, not DRAM). -->

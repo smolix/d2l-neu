@@ -173,7 +173,7 @@ campaigns:
       - lm-fwedu-shards-100m-v1 (shard read and the object-store probe)
     runs: three processes per regeneration; 2 regenerations
     bytes: 2.9e13  # three processes x (10 + 50 iterations) x nccl_busbw_factor(op, k) x the sizes 8 B to 4 GiB, per series of _HW_P2P['t3'] (a 'pairs' series x 4 relation classes at most), bytes per GPU's link; fio and nvbandwidth run for fixed times
-    predicted_hours: 1.46  # storage: box seconds (fixed-time fio windows, CPU-bound offload; the concurrent copies twice for 8 cards; box-storage v2) 0.79; raw tools 0.14 (nvbandwidth: up to 8 NUMA nodes x 2 test cases x 30 s, assumed; gdsio; fio); collectives: bytes / 300 GB/s (NVSwitch, per direction), or / the box's measured NCCL shared-memory beta (about 2.2 GB/s busbw) for the two NCCL_P2P_DISABLE=1 series, 0.50; captures
+    predicted_hours: 1.43  # storage: box seconds (fixed-time fio windows, CPU-bound offload; the concurrent copies twice for 8 cards; box-storage v3) 0.76; raw tools 0.14 (nvbandwidth: up to 8 NUMA nodes x 2 test cases x 30 s, assumed; gdsio; fio); collectives: bytes / 300 GB/s (NVSwitch, per direction), or / the box's measured NCCL shared-memory beta (about 2.2 GB/s busbw) for the two NCCL_P2P_DISABLE=1 series, 0.50; captures
     memory_gib: 14  # the toy offloaded run's peak on the box (attrs peak_gib); the collectives' two 4 GiB buffers
     stop_hours: 2.0
     outputs:

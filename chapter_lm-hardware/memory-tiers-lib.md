@@ -30,16 +30,16 @@ fits and displays; the driver `regen_storage`. Blocks are tagged
 d2l.DATA_HUB['lm-hw-tiers-v1'] = (
     d2l.LM_DATA_URL + 'lm-hw-tiers-v1.csv',
     '039aaa0d909e4d22fe1a6be28dd7cb00f2b2f050')
-d2l.DATA_HUB['lm-hw-buildbox-storage-v2'] = (  # bound threads, spread
-    d2l.LM_DATA_URL + 'lm-hw-buildbox-storage-v2.tar',
-    'c0898f9777434c1f0bd5e9fc2d9731e0b092f843')
+d2l.DATA_HUB['lm-hw-buildbox-storage-v3'] = (  # bound threads, spread
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-storage-v3.tar',  # offloaded run too
+    '0862032247325ec50ab7aa01bdc633cc13f3a497')
 ```
 
 ```{.python .input #memory-tiers-lib-entries}
 %%tab pytorch
 #@save
 d2l.HW_STATIC['hw-tiers'] = ('lm-hw-tiers-v1', 'csv')
-d2l.HW_ARTIFACTS['box-storage'] = ('lm-hw-buildbox-storage-v2', 'tar')
+d2l.HW_ARTIFACTS['box-storage'] = ('lm-hw-buildbox-storage-v3', 'tar')
 d2l.HW_CAMPAIGNS['node-storage'] = (
     'lm-hw-node-storage-v1', 'tar', 'C-T3', 'one 8 x A100 40 GB node')
 ```

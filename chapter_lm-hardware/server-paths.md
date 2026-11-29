@@ -161,8 +161,8 @@ is refused, so every GPU-to-GPU copy is staged through host memory, at
 about the pinned host-link rate, not "a small fraction" of it: NODE pairs
 22 GB/s, PHB pairs 20, against pinned h2d 23 of sec_lm_memory_tiers. The
 fraction is not printed by any cell: it is the unrounded medians divided by
-memory-tiers' pinned h2d beta (22.8 GB/s), PHB 0.85 and NODE 0.96, computed
-and tested (TestCommittedClaims.test_s1_fraction); quote it as 0.85-0.96 or
+memory-tiers' pinned h2d beta (23.0 GB/s), PHB 0.85 and NODE 0.95, computed
+and tested (TestCommittedClaims.test_s1_fraction); quote it as 0.85-0.95 or
 as "about the host-link rate", never by dividing the rounded printed values;
 a 4-byte copy takes 18-19 us on every pair. The assert compares with the 31.5 GB/s line rate; the text compares
 with the measured link. -->

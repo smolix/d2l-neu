@@ -87,10 +87,22 @@ d2l.DATA_HUB['lm-lc-t1-v2'] = (
 d2l.DATA_HUB['lm-lc-evals-v2'] = (
     d2l.LM_DATA_URL + 'lm-lc-evals-v2.json.gz',
     '0dc428298d068e69742e4a753b2e762155ff5849')
+d2l.DATA_HUB['lm-lc-evals-v3'] = (
+    d2l.LM_DATA_URL + 'lm-lc-evals-v3.json.gz',
+    '97a8619d220d10dd0ecdcf54823f5f1beb35178f')
+d2l.DATA_HUB['lm-r2-16k-pi-v2'] = (
+    d2l.LM_DATA_URL + 'lm-r2-16k-pi-v2.safetensors',
+    'eacf9db8618087d6f0c457dbc48392d627fe82ea')
+d2l.DATA_HUB['lm-r2-16k-yarn-v2'] = (
+    d2l.LM_DATA_URL + 'lm-r2-16k-yarn-v2.safetensors',
+    '3fe54a910ddbf4326dda3132096862bdeacff51a')
 ```
 
 The section's results and inputs. The evaluations of the needle probe are
-new keys (`lm-lc-probe-v1`, `lm-lc-t1-v2`, `lm-lc-evals-v2`); a
+new keys (`lm-lc-probe-v1`, `lm-lc-t1-v2`, `lm-lc-evals-v3`: run 3
+retrained the seven T2 arms with the periodic evaluation, so every T2 arm
+has a reach timeline, and `lm-r2-16k-{pi,yarn}-v2` are its seed-0
+weights); a
 regeneration run shows a result it has not computed yet as pending (the T2
 cells with the T1 arms as their stand-in) instead of failing.
 
@@ -98,13 +110,13 @@ cells with the T1 arms as their stand-in) instead of failing.
 %%tab pytorch
 #@save
 d2l.PRETRAIN_ARTIFACTS['lc-zeroshot'] = (  # the zero-shot part
-    'lm-lc-evals-v2', 'json-table')
+    'lm-lc-evals-v3', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['lc-reference'] = (  # the reference part
-    'lm-lc-evals-v2', 'json-table')
+    'lm-lc-evals-v3', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['lc-t1'] = (
     'lm-lc-t1-v2', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['lc-evals'] = (
-    'lm-lc-evals-v2', 'json-table')
+    'lm-lc-evals-v3', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['lc-probe'] = (
     'lm-lc-probe-v1', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['lc-long'] = (
@@ -1236,7 +1248,7 @@ def _lc_set_scheme(model, scheme, s, trained, mscale=None):
 `lc_zeroshot` evaluates the base model under each scheme without training
 (250 needle windows at each length, 64 loss windows at the longest). The
 regeneration `lc-zeroshot` writes its result as a part of
-`lm-lc-evals-v2`, which the T2 merge folds in; a normal run reads it from
+`lm-lc-evals-v3`, which the T2 merge folds in; a normal run reads it from
 the committed evaluations (checking the page's configuration against the
 stored one; a part's configuration also holds the evaluation sizes and the
 weights' identity, so a part computed at other sizes is refused), and while
@@ -1337,7 +1349,7 @@ def _lc_zeroshot_compute(base, schemes, lengths):
                       windows, needles, '')
 
 def _lc_part_path(part):
-    """The file a part of lm-lc-evals-v2 (lc-zeroshot, lc-reference) is
+    """The file a part of lm-lc-evals (lc-zeroshot, lc-reference) is
     written to by its regeneration."""
     key = d2l.PRETRAIN_ARTIFACTS['lc-evals'][0]
     return os.path.join(d2l._rerun_dir(), f'{d2l._next_key(key)}.{part}'
@@ -1354,7 +1366,7 @@ def _lc_zs_as_tuple(res):
                       res.label)
 
 def _lc_part_config(part, call):
-    """The configuration stored with a part of lm-lc-evals-v2 and checked
+    """The configuration stored with a part of lm-lc-evals and checked
     when it is read: the call, the evaluation sizes (needle windows per
     length, loss windows, contexts) and the weights (the base's file id;
     the reference's pinned revision), so a part computed at other sizes or
@@ -1372,8 +1384,8 @@ def _lc_part_config(part, call):
         contexts=_lc_contexts(tier, max(call['lengths']))))
 
 def _lc_part_result(part, compute, call, committed):
-    """A part of lm-lc-evals-v2: computed and written when D2L_RERUN names
-    it; else committed(result) of the committed lm-lc-evals-v2 after the
+    """A part of lm-lc-evals: computed and written when D2L_RERUN names
+    it; else committed(result) of the committed lm-lc-evals after the
     configuration check (its field part's config, _lc_part_config); else
     pending."""
     rerun = d2l._regenerating()
@@ -1407,7 +1419,7 @@ def lc_zeroshot(base, schemes, lengths):
     last position buckets on 64 test windows, recall in the gap bins
     (128, 256] and (L / 2, L] (250 needle windows per length) and the
     reach. Regeneration lc-zeroshot; otherwise the zero-shot part of the
-    committed lm-lc-evals-v2; while that is pending, the T1 zero-shot
+    committed lm-lc-evals; while that is pending, the T1 zero-shot
     table, labelled so (show_lc_zeroshot prints the label)."""
     call = dict(base=base, schemes=schemes, lengths=lengths)
     res = _lc_part_result('lc-zeroshot', lambda: _lc_zeroshot_compute(
@@ -1448,8 +1460,8 @@ def lc_reference(model_id, lengths):
     the needle probe at each length (250 windows) and the loss
     measurements at the longest (64 windows, its own tokenizer):
     LcReference(windows, needles, label). Regeneration lc-reference (a part
-    of lm-lc-evals-v2 that the T2 merge folds in); otherwise the reference
-    part of the committed lm-lc-evals-v2; pending while that is."""
+    of lm-lc-evals that the T2 merge folds in); otherwise the reference
+    part of the committed lm-lc-evals; pending while that is."""
     call = dict(model_id=model_id, lengths=lengths)
     res = _lc_part_result(
         'lc-reference', lambda: _lc_reference_compute(**call), call,

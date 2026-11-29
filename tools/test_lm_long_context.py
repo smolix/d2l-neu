@@ -1550,7 +1550,8 @@ class ArmsEndToEndTest(ArmsBase):
                 runs = d2l.lc_arms(ARMS, base='r2', **CALL)
             self.assertEqual(os.path.getmtime(kept), mtime)
             self.assertTrue(os.path.exists(os.path.join(
-                root, 'rerun', d2l._next_key('lm-lc-evals-v2') + '.json.gz')))
+                root, 'rerun', d2l._next_key(d2l.PRETRAIN_ARTIFACTS[
+                    'lc-evals'][0]) + '.json.gz')))
         # 5 arms, 5 zero-shot schemes, the reference; not the base again
         self.assertEqual(len(calls), 11)
         self.assertEqual(runs.label, '')
@@ -1799,16 +1800,17 @@ class PageCellsTest(unittest.TestCase):
     def test_no_replaced_key_read(self):
         """F36: no artifact name maps to a key the fix pass replaced (the
         first build's results, the test books cut to their first 16K
-        tokens), no page cell names one, and the library names each only
-        in its registration. Run B's 16K weights stay -v1 (seed 0 of the
-        T2 arms, the 'r2-16k-*' presets). The registrations go once -v2
-        loads (F60 pruning): a key then occurs nowhere, which also passes."""
-        old = ('lm-lc-evals-v1', 'lm-lc-t1-v1', 'lm-pg19-test-v1')
+        tokens; run 3: the evaluations and 16K weights the retrained T2
+        arms replaced), no page cell names one, and the library names each
+        only in its registration. The registrations go once the new keys
+        load (pruning): a key then occurs nowhere, which also passes."""
+        old = ('lm-lc-evals-v1', 'lm-lc-t1-v1', 'lm-pg19-test-v1',
+               'lm-lc-evals-v2', 'lm-r2-16k-pi-v1', 'lm-r2-16k-yarn-v1')
         self.assertFalse(set(old) & {v[0] for v in
                                      d2l.PRETRAIN_ARTIFACTS.values()})
-        for name, key in (('lc-evals', 'lm-lc-evals-v2'),
-                          ('lc-zeroshot', 'lm-lc-evals-v2'),
-                          ('lc-reference', 'lm-lc-evals-v2'),
+        for name, key in (('lc-evals', 'lm-lc-evals-v3'),
+                          ('lc-zeroshot', 'lm-lc-evals-v3'),
+                          ('lc-reference', 'lm-lc-evals-v3'),
                           ('lc-t1', 'lm-lc-t1-v2'),
                           ('lc-probe', 'lm-lc-probe-v1'),
                           ('pg19-test', 'lm-pg19-test-v2')):
@@ -1821,11 +1823,17 @@ class PageCellsTest(unittest.TestCase):
             # the DATA_HUB entry only, or nothing once it is pruned
             self.assertIn(lib.count(k), (0, 2), k)
             if k in d2l.DATA_HUB:
-                ext = '.tar' if 'pg19' in k else '.json.gz'
+                ext = ('.tar' if 'pg19' in k else '.safetensors' if '16k' in k
+                       else '.json.gz')
                 self.assertIn(f"d2l.DATA_HUB['{k}'] = (\n    "
                               f"d2l.LM_DATA_URL + '{k}{ext}',", lib)
             else:
                 self.assertEqual(lib.count(k), 0, k)
+        self.assertEqual([d2l._reference_key(p, None) for p in (
+            'r2-16k-pi', 'r2-16k-yarn')], ['lm-r2-16k-pi-v2',
+                                          'lm-r2-16k-yarn-v2'])
+        self.assertTrue({'lm-r2-16k-pi-v2', 'lm-r2-16k-yarn-v2',
+                         'lm-lc-evals-v3'} <= set(d2l.DATA_HUB))
 
 
 class PendingPageTest(unittest.TestCase):

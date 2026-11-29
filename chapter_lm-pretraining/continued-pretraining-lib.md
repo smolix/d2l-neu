@@ -51,41 +51,34 @@ traces only (`lm-cpt-qwen-manifest-v4`, `lm-traces-12m-v2`,
 cut at the dataset's generation cap, which never close their thinking
 block; they replaced manifest-v3 and the v1 tars of 2026-11-27, which kept
 every ending) and replaced the peS2o one (`lm-cpt-qwen-manifest-v1`,
-`lm-pes2o-12m-v1`, `lm-pes2o-val-v1`, uploaded 2026-11-25), which no page
-reads any more (the builder's check compares the rebuilt replay and general
-validation shards with manifest-v1's layout hashes); the keys stay until
-the trace-corpus results (`lm-cpt-runs-v2`, `lm-cpt-t1-v3`; `lm-cpt-t1-v2`
-trained on the all-endings tars) are
-registered, then their registrations go and the pruning tool lists them.
+`lm-pes2o-12m-v1`, `lm-pes2o-val-v1`, uploaded 2026-11-25). Their
+registrations, and those of the peS2o results (`lm-cpt-runs-v1`,
+`lm-cpt-t1-v1`) and of `lm-cpt-t1-v2` (trained on the all-endings tars),
+went when the trace-corpus results (`lm-cpt-runs-v2`, `lm-cpt-t1-v3`) were
+registered on 2026-11-29; the pruning tool lists the objects once no
+branch names them. The builder's check compares the rebuilt replay and
+general validation shards with the registered manifest's layout hashes,
+which equal manifest-v1's.
 `lm-fwedu-replay-12m-v1` serves both, and 21.5's T1 replay.
 
 ```{.python .input #continued-pretraining-lib-hub}
 %%tab pytorch
 #@save
-d2l.DATA_HUB['lm-cpt-qwen-manifest-v1'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v1.json.gz',
-    '4669a1ba7b7fa4f8dbc6c15e8d91372b733330cc')
-d2l.DATA_HUB['lm-pes2o-12m-v1'] = (
-    d2l.LM_DATA_URL + 'lm-pes2o-12m-v1.tar',
-    '8c9b514214da373453f155f2a0adfcc364e02ee0')
-d2l.DATA_HUB['lm-pes2o-val-v1'] = (
-    d2l.LM_DATA_URL + 'lm-pes2o-val-v1.tar',
-    '0ef7a04d6f2e9b8b23567d4eb37ca5039caf5cf0')
 d2l.DATA_HUB['lm-fwedu-replay-12m-v1'] = (
     d2l.LM_DATA_URL + 'lm-fwedu-replay-12m-v1.tar',
     '46232cacbe8b9eb30ca7ce6a2d3f7e14ac765c24')
 d2l.DATA_HUB['lm-smollm3-trajectory-v1'] = (
     d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v1.json.gz',
     '03aa35aca040cab3b127e3870b45c11b147b94b7')
-d2l.DATA_HUB['lm-cpt-runs-v1'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-runs-v1.json.gz',
-    '59dab5e3e95193643732a7d923f49a4efa1e6a58')
-d2l.DATA_HUB['lm-cpt-t1-v1'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-t1-v1.json.gz',
-    'ecc9890d0bac23b3548c8f2eaf5616f52b5d4e64')
-d2l.DATA_HUB['lm-cpt-t1-v2'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-t1-v2.json.gz',
-    '51edf294d61d1bf05e5f740936f7fc83e4d11131')
+d2l.DATA_HUB['lm-smollm3-trajectory-v2'] = (
+    d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v2.json.gz',
+    '2ecc37e30d3637b3a145522d78f14b9336f2c83c')
+d2l.DATA_HUB['lm-cpt-t1-v3'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-t1-v3.json.gz',
+    'cecb4cabd2a96676d33323e8307a46fdbe145fee')
+d2l.DATA_HUB['lm-cpt-runs-v2'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-runs-v2.json.gz',
+    '762ec8bc1afb8da459362f149be0ff7ee6bf05b8')
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
     'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
@@ -101,10 +94,9 @@ The section's results. A regeneration run shows a result it has not
 computed yet as pending (with the T1 arms as the stand-in for the Qwen
 arms) instead of failing. The arms' results on the trace corpus are
 `lm-cpt-runs-v2` and `lm-cpt-t1-v3` (their stored configurations name the
-data they trained on, so a result from another corpus is refused); the
-peS2o runs `lm-cpt-runs-v1` and `lm-cpt-t1-v1` stay registered until
-version 2 is, but no page reads them (a test checks that no artifact name
-points at a replaced key). The SmolLM3 trajectory is
+data they trained on, so a result from another corpus is refused; a test
+checks that no artifact name points at a replaced key). The SmolLM3
+trajectory is
 `lm-smollm3-trajectory-v2` (bits per byte with no prefix token, the
 trace domain, calibration, GSM8K); `lm-smollm3-trajectory-v1` stays
 registered because version 2 copies its per-item cloze scores.

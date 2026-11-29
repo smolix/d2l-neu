@@ -26433,30 +26433,21 @@ def plot_lowp_stats(stats, marks=()):
     ax1.legend(fontsize=8, title='operand', title_fontsize=8)
     fig.tight_layout()
 
-d2l.DATA_HUB['lm-cpt-qwen-manifest-v1'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v1.json.gz',
-    '4669a1ba7b7fa4f8dbc6c15e8d91372b733330cc')
-d2l.DATA_HUB['lm-pes2o-12m-v1'] = (
-    d2l.LM_DATA_URL + 'lm-pes2o-12m-v1.tar',
-    '8c9b514214da373453f155f2a0adfcc364e02ee0')
-d2l.DATA_HUB['lm-pes2o-val-v1'] = (
-    d2l.LM_DATA_URL + 'lm-pes2o-val-v1.tar',
-    '0ef7a04d6f2e9b8b23567d4eb37ca5039caf5cf0')
 d2l.DATA_HUB['lm-fwedu-replay-12m-v1'] = (
     d2l.LM_DATA_URL + 'lm-fwedu-replay-12m-v1.tar',
     '46232cacbe8b9eb30ca7ce6a2d3f7e14ac765c24')
 d2l.DATA_HUB['lm-smollm3-trajectory-v1'] = (
     d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v1.json.gz',
     '03aa35aca040cab3b127e3870b45c11b147b94b7')
-d2l.DATA_HUB['lm-cpt-runs-v1'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-runs-v1.json.gz',
-    '59dab5e3e95193643732a7d923f49a4efa1e6a58')
-d2l.DATA_HUB['lm-cpt-t1-v1'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-t1-v1.json.gz',
-    'ecc9890d0bac23b3548c8f2eaf5616f52b5d4e64')
-d2l.DATA_HUB['lm-cpt-t1-v2'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-t1-v2.json.gz',
-    '51edf294d61d1bf05e5f740936f7fc83e4d11131')
+d2l.DATA_HUB['lm-smollm3-trajectory-v2'] = (
+    d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v2.json.gz',
+    '2ecc37e30d3637b3a145522d78f14b9336f2c83c')
+d2l.DATA_HUB['lm-cpt-t1-v3'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-t1-v3.json.gz',
+    'cecb4cabd2a96676d33323e8307a46fdbe145fee')
+d2l.DATA_HUB['lm-cpt-runs-v2'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-runs-v2.json.gz',
+    '762ec8bc1afb8da459362f149be0ff7ee6bf05b8')
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
     'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')

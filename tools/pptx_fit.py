@@ -77,9 +77,115 @@ def _font(name, size):
     raise FileNotFoundError(name)
 
 
+# ── scripts without Latin metrics ────────────────────────────────────────
+# Carlito has no CJK or Arabic glyphs: it measures them by its .notdef box,
+# half the real width of a CJK character, and PowerPoint sets them in the
+# theme's East Asian (a:ea) and complex-script (a:cs) fonts, whose line
+# heights (Noto Sans CJK 1.45 em, Noto Sans Arabic 2.1 em: tall marks)
+# would space the lines far beyond the LINE the fit assumes. So text in those
+# scripts is measured with the locale's fonts (fonts.pdf.cjk_sans,
+# fonts.pdf.arabic_sans; the theme names them, see _restyle_theme), and its
+# paragraphs get an exact line pitch (LINE_WIDE, LINE_RTL), the same in every
+# viewer. Latin text (English) is measured and spaced as before.
+WIDE = re.compile('[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf'
+                  '\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff'
+                  '\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]')
+# where a line may break between any two characters: Han, kana, CJK
+# punctuation and full-width forms, not Hangul (Korean wraps at spaces)
+BREAK = re.compile('[\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff'
+                   '\ua000-\ua4cf\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]')
+RTL = re.compile('[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefe]')
+SCRIPT = re.compile(WIDE.pattern + '|' + RTL.pattern)
+LINE_WIDE = 1.45                      # line pitch / size: CJK (as the HTML)
+LINE_RTL = 1.6                        # Arabic script: room for the marks
+SCRIPT_FONTS = {'ea': ('fonts.pdf.cjk_sans', 'fonts.pdf.cjk', 'Noto Sans CJK JP'),
+                'cs': ('fonts.pdf.arabic_sans', 'fonts.pdf.arabic', 'Noto Sans Arabic')}
+
+
+def _i18n():
+    import sys
+    tools = str(Path(__file__).resolve().parent)
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import i18n
+    return i18n
+
+
+def locale_font(slot):
+    """The font name the locale sets for the theme's `ea` or `cs` slot, or
+    None (English and every locale without such fonts)."""
+    cat = _i18n().catalog()
+    for key in SCRIPT_FONTS[slot][:2]:
+        v = cat.get(key)            # a key an older catalog lacks: unset
+        if v:
+            return v
+    return None
+
+
+def _script_font(slot, size, bold=False):
+    """A FreeType font for measuring `slot` text (the locale's font, else
+    Noto), or None: CJK then counts 1 em a character."""
+    return _named_font(locale_font(slot) or SCRIPT_FONTS[slot][2], slot == 'cs',
+                       size, bold)
+
+
+@lru_cache(None)
+def _named_font(name, shaped, size, bold=False):
+    try:
+        r = subprocess.run(['fc-match', '-f', '%{file}|%{index}|%{family}',
+                            name + (':bold' if bold else '')],
+                           capture_output=True, text=True, check=True)
+        path, idx, fam = r.stdout.split('|', 2)
+        if name.split()[0].lower() not in fam.lower():     # fc-match's stand-in
+            return None
+        engine = (ImageFont.Layout.RAQM if shaped and ImageFont.core.HAVE_RAQM
+                  else ImageFont.Layout.BASIC)
+        return ImageFont.truetype(path, size=size * 10, index=int(idx),
+                                  layout_engine=engine)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return None
+
+
+def _segments(s):
+    """(text, 'ea'|'cs'|None) runs of `s` by script; a space inside
+    Arabic-script text is set in its font."""
+    out = []
+    for ch in s:
+        k = 'ea' if WIDE.match(ch) else 'cs' if RTL.match(ch) else None
+        if k is None and ch == ' ' and out and out[-1][1] == 'cs':
+            k = 'cs'
+        if out and out[-1][1] == k:
+            out[-1][0] += ch
+        else:
+            out.append([ch, k])
+    return out
+
+
 def text_width(s, size, bold=False):
     f = _font('Carlito-Bold.ttf' if bold else 'Carlito-Regular.ttf', size)
-    return f.getlength(s) / 10
+    if not SCRIPT.search(s):
+        return f.getlength(s) / 10
+    w = 0.0
+    for seg, slot in _segments(s):
+        sf = _script_font(slot, size, bold) if slot else None
+        if slot == 'ea' and sf is None:
+            w += len(seg) * size
+        elif sf is not None:
+            w += (sf.getlength(seg, direction='rtl') if slot == 'cs' and
+                  ImageFont.core.HAVE_RAQM else sf.getlength(seg)) / 10
+        else:
+            w += f.getlength(seg) / 10
+    return w
+
+
+def line_height(words):
+    """Line pitch / size of a paragraph of (word, bold) pairs."""
+    text = ''.join(w for w, _ in words)
+    if WIDE.search(text):
+        return LINE_WIDE
+    if RTL.search(text):
+        return LINE_RTL
+    return LINE
 
 
 MONO_EM = 0.61                        # code advance / size: Liberation Mono
@@ -88,14 +194,47 @@ MONO_EM = 0.61                        # code advance / size: Liberation Mono
 
 
 def mono_width(s, size):
-    return len(s.expandtabs(4)) * MONO_EM * size
+    s = s.expandtabs(4)
+    if not SCRIPT.search(s):
+        return len(s) * MONO_EM * size
+    # a translated code comment: CJK and Arabic in the theme's fonts
+    narrow = ''.join(c for c in s if not SCRIPT.match(c))
+    return len(narrow) * MONO_EM * size + text_width(
+        ''.join(c for c in s if SCRIPT.match(c)), size)
+
+
+def _pieces(word):
+    """The unbreakable pieces of a word: Chinese and Japanese break between
+    any two characters (BREAK), a Latin or Hangul run inside does not."""
+    if not BREAK.search(word):
+        return [word]
+    return [m.group(0) for m in re.finditer(BREAK.pattern + '|[^' + BREAK.pattern[1:] + '+',
+                                            word)]
 
 
 def wrap_lines(words, width, size):
     """Greedy word wrap of (word, bold) pairs; returns the line count."""
     lines, cur = 1, 0.0
-    space = text_width(' ', size)
+    space = latin_space = text_width(' ', size)
     for w, bold in words:
+        # the space before an Arabic-script word is set in its font
+        space = text_width('\u0627 ', size) - text_width('\u0627', size) \
+            if RTL.search(w) else latin_space
+        if BREAK.search(w):
+            # Chinese, Japanese: no spaces, a line may break between any two
+            # characters
+            for i, piece in enumerate(_pieces(w)):
+                pw = text_width(piece, size, bold)
+                gap = space if cur and i == 0 else 0
+                if cur and cur + gap + pw > width:
+                    lines += 1
+                    cur = pw
+                else:
+                    cur += gap + pw
+                while cur > width:
+                    lines += 1
+                    cur -= width
+            continue
         ww = text_width(w, size, bold)
         if cur and cur + space + ww > width:
             lines += 1
@@ -254,6 +393,14 @@ def _restyle_layout(xml):
 def _restyle_theme(xml):
     xml = re.sub(r'(<a:(?:major|minor)Font>\s*<a:latin typeface=")[^"]*"',
                  r'\1Calibri"', xml)
+    # The locale's CJK and Arabic-script fonts (none for English), which the
+    # fit measures them with
+    for slot in ('ea', 'cs'):
+        name = locale_font(slot)
+        if name:
+            xml = re.sub(rf'(<a:(?:major|minor)Font>(?:(?!</a:(?:major|minor)Font>).)*?'
+                         rf'<a:{slot} typeface=")[^"]*"', rf'\g<1>{_esc(name)}"', xml,
+                         flags=re.S)
     for slot, rgb in (('accent1', '1976D2'), ('accent2', 'FF5722'),
                       ('dk2', '15181C'), ('hlink', '1976D2')):
         xml = re.sub(rf'<a:{slot}>.*?</a:{slot}>',
@@ -378,8 +525,15 @@ def _paragraphs(body):
     return out
 
 
+def _columns(line):
+    """A code line's width in Latin monospace characters."""
+    if not SCRIPT.search(line):
+        return len(line.expandtabs(4))
+    return mono_width(line, 1) / MONO_EM
+
+
 def _longest(paras):
-    return max((len(ln.expandtabs(4)) for kind, payload, _ in paras
+    return max((_columns(ln) for kind, payload, _ in paras
                 if kind == 'code' for ln in payload), default=0)
 
 
@@ -410,7 +564,7 @@ def body_height(paras, size, width):
             h += n * LINE * code
         else:
             w = width - (BULLET_INDENT * size if bulleted else 0)
-            h += wrap_lines(payload, w, size) * LINE * size
+            h += wrap_lines(payload, w, size) * line_height(payload) * size
     return h
 
 
@@ -448,7 +602,7 @@ def fit_title(text, w_pt, h_pt):
     words = [(w, False) for w in text.split()]
     for s in _ladder(TITLE_MAX, TITLE_MIN):
         n = wrap_lines(words, width, s)
-        if n * LINE * s <= h_pt - 2 * INSET_Y:
+        if n * line_height(words) * s <= h_pt - 2 * INSET_Y:
             return s
     return TITLE_MIN
 
@@ -462,6 +616,37 @@ def _list_style(size):
         f'<a:defRPr sz="{int(size * 100)}" /></a:lvl{k}pPr>'
         for k in (1, 2, 3))
     return f'<a:lstStyle>{lvls}</a:lstStyle>', int(code * 100)
+
+
+def _set_pitch(p, pts):
+    """Paragraph `p` (<a:p>...</a:p>) with an exact line pitch of `pts`."""
+    if '<a:lnSpc>' in p:
+        return p
+    ln = f'<a:lnSpc><a:spcPts val="{int(round(pts * 100))}"/></a:lnSpc>'
+    m = re.match(r'<a:p>\s*<a:pPr\b([^>]*?)(/?)>', p)
+    if not m:
+        return '<a:p><a:pPr>' + ln + '</a:pPr>' + p[len('<a:p>'):]
+    if m.group(2):
+        return f'<a:p><a:pPr{m.group(1).rstrip()}>{ln}</a:pPr>' + p[m.end():]
+    return p[:m.end()] + ln + p[m.end():]
+
+
+def _pitch(xml, size, code=None):
+    """Exact line pitches for the paragraphs of `xml` that hold CJK or
+    Arabic-script text (see WIDE): LINE_WIDE or LINE_RTL times `size` for
+    text, the kicker's own size for a kicker, LINE times the code size for
+    code (a translated comment). Other paragraphs keep the font's spacing."""
+    def para(m):
+        p = m.group(0)
+        text = html.unescape(''.join(re.findall(r'<a:t>([^<]*)</a:t>', p)))
+        if not SCRIPT.search(text) or '<m:oMathPara' in p:
+            return p
+        if _is_code(p):
+            return _set_pitch(p, LINE * (code or size * CODE_RATIO))
+        k = re.search(r'<a:rPr\b[^>]*\bsz="(\d+)"[^>]*\bcap="all"', p)
+        s = int(k.group(1)) / 100 if k else size
+        return _set_pitch(p, line_height([(text, False)]) * s)
+    return re.sub(r'<a:p>.*?</a:p>', para, xml, flags=re.S)
 
 
 def _apply(sp, size, title=False, block=None):
@@ -507,6 +692,8 @@ def _apply(sp, size, title=False, block=None):
             return re.sub(r'<a:rPr\b[^>]*?(?:/>|>.*?</a:rPr>)', code_run, p,
                           flags=re.S)
         sp = re.sub(r'<a:p>.*?</a:p>', para, sp, flags=re.S)
+    if SCRIPT.search(sp):
+        sp = _pitch(sp, size, (block or code_sz / 100) if code_sz else None)
     return sp
 
 
@@ -549,7 +736,8 @@ def _col_widths(frame, w):
                 words = ([(ln, False) for ln in payload] if kind == 'code'
                          else payload if kind == 'text' else [])
                 for word, bold in words:
-                    longest[j] = max(longest[j], text_width(word, 10, bold))
+                    longest[j] = max(longest[j], max(text_width(p, 10, bold)
+                                                     for p in _pieces(word)))
                 chars[j] += sum(len(wd) + 1 for wd, _ in words)
     total = w / EMU_PER_PT
     need = [lw + 2 * CELL_X + 2 for lw in longest]
@@ -588,8 +776,9 @@ def _size_table(frame, size, widths):
             return r
         return re.sub(r'\ssz="\d+"', '', r).replace(
             '<a:rPr', f'<a:rPr sz="{int(code * 100)}"', 1)
-    return re.sub(r'<a:rPr\b[^>]*?(?:/>|>.*?</a:rPr>)', code_run, frame,
-                  flags=re.S)
+    frame = re.sub(r'<a:rPr\b[^>]*?(?:/>|>.*?</a:rPr>)', code_run, frame,
+                   flags=re.S)
+    return _pitch(frame, size, code) if SCRIPT.search(frame) else frame
 
 
 def _place_frame(frame, geom):

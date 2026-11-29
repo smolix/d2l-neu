@@ -42,8 +42,11 @@ def version_page_tex() -> str:
     version = i18n.t('pdf.version',
                      book='\\textit{' + i18n.t('book.title') + '}',
                      date=build_date())
+    # a space after \small unless a control sequence follows: under LuaTeX
+    # an Arabic letter is a letter too, and "\smallكتاب" one undefined name
+    sep = '' if version.startswith('\\') else ' '
     return ('\\null\\thispagestyle{empty}\\vfill\n'
-            '\\noindent{\\small' + version + '}\\newpage')
+            '\\noindent{\\small' + sep + version + '}\\newpage')
 
 
 def stamp(paths) -> int:

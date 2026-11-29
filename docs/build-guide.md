@@ -768,7 +768,8 @@ What stays as it is:
   (`book.exercises_heading`, `book.discussions_link`, `book.title`).
 - Cross-reference words come from Quarto's language file for `lang` (or the
   `quarto.crossref-*` overrides); `tools/fix_crossref_numbers.py` renumbers
-  them in that language.
+  them in that language. The PDFs get the same words (Quarto's `language:`
+  block) and `pdf.chapter` in the running heads (build-system §6.6d).
 - Figures, covers and code comments stay English. Hosted Colab/Kaggle
   notebooks link to the English `notebooks` branch.
 

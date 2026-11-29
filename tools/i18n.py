@@ -240,6 +240,26 @@ def quarto_overrides() -> dict:
             if k.startswith('quarto.')}
 
 
+def quarto_words() -> dict:
+    """{quarto language key: value}: the words the HTML book shows in the
+    language, i.e. Quarto's language file for `lang` where it differs from
+    Quarto's English, and the locale's quarto.* overrides; {} for English.
+    gen_pdf.py gives them to the PDF as Quarto's `language:` block: the PDF's
+    `lang` is often unset (pdf.lang: no babel for CJK), which would leave
+    "Figure 1.5:", "Table~\\ref", "Equation~\\ref" and "Table of contents"
+    in English."""
+    if is_english():
+        return {}
+    base = dict(_QUARTO_EN)
+    d = _quarto_language_dir()
+    if d is not None and (d / '_language.yml').exists():
+        base.update(yaml.safe_load((d / '_language.yml').read_text(encoding='utf-8')) or {})
+    out = {k: v for k, v in _quarto_language().items()
+           if isinstance(v, str) and base.get(k) != v}
+    out.update(quarto_overrides())
+    return dict(sorted(out.items()))
+
+
 # ── Escaping and templates ────────────────────────────────────────────────
 
 def html_text(s: str) -> str:

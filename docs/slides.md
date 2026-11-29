@@ -672,6 +672,21 @@ python3 tools/slides_to_pptx.py _slides/pytorch/chapter_x/f.qmd /tmp/f.pptx --ve
   (`a14`); viewers without it (LibreOffice, python-pptx, other importers)
   drop the whole shape, so `pptx_fit.py` adds an `mc:Fallback` copy with
   each equation written as plain text (x², a/b, √x).
+- **CJK and Arabic-script text** (a translated edition) is measured in the
+  locale's fonts, not Carlito, which has no such glyphs and measured them by
+  its `.notdef` box, about half a CJK character: Japanese decks were fitted
+  for text half as wide as PowerPoint set it and ran off the slide (6 of 116
+  slides in a 6-deck sample, 2026-11-29; 0 after). The theme names the
+  fonts (`a:ea` from `fonts.pdf.cjk_sans`, else `fonts.pdf.cjk`; `a:cs` from
+  `fonts.pdf.arabic_sans`, else `fonts.pdf.arabic`), the fit measures with
+  the same files (`fc-match`; CJK counts 1 em a character when the font is
+  missing, Arabic is shaped with raqm, bold in the bold face), CJK lines
+  break between any two characters, and a paragraph with such text gets an
+  exact line pitch (`LINE_WIDE` 1.45, `LINE_RTL` 1.6 times the size): the
+  fonts' own line heights (1.45 em for Noto Sans CJK, 2.1 em for Noto Sans
+  Arabic) would otherwise space the lines differently in each viewer. Latin
+  text keeps the measurement and spacing above, so English decks are
+  unchanged byte for byte (`PptxScripts` in `tools/test_i18n.py`).
 - To check layouts, render real slides with LibreOffice (metric-compatible
   Carlito for Calibri; DejaVu Sans Mono, about 10% wider than Consolas,
   for code, so code that fits there fits in PowerPoint):
@@ -706,6 +721,15 @@ python3 tools/slides_to_beamer.py _slides/pytorch/chapter_x/f.qmd /tmp/f.pdf \
   footline are re-set smaller (bisection over up to 7 XeLaTeX passes,
   11.3 pt down to 5 pt). Code lines too long for their column cap the size
   up front, but not below 8 pt; past that they wrap.
+- An Arabic-script locale's decks build with LuaLaTeX and babel
+  (build-system §6.6c). Its Arabic sans is scaled so that its alef stands as
+  tall as the Latin sans's capitals (`rtl.match_scale`: Noto Sans Arabic,
+  drawn to pair with Noto Sans, is 0.92 of its size beside Source Sans 3).
+  Unscaled, the Arabic text stood about 8% taller than the Latin words,
+  math and code beside it, and its marks added `\lineskip` between lines,
+  so Arabic decks fitted about one size step smaller than English (mean
+  frame size 8.9 pt against 9.7 pt for English in a 6-deck sample; 9.65 pt
+  scaled).
 - A deck takes about 15 s; `--tree` runs `--workers` decks in parallel and
   skips decks whose PDF and zip are newer than the `.qmd` and the tools.
 

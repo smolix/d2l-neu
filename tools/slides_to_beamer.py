@@ -47,6 +47,7 @@ from slides_to_pptx import (REPO, QUARTO, LOGO, MAX_PX,  # noqa: E402
                             shrink_raster, resolve_image, deck_meta,
                             deck_footer, deck_cover)
 import i18n  # noqa: E402
+import rtl  # noqa: E402
 
 THEME = REPO / 'tools/beamer/d2l-beamer.tex'
 LUA = REPO / 'tools/beamer/outputs.lua'
@@ -338,9 +339,12 @@ def read_positions(aux: Path) -> dict:
 
 def readme(title: str, sec: str, stem: str) -> str:
     """README.txt of a deck's LaTeX bundle (i18n key slides.beamer_readme)."""
-    return i18n.t('slides.beamer_readme', title=title, sec=sec, stem=stem,
+    text = i18n.t('slides.beamer_readme', title=title, sec=sec, stem=stem,
                   book=i18n.t('book.title'),
                   host=i18n.setting('site.hosts')[0])
+    if i18n.pdf_engine() == 'lualatex':
+        text = text.replace('XeLaTeX', 'LuaLaTeX').replace('xelatex ', 'lualatex ')
+    return text
 
 
 def build_pdf(qmd: Path, pdf: Path, bundle: Path = None, keep: Path = None,
@@ -350,6 +354,8 @@ def build_pdf(qmd: Path, pdf: Path, bundle: Path = None, keep: Path = None,
     title, sec = deck_meta(qmd)
     stem = qmd.stem
     env = dict(os.environ, OSFONTDIR=str(FONTS))
+    rtl_cfg = i18n.rtl_pdf()
+    engine = i18n.pdf_engine()
     with tempfile.TemporaryDirectory(prefix='d2l-beamer-') as tmp:
         work = Path(tmp)
         md, nframes = convert(qmd, work)
@@ -363,6 +369,9 @@ def build_pdf(qmd: Path, pdf: Path, bundle: Path = None, keep: Path = None,
             f'\\def\\dtlfooter{{{footer}}}\n'
             f'\\def\\dtlcover{{{cover}}}\n'
             '\\input{d2l-beamer}\n\\InputIfFileExists{sizes}{}{}\n'
+            # babel and the Arabic-script fonts of a right-to-left locale
+            # (LuaLaTeX; tools/rtl.py)
+            + (rtl.beamer_preamble(rtl.with_files(rtl_cfg)) if rtl_cfg else '')
             # xeCJK, its fonts and the emphasis style of the locale
             # (none for English).
             + i18n.latex_locale_preamble())
@@ -370,7 +379,7 @@ def build_pdf(qmd: Path, pdf: Path, bundle: Path = None, keep: Path = None,
         r = subprocess.run(
             [str(QUARTO), 'pandoc', 'deck.md', '-f', 'markdown', '-t', 'beamer',
              '-s', '-V', 'aspectratio=169', '-V', 'classoption=t',
-             '--pdf-engine=xelatex', '--lua-filter', str(LUA),
+             f'--pdf-engine={engine}', '--lua-filter', str(LUA),
              '-H', 'header.tex', '-o', tex_name],
             cwd=work, capture_output=True, text=True)
         if r.returncode:
@@ -394,14 +403,14 @@ def build_pdf(qmd: Path, pdf: Path, bundle: Path = None, keep: Path = None,
                         for k, v in size.items()) +
                 ''.join(f'\\expandafter\\def\\csname d2lim@{k}\\endcsname{{{v:.1f}}}\n'
                         for k, v in imgmax.items()))
-            r = subprocess.run(['xelatex', '-interaction=nonstopmode',
+            r = subprocess.run([engine, '-interaction=nonstopmode',
                                 '-halt-on-error', tex_name],
                                cwd=work, capture_output=True, text=True, env=env)
             logf = work / f'{stem}.log'
             if r.returncode:
                 log = logf.read_text(errors='replace') if logf.exists() else r.stdout
                 err = log[log.find('\n!'):][:1500] if '\n!' in log else log[-1500:]
-                raise RuntimeError(f'xelatex failed for {qmd}:\n{err}')
+                raise RuntimeError(f'{engine} failed for {qmd}:\n{err}')
             pos = read_positions(work / f'{stem}.aux')
             limit = pos['d2lfoot'] + 0.448 / 2.54 * 72.27 + 3
             changed = False
@@ -465,7 +474,8 @@ def build_pdf(qmd: Path, pdf: Path, bundle: Path = None, keep: Path = None,
 
 
 TOOLS = [Path(__file__).resolve(), THEME, LUA, LOGO,
-         Path(__file__).resolve().parent / 'slides_to_pptx.py']
+         Path(__file__).resolve().parent / 'slides_to_pptx.py',
+         Path(rtl.__file__).resolve()]
 
 
 def outputs_for(qmd: Path):

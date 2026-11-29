@@ -28,6 +28,7 @@ Other commands:
 
     python3 tools/i18n.py check FILE    validate a locale file against en.yml
     python3 tools/i18n.py show [KEY]    print the effective catalog (or one key)
+    python3 tools/i18n.py pdf-engine    xelatex, or lualatex for an Arabic-script locale
 
 See docs/build-guide.md §4.14 for the localized-build recipe.
 """
@@ -558,6 +559,23 @@ def latex_cjk_preamble() -> str:
     return '\n'.join(lines) + '\n'
 
 
+def rtl_pdf() -> dict | None:
+    """The LuaLaTeX/babel settings of a locale with fonts.pdf.arabic (or
+    _sans) set (tools/rtl.py), or None: XeLaTeX as for English."""
+    import rtl
+    try:
+        return rtl.config(catalog(), code())
+    except ValueError as e:
+        raise SystemExit(f'i18n: {e}')
+
+
+def pdf_engine() -> str:
+    """The TeX engine of the PDFs and Beamer decks: xelatex, or lualatex for
+    an Arabic-script locale."""
+    cfg = rtl_pdf()
+    return cfg['engine'] if cfg else 'xelatex'
+
+
 # ── Locale-file check ─────────────────────────────────────────────────────
 
 def check_file(path: Path) -> list:
@@ -590,6 +608,11 @@ def check_file(path: Path) -> list:
         problems.append("dir: must be 'ltr' or 'rtl'")
     if 'forum.mode' in over and over['forum.mode'] not in ('english', 'own'):
         problems.append("forum.mode: must be 'english' or 'own'")
+    import rtl
+    try:
+        rtl.config(dict(base, **over), over.get('code') or path.stem)
+    except ValueError as e:
+        problems.append(str(e))
     return problems
 
 
@@ -603,6 +626,8 @@ def main(argv=None):
     c.add_argument('file', type=Path)
     s = sub.add_parser('show', help='print the effective catalog')
     s.add_argument('key', nargs='?')
+    sub.add_parser('pdf-engine', help='print the TeX engine of the PDFs and '
+                   'Beamer decks (xelatex or lualatex)')
     args = ap.parse_args(argv)
 
     if args.cmd == 'render':
@@ -622,6 +647,8 @@ def main(argv=None):
         else:
             print(yaml.safe_dump(cat, allow_unicode=True, sort_keys=True,
                                  width=100))
+    elif args.cmd == 'pdf-engine':
+        print(pdf_engine())
 
 
 if __name__ == '__main__':

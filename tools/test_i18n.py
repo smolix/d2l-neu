@@ -228,5 +228,156 @@ class PseudoLocale(unittest.TestCase):
             self.assertTrue(re.search(r'mainfont: "SourceSerif4"', yml))
 
 
+ARABIC = """\
+lang: ar
+dir: rtl
+book.title: الغوص في التعلم العميق
+fonts.pdf.arabic: Noto Naskh Arabic
+fonts.pdf.arabic_sans: Noto Sans Arabic
+fonts.emphasis: bold
+quarto.crossref-fig-title: الشكل
+"""
+FONT_FILES = {'Noto Naskh Arabic': {'dir': '/f/', 'upright': 'Naskh-Regular.ttf',
+                                    'bold': 'Naskh-Bold.ttf'},
+              'Noto Sans Arabic': {'dir': '/f/', 'upright': 'Sans-Regular.ttf'}}
+LATIN = {'rm': ('SourceSerif4', ['Path=static/fonts/', 'Extension=.ttf',
+                                 'UprightFont=*-Regular', 'BoldFont=*-Bold']),
+         'sf': ('SourceSans3', ['Path=static/fonts/', 'Extension=.ttf',
+                                'UprightFont=*-Regular']),
+         'tt': ('Inconsolata', ['Path=static/fonts/', 'Extension=.ttf',
+                                'UprightFont=*-Regular', 'Scale=0.9'])}
+
+
+def arabic_file(tmp, extra=''):
+    p = Path(tmp) / 'ar.yml'
+    p.write_text(ARABIC + extra, encoding='utf-8')
+    return p
+
+
+class RightToLeft(unittest.TestCase):
+    """Arabic-script locales: LuaLaTeX with babel (tools/rtl.py)."""
+
+    def cfg(self):
+        import rtl
+        return dict(rtl.config({'dir': 'rtl', 'fonts.pdf.arabic': 'Noto Naskh Arabic',
+                                'fonts.pdf.arabic_sans': 'Noto Sans Arabic'}, 'ar'),
+                    files=FONT_FILES)
+
+    def test_engine(self):
+        with Env():
+            self.assertIsNone(i18n.rtl_pdf())
+            self.assertEqual(i18n.pdf_engine(), 'xelatex')
+        with tempfile.TemporaryDirectory() as tmp:
+            with Env(D2L_LANG='ja', D2L_LOCALE_FILE=str(pseudo_file(tmp))):
+                self.assertEqual(i18n.pdf_engine(), 'xelatex')
+            with Env(D2L_LANG='ar', D2L_LOCALE_FILE=str(arabic_file(tmp))):
+                self.assertEqual(i18n.rtl_pdf(),
+                                 {'engine': 'lualatex', 'babel': 'arabic',
+                                  'rm': 'Noto Naskh Arabic', 'sf': 'Noto Sans Arabic'})
+                self.assertEqual(i18n.pdf_engine(), 'lualatex')
+            r = subprocess.run([sys.executable, str(TOOLS / 'i18n.py'), 'pdf-engine'],
+                               env={**os.environ, 'D2L_LANG': 'ar',
+                                    'D2L_LOCALE_FILE': str(arabic_file(tmp))},
+                               capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), 'lualatex', r.stderr)
+
+    def test_broken_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for extra, lang in (('dir: ltr\n', 'ar'), ('fonts.pdf.cjk: Noto Serif CJK JP\n', 'ar'),
+                                ('', 'de'), ('fonts.pdf.arabic: ""\n', 'ar')):
+                p = Path(tmp) / f'{lang}.yml'
+                p.write_text(ARABIC + extra, encoding='utf-8')
+                with Env(D2L_LANG=lang, D2L_LOCALE_FILE=str(p)):
+                    with self.assertRaises(SystemExit, msg=extra):
+                        i18n.pdf_engine()
+                self.assertTrue(i18n.check_file(p), extra)
+            self.assertEqual(i18n.check_file(arabic_file(tmp)), [])
+
+    def test_book_preamble(self):
+        import rtl
+        tex = rtl.book_preamble(self.cfg(), LATIN)
+        for line in ('\\usepackage[bidi=basic,layout=tabular.lists.graphics.captions,'
+                     'provide=*]{babel}\n',
+                     '\\babelprovide[main,import,onchar=ids fonts]{arabic}\n',
+                     '\\babelfont{rm}[Path=static/fonts/,Extension=.ttf,UprightFont=*-Regular,'
+                     'BoldFont=*-Bold,RawFeature={fallback=d2lfb}]{SourceSerif4}\n',
+                     '\\babelfont[arabic]{rm}[Path=/f/,BoldFont=Naskh-Bold.ttf,'
+                     'Renderer=HarfBuzz,RawFeature={fallback=d2lfbrm}]{Naskh-Regular.ttf}\n',
+                     '\\setmathrm[Path=static/fonts/,Extension=.ttf,UprightFont=*-Regular,'
+                     'BoldFont=*-Bold]{SourceSerif4}\n',
+                     '\\AtBeginEnvironment{Shaded}{\\selectlanguage{english}}\n'):
+            self.assertIn(line, tex)
+        self.assertNotIn('XeTeX', tex)
+        # TeX reads \directlua's argument first: no comment, parameter or
+        # active characters, no control sequences; chains never empty
+        for tex in (tex, rtl.beamer_preamble(self.cfg())):
+            lua = tex[tex.index('\\directlua{') + len('\\directlua{'):]
+            lua = lua[:lua.index('\n}\n')]
+            for ch in '#%~\\':
+                self.assertNotIn(ch, lua)
+            self.assertIn("'lmsans10-regular.otf'", lua)
+
+    def test_beamer_preamble(self):
+        import rtl
+        tex = rtl.beamer_preamble(self.cfg())
+        self.assertIn('\\IfFileExists{/f/Naskh-Regular.ttf}%\n', tex)
+        self.assertIn('{\\babelfont[arabic]{rm}[Renderer=HarfBuzz,'
+                      'RawFeature={fallback=d2lfbrm}]{Noto Naskh Arabic}}\n', tex)
+        self.assertIn('\\AtBeginEnvironment{Output}{\\selectlanguage{english}}\n', tex)
+
+    def test_luatex_preamble(self):
+        import rtl
+        text = (REPO / 'static' / 'd2l-preamble.tex').read_text(encoding='utf-8')
+        out = rtl.luatex_preamble(text)
+        self.assertNotIn('XeTeX', out.replace('% (XeTeX font fallback', ''))
+        self.assertIn('\\usepackage{fvextra}', out)
+        with self.assertRaises(ValueError):
+            rtl.luatex_preamble('\\usepackage{fvextra}\n')
+
+    def test_pptx(self):
+        import rtl
+        x = ('<a:p><a:pPr lvl="0" /><a:r><a:t>سبب </a:t></a:r><a:r><a:t>inv(X)</a:t></a:r></a:p>'
+             '<a:p><a:pPr marL="0"><a:buNone /></a:pPr><a:r><a:t>X = 1</a:t></a:r></a:p>'
+             '<a:p><a:r><a:t>مثال</a:t></a:r></a:p>'
+             '<a:p><a:pPr algn="ctr"/><a:r><a:t>مثال</a:t></a:r></a:p>')
+        out = rtl.rtl_pptx_xml(x)
+        self.assertEqual(out, x.replace('<a:pPr lvl="0" />', '<a:pPr lvl="0" rtl="1" algn="r"/>')
+                         .replace('<a:p><a:r><a:t>مثال', '<a:p><a:pPr rtl="1" algn="r"/><a:r><a:t>مثال')
+                         .replace('<a:pPr algn="ctr"/>', '<a:pPr algn="ctr" rtl="1"/>'))
+        self.assertEqual(rtl.rtl_pptx_xml(out), out)
+
+    def test_gen_pdf(self):
+        import rtl
+        if not (rtl.resolve('Noto Naskh Arabic') and rtl.resolve('Noto Sans Arabic')):
+            self.skipTest('Noto Naskh/Sans Arabic not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, 'D2L_LANG': 'ar', 'D2L_LOCALE_FILE': str(arabic_file(tmp))}
+            code = ('import sys; from pathlib import Path; sys.path.insert(0, %r)\n'
+                    'import gen_pdf\n'
+                    'gen_pdf._write_quarto_yml(Path(%r), "pytorch", [])\n'
+                    % (str(TOOLS), tmp))
+            r = subprocess.run([sys.executable, '-c', code], env=env,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            yml = (Path(tmp) / '_quarto.yml').read_text(encoding='utf-8')
+            self.assertIn('    pdf-engine: lualatex\n', yml)
+            for gone in ('mainfont', 'sansfont', 'monofont', '    dir:', '    lang:',
+                         'static/d2l-preamble.tex'):
+                self.assertNotIn(gone, yml)
+            self.assertIn('    include-in-header:\n      - static/d2l-rtl-preamble.tex\n'
+                          '      - static/d2l-preamble-luatex.tex\n'
+                          '      - static/d2l-i18n-preamble.tex\n', yml)
+            self.assertIn('language:\n  crossref-fig-title: "الشكل"\n', yml)
+            static = Path(tmp) / 'static'
+            pre = (static / 'd2l-rtl-preamble.tex').read_text(encoding='utf-8')
+            self.assertIn('{SourceSerif4}\n', pre)
+            self.assertIn('\\babelfont[arabic]{rm}[Path=', pre)
+            self.assertIn('\\setlocalecaption{arabic}{figure}{الشكل}\n', pre)
+            self.assertIn('\\AddToHook{begindocument/end}{\\csname captionsarabic\\endcsname}\n',
+                          pre)
+            self.assertNotIn('\\XeTeXinterchartokenstate',
+                             (static / 'd2l-preamble-luatex.tex').read_text(encoding='utf-8'))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)

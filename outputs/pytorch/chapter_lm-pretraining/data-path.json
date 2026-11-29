@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:5f7d9b5d31200a5997b762a2d3a147548f1277c0845a17d9085ab9fe044dcfa9",
+    "d2l_lib_fingerprint": "sha256:1819d9349155a00ee43ade51ab47ee5a868830d8aad304876b58cbd59d57e040",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -106,7 +106,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-window-cuts-1.svg",
           "bytes": 29390,
-          "sha256": "sha256:a6143a81e7afefa9fc0c6733847357f9212cd033cf3091637c31888e08c3eccf"
+          "sha256": "sha256:be13b8b5dacc61b9e99d17acc3038027dda77384e45b2c7b6fcb64b92d5140f2"
         }
       ]
     },
@@ -183,7 +183,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-throughput-1.svg",
           "bytes": 31278,
-          "sha256": "sha256:d5c2cd123f8af1810b35f06407219ae32a54ca6bcacf886aea8d8fd01ab61eed"
+          "sha256": "sha256:1b5dd0e649bbc6f522e0bb6aad11fbb477bb7f64c29cdc17156e953dde04a4ab"
         }
       ]
     },
@@ -194,7 +194,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "stream: 2.4 ms per batch (64 × 1,024 tokens)\nt1 training step (NVIDIA GeForce RTX 4090): 379 ms; data wait 0.6% of a step\n"
+          "text": "stream: 1.6 ms per batch (64 × 1,024 tokens)\nt1 training step (NVIDIA GeForce RTX 4090): 379 ms; data wait 0.4% of a step\n"
         }
       ]
     },
@@ -223,7 +223,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-leak-1.svg",
           "bytes": 25254,
-          "sha256": "sha256:ebd36352d40d07ba0f02512dc2819fbe67c937e7088be0633553eb8e8659e390"
+          "sha256": "sha256:5d15d1a9b51a8e86b6b9962caa6d3ea065e44fb9fb5a67154f801bbbf7a6f988"
         }
       ]
     }

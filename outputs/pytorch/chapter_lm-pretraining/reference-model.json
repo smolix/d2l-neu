@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:0123d57f6f06bc062efa88675e9d4a4782fdcf27ee066ede51ae7766608f89ef",
+    "d2l_lib_fingerprint": "sha256:eecd7fc2f563f534aba68b1e83f670da647c6424c30816ee9dd99847ecf8f77c",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -181,7 +181,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-dashboard-1.svg",
           "bytes": 400305,
-          "sha256": "sha256:795cd08f8e5c13ddbcf5bdf33bcfa97dfca3fd3cd02126c05cb8213c7df96d8c"
+          "sha256": "sha256:f9ecaffdcc2d3c5a5bab1b00ecbd3b14c5a9e114c95a21eaffa05752d76da542"
         }
       ]
     },
@@ -242,7 +242,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-checkpoint-evals-1.svg",
           "bytes": 26773,
-          "sha256": "sha256:f6b1e7f415d68eb49c58cef1e7969677c5c2de71bd3a2c34a97095bc994afd67"
+          "sha256": "sha256:da093e616a1721888fd2313bd7f9e394f53a33004d2bff323a2c8647ffea9ff8"
         }
       ]
     },
@@ -281,7 +281,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-domains-1.svg",
           "bytes": 29367,
-          "sha256": "sha256:f88a46e57369c86c4658c81cfbcbc3355bdc84f13a4d154d22569f91ed6ef269"
+          "sha256": "sha256:8c282853def20b3d13528c35e89f4387a2eac79ac2eaf6d09784a1884fca08e8"
         }
       ]
     },
@@ -316,7 +316,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-ladder-1.svg",
           "bytes": 31854,
-          "sha256": "sha256:68595d979f3ec48135c066ef5f3536dfacdb34a4cfdd3167a23211d7508bce59"
+          "sha256": "sha256:cc2423d6a10a52d9e48b3719fcd0bf18a0cd9de8e5507b033345573cdf57d721"
         }
       ]
     },
@@ -432,7 +432,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-stable-lr-plot-1.svg",
           "bytes": 105319,
-          "sha256": "sha256:9815280b651e7e3bbc93aceb58af75bbe151229da66aa01add4e56b4ab837012"
+          "sha256": "sha256:172fce09a6351dba1be710cc607d0628fb61486aa3c51b8d69f34511851c7da7"
         }
       ]
     },
@@ -450,7 +450,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-who-moves-first-at-t1-1.svg",
           "bytes": 145606,
-          "sha256": "sha256:16d40f51859b850acb981de2eda2b6aa91ce3014cfe91611a0b787cfd9205523"
+          "sha256": "sha256:f9b689117e1bebb722ffd0a9a03d84e37bcf68157de06437ef3fd406eef3d8a9"
         }
       ]
     },
@@ -473,7 +473,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-the-largest-logit-and-model-size-2-1.svg",
           "bytes": 44485,
-          "sha256": "sha256:c6a11e6f91ae821821476df9c0841a611b3d65f7b81e9d77ab265c1addcfdb28"
+          "sha256": "sha256:1a2ab0cca6173d7b96e98e43dd2b87729892ccf1fae62b998e7773815505434b"
         }
       ]
     },
@@ -486,7 +486,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-ten-x-1.svg",
           "bytes": 67857,
-          "sha256": "sha256:9a812a557edbe098282a85747e08f4f8091f787ac57300cf0b680bc1d427b6c1"
+          "sha256": "sha256:26bb7f509a9e9b5c70818efcd625fe2a8b05ddf267ea71d627dca2abfb669ee7"
         }
       ]
     },
@@ -510,7 +510,7 @@
           "mime": "image/svg+xml",
           "asset": "reference-model/reference-model-spike-1.svg",
           "bytes": 67512,
-          "sha256": "sha256:fdec388214a55bf7e9e258810c44d61d6df95007421a9ea6bd0a0bbe6a7825b0"
+          "sha256": "sha256:d78cd84f9b40962d4211fc486ae31859dfbfc93d14de3ee98af5971d84cfbc0d"
         }
       ]
     },

@@ -237,11 +237,11 @@ bridge, two cards behind it; all four cards 98% of 2 x 36: the bridge
 binds, not DRAM). -->
 
 <!-- Placeholder (prose): fix pass F11 (claim M2, the question's answer):
-four cards do not reach four times one link: 71 GB/s h2d = 76% of 4 x one
+four cards do not reach four times one link: 70 GB/s h2d = 76% of 4 x one
 card (d2h 54). Two cards behind one host bridge reach 36 GB/s (77% of 2 x
 one card), two cards on two bridges 47 (100%), so each host bridge carries
-about 36 GB/s and four cards are 2 x 36; host DRAM (torch bench: triad 89,
-read 111 GB/s) is not the limit. The host bridge binds: state that as the
+about 36 GB/s and four cards are 2 x 36; host DRAM (torch bench, box-storage
+v3: triad 91, read 124 GB/s) is not the limit. The host bridge binds: state that as the
 measured outcome of the question the opening asks. -->
 
 <!-- Placeholder (prose): fix pass F5: host DRAM is measured by a torch
@@ -251,8 +251,9 @@ the compiled binary only. The binary (STREAM 5.10, OpenMP, 8 to 32
 threads, arrays 4x the caches) checked it, CPU only, on a quiet host
 (fix pass F12, 2026-11-27: load average below 1 at the start, no other
 job; the first, loaded run gave the same values): its Triad, about 90
-GB/s (89 at 16 threads, 91 at 8), matches the bench's 88-89 (the gate, a
-Triad above 1.2 x 88.5 = 106, did not fire), so
+GB/s (89 at 16 threads, 91 at 8), matches the bench's 88-89 of that store
+(the gate, a Triad above 1.2 x 88.5 = 106, did not fire) and the bound
+bench's 91 at 8 threads (box-storage v3, 2026-11-28), so
 the committed numbers stand; its Copy, about 120 GB/s, is higher because
 the copy loop becomes memcpy, whose non-temporal stores skip the
 write-allocate read. Both say the DIMMs move about 120 GB/s, near 60% of
@@ -264,7 +265,8 @@ prints the binary's numbers; they come from the committed 16-thread sample
 test_parse_stream, so quote only "about 90" and "about 120" and name the
 source in a sentence (a compiled STREAM run on this box). The datasheet
 line now prints "8 x DDR4-3200, read" and the triad's traffic with the
-write-allocate read, "with write-allocate 118 (58%)": 118 GB/s, not 119. -->
+write-allocate read, "with write-allocate 121 (59%)" (box-storage v3): quote the
+printed 121, never a value recomputed from the rounded triad. -->
 
 ```{.python .input #memory-tiers-four-cards}
 %%tab pytorch
@@ -335,7 +337,8 @@ compared (fix pass F5, next placeholder): its "not compared" clause and
 The node's DRAM, CXL, LPDDR5X and the hard disk have no point here. -->
 
 <!-- Placeholder (prose): fix pass F5 (claim M8): the comparison gains the
-host-DRAM row, the torch bench's read against 8 x 25.6 = 204.8 GB/s (0.54),
+host-DRAM row, the torch bench's read against 8 x 25.6 = 204.8 GB/s (0.60,
+bound threads, box-storage v3; 0.54 unbound),
 labelled "read (torch bench)"; its note "DDR4-3200, read" says the DIMM
 speed was read, the configured speed (with sudo -n dmidecode -t memory, fix run 2: 3200 MT/s on all eight
 channels, one dual-rank RDIMM each; author ruling 2026-11-28 drops
@@ -451,8 +454,10 @@ that. The overlap window is the whole step, and the step time is predicted
 by max(t_compute, t_link, t_cpu). The toy does not train at P_eff: the
 prediction uses its own rate (the compute-only arm, about half of P_eff),
 the link alone, and the CPU update's time during the offloaded steps (the
-worker times it; it runs 30-50% slower there than alone, which points to
-contention with the DMA and the thread feeding the GPU: not yet measured),
+worker times it; box-storage v3: 0.38 s there against 0.33 s alone, about
+15% slower, with the update's threads bound one per core and the thread
+feeding the GPU on a core of its own; unbound, v2, the update ran 30-50%
+slower and the step at 1,024 tokens varied 0.35-0.47 s between runs),
 so T_link and T_cpu of the previous cell are what the GPU could reach, not
 this run's. Measured at 1,024 to 131,072 tokens: offloaded with the
 optimizer on 8 threads and on 32, compute only, and the link and the CPU

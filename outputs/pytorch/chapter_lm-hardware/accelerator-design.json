@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:00c0dfbea58d5dfa096f7c796c1f778e44ea165292ea23ad03835ec08800db13",
+    "d2l_lib_fingerprint": "sha256:f523e938f9338d6df269e45a85bfa58758139a90f66c4e98852bdfa7a96aba81",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -23,12 +23,12 @@
       "outputs": []
     },
     "accelerator-design-chip-specs": {
-      "code_fingerprint": "sha256:1f35f2764cf7b3c518e0be48710900f0acd19e546fabdcc61da8ccb54ee8e5dc",
+      "code_fingerprint": "sha256:5d96e053b64f41c49a475a50eb0ea93f0c2cc8e58593948f6c5ed78bfccef36c",
       "kind": "text",
       "outputs": []
     },
     "accelerator-design-three-chips": {
-      "code_fingerprint": "sha256:03f6343d659eb1c1e154db2e98e8217568e748d059ff7c92755e37930eb9704a",
+      "code_fingerprint": "sha256:671752aaf731ba464be1798e12367d0005c2ccd364f6a79cc8c2f25478d4ec18",
       "kind": "text",
       "outputs": [
         {
@@ -39,7 +39,7 @@
       ]
     },
     "accelerator-design-hbm-stack": {
-      "code_fingerprint": "sha256:2074601edae3146a31a9150236eb2863b6fc13b624b20b54c22af30e04b137f7",
+      "code_fingerprint": "sha256:bebd1f72c32f8ddfc793e3fa5e93465b9d155b020e7b6ac3672e665c638e2a8d",
       "kind": "text",
       "outputs": [
         {
@@ -50,12 +50,12 @@
       ]
     },
     "accelerator-design-derive-ratios": {
-      "code_fingerprint": "sha256:945d47c86cdc0f4434921eee3409518067c2219721ab5870e7e76c402b468d30",
+      "code_fingerprint": "sha256:50ae7c4ffea28b27f643cb8f8fb9d95fb04f50cb6ef01ed3adfee63b5199b77c",
       "kind": "text",
       "outputs": []
     },
     "accelerator-design-ratios-plane": {
-      "code_fingerprint": "sha256:78081b463cab201cbccea22172ade41ec3ea33d312e3053f80f57aa72f1131dd",
+      "code_fingerprint": "sha256:4f126f4bb3117c420a26a31a6916d7b35a8bc013336e8575dd4293ed0f799e13",
       "kind": "asset",
       "outputs": [
         {
@@ -68,12 +68,12 @@
       ]
     },
     "accelerator-design-sweep-floor-def": {
-      "code_fingerprint": "sha256:5e2c25478c581e8c6f8feecc98c9c49cb1f479e03dbc4a2a27194ebda72b69bd",
+      "code_fingerprint": "sha256:0384b8e2670b26912f83d17fe43e4e74a94305efdb414253a098713ead8889b5",
       "kind": "text",
       "outputs": []
     },
     "accelerator-design-sweep-floor": {
-      "code_fingerprint": "sha256:0138ea987760874b45c31c42631fed97698cffba4eedf7ef5fcb0d4511a342e7",
+      "code_fingerprint": "sha256:347be211e71514f683b2d1498183f145984ce3b91ec870f22e18f16fffcd3c90",
       "kind": "text",
       "outputs": [
         {
@@ -84,12 +84,12 @@
       ]
     },
     "accelerator-design-sram-chips-def": {
-      "code_fingerprint": "sha256:a3ae63bd535ed2acc17a1c878b19c0e87929548481fbf2fbc7b5d8fd4b0a7b34",
+      "code_fingerprint": "sha256:9cff5b33e573c3ae630f192e78dcdc39a02d4860bf0e416072eb6525622c0149",
       "kind": "text",
       "outputs": []
     },
     "accelerator-design-sram-chips": {
-      "code_fingerprint": "sha256:365023e4601149e0f201e5218989f46ee9817b7fb8d61801eda92737e0343f64",
+      "code_fingerprint": "sha256:546caa60ba621a705ab0bbf7d90721bf20eee484545c2205b5910ff800fd9b0b",
       "kind": "text",
       "outputs": [
         {
@@ -100,7 +100,7 @@
       ]
     },
     "accelerator-design-fingerprint": {
-      "code_fingerprint": "sha256:1b77dd90e84f6f1061d83f1aabb723c4643612d52cb038c50af4c94a29aa5eac",
+      "code_fingerprint": "sha256:8d43a20780a952cc46963742f3aaed6bde248715891d92806949737d7d7c9a16",
       "kind": "text",
       "outputs": [
         {
@@ -111,12 +111,12 @@
       ]
     },
     "accelerator-design-copy-bench": {
-      "code_fingerprint": "sha256:128d397e165fe76900f935e970bb20127e0567c806d9dcf78503deb15bf2d024",
+      "code_fingerprint": "sha256:ef046aaf46f8d32531d9dedaf2970b4d33a0ce9c26c79a101f998acfd5785092",
       "kind": "text",
       "outputs": []
     },
     "accelerator-design-ladder": {
-      "code_fingerprint": "sha256:e3ee920d02c0876fdbaf14dd4512d31cc91b2421f2da1cefc702950370ea3551",
+      "code_fingerprint": "sha256:1f21f25ae1b910c7d7dab52e92ee8f046a45e0008a06973be60973fb5cb3c539",
       "kind": "mixed",
       "outputs": [
         {
@@ -134,22 +134,17 @@
           "mime": "image/svg+xml",
           "asset": "accelerator-design/accelerator-design-ladder-1.svg",
           "bytes": 38354,
-          "sha256": "sha256:f3aa8903ffe39ae059ccb2ad1eef5724576897c137487dc6082e95960e7ef97c"
+          "sha256": "sha256:9a57ba65b91e1416adff229cff06d2a09a81efe314a9220a0f122905bc4e65d3"
         }
       ]
     },
-    "accelerator-design-fp8-scale": {
-      "code_fingerprint": "sha256:ec17337d3e23ded81137f1afdbfe33b067d0544aa4c99664a8590e1173a1613b",
-      "kind": "text",
-      "outputs": []
-    },
     "accelerator-design-matmul-bench": {
-      "code_fingerprint": "sha256:bad1e84bb1949e3d11650c9fb2f8100b2c4f8d95259b833bce5725c8985fbb07",
+      "code_fingerprint": "sha256:576d8507772c1b3b52e274b5d9dc0011f7d54c8d0eafc3d5765b65a1b4a84660",
       "kind": "text",
       "outputs": []
     },
     "accelerator-design-dtype-ladder": {
-      "code_fingerprint": "sha256:cb80f47a4ae4997e0ab4391ed88fa3052f17d6511dfa97c8117b14b47f17c2e5",
+      "code_fingerprint": "sha256:ac9696405a3bf82bf62a751f5564f104c2cc85b1595e8a22785763972c75f1c9",
       "kind": "text",
       "outputs": [
         {
@@ -164,8 +159,19 @@
         }
       ]
     },
+    "accelerator-design-the-format-ladder-1": {
+      "code_fingerprint": "sha256:f7eff5fef807217b8b1bcc9f4e0c1f429897471f2496895b87f69c6b663d2d7a",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "RTX 4090 (sm_89): no FP4 tensor cores, no 4-bit rate to measure\nNVFP4, MXFP4: simulated here; timed natively on sm_100 / sm_120\n"
+        }
+      ]
+    },
     "accelerator-design-smem-latency": {
-      "code_fingerprint": "sha256:00a28445bbf20c01bdad62e002faa95a89aa1a20fe7f84ffb27ce0b4bd3b7a96",
+      "code_fingerprint": "sha256:15aa302238e3f8ff41a8c1246ac304a82eac6f6f3692091ff77626198135dbb1",
       "kind": "mixed",
       "outputs": [
         {
@@ -181,19 +187,19 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (latency) on RTX 4090: 3 points, largest difference 10%; differs: 2\n  MiB 110 vs 98 ns\n"
+          "text": "live check (latency) on RTX 4090: 3 points, largest difference 3%\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "accelerator-design/accelerator-design-smem-latency-1.svg",
           "bytes": 32505,
-          "sha256": "sha256:dab1525926b5b9a8d3dec5036452ccf9508c5afc77d621417cd2126247c1197a"
+          "sha256": "sha256:4a42c13540c6a41dc7cbc74604e88c126bda5d62ac25cd6811e75f9861b742a5"
         }
       ]
     },
     "accelerator-design-datasheet-vs-measured": {
-      "code_fingerprint": "sha256:65a3eb7f7c983776c289171802d768fa715eb1e56bcd840e62bcfb4ba2980aa5",
+      "code_fingerprint": "sha256:bb1b47d14f908561dbb37fdd57f9e634d14804ffaa8a577ef589c12005e22f33",
       "kind": "text",
       "outputs": [
         {
@@ -204,7 +210,7 @@
       ]
     },
     "accelerator-design-a100-twin": {
-      "code_fingerprint": "sha256:2f7c5004960d639b0a8ae3f9ce53182d8a6476224334f3b0705a9f3b54fdbad1",
+      "code_fingerprint": "sha256:3896cbe907194aed274e058bd57899a90ac32f01d34a9d373c85a5833ded2446",
       "kind": "text",
       "outputs": [
         {

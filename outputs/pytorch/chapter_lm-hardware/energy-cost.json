@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:c8d24c0b2bb3c75c5f2f121a15fa3a339ae8ce17c112c331bfeb5b08ba9a4780",
+    "d2l_lib_fingerprint": "sha256:3f9c8839450d4b15d71d7689b63ea8eba715e4b07128fd19f1d78ca9f493cc13",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -34,7 +34,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (matrix product, 3 s) on RTX 4090: 2 points, largest difference 3%\n"
+          "text": "live check (matrix product, 3 s) on RTX 4090: 2 points, largest difference 4%\n"
         }
       ]
     },
@@ -57,7 +57,7 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-dvfs-1.svg",
           "bytes": 51750,
-          "sha256": "sha256:1ddd02a48057029b00afd31765115b9dc71bcf58b95096804d2c7505293a293c"
+          "sha256": "sha256:acb8df27f648fe4b6c9c3d62e28078b3b861fd458ca94f99827d98b36002fc20"
         }
       ]
     },
@@ -112,7 +112,7 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-decode-energy-1.svg",
           "bytes": 42477,
-          "sha256": "sha256:09cb0bc50af84f377647e9da88e48874a784d394848b09def919b03065b88785"
+          "sha256": "sha256:6d0e82e17335678a1ce5c8b5cbe546736711ccdcbc99726ac0fd0a27bc52bbcc"
         }
       ]
     },
@@ -200,7 +200,7 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-owned-rented-1.svg",
           "bytes": 46460,
-          "sha256": "sha256:b0faf2391a2434f4fd686717bb2a6e0a3ee52afc20af0d02e9be98003515284f"
+          "sha256": "sha256:2c38d0cc2ec80d7a485fd28fef82ae6796a6dbd2926608499417cca19946636d"
         }
       ]
     },

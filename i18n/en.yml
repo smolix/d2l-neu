@@ -37,6 +37,12 @@ fonts.pdf.mono: Inconsolata
 fonts.pdf.cjk: null
 fonts.pdf.cjk_sans: null
 fonts.pdf.cjk_mono: null
+# Arabic-script fonts (system fonts, fc-list): set for a right-to-left locale
+# (ar, fa, ur); its PDFs and Beamer decks then build with LuaLaTeX and babel
+# (tools/rtl.py). fonts.pdf.arabic sets the body text, fonts.pdf.arabic_sans
+# headings, decks and code comments; either one alone serves for both.
+fonts.pdf.arabic: null
+fonts.pdf.arabic_sans: null
 # How *…* (emphasis) is set in the HTML book, the PDFs and the Beamer decks:
 # italic, or bold for scripts whose fonts have no italic (Japanese).
 fonts.emphasis: italic

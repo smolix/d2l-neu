@@ -22,6 +22,8 @@ fw="$1"
 [ -n "$fw" ] || { echo "usage: build_one_pdf.sh <framework>" >&2; exit 2; }
 root="$(pwd)"
 quarto="${QUARTO:-$root/.venv-build/bin/quarto}"
+# xelatex, or lualatex for an Arabic-script locale (fonts.pdf.arabic; tools/rtl.py)
+engine="$(python3 tools/i18n.py pdf-engine)" || exit 1
 
 # Inject from the committed store (outputs/), falling back to _notebooks/ —
 # the same guard as the HTML recipe. Testing only for _notebooks/ skipped the
@@ -74,9 +76,9 @@ python3 tools/fix_latex.py "_pdf/$fw/Dive-into-Deep-Learning.tex"
 # check below proves THIS run produced one (a stale file must not stand in).
 rm -f "_pdf/$fw/_pdf/Dive-into-Deep-Learning-$fw.pdf"
 cd "_pdf/$fw"
-xelatex -interaction=nonstopmode Dive-into-Deep-Learning.tex > /dev/null 2>&1
-xelatex -interaction=nonstopmode Dive-into-Deep-Learning.tex > /dev/null 2>&1
-xelatex -interaction=nonstopmode Dive-into-Deep-Learning.tex > /dev/null 2>&1
+"$engine" -interaction=nonstopmode Dive-into-Deep-Learning.tex > /dev/null 2>&1
+"$engine" -interaction=nonstopmode Dive-into-Deep-Learning.tex > /dev/null 2>&1
+"$engine" -interaction=nonstopmode Dive-into-Deep-Learning.tex > /dev/null 2>&1
 cd "$root"
 
 # Publish the fix_latex-patched PDF (hierarchical chapter/section numbering) —
@@ -86,7 +88,7 @@ if [ -f "_pdf/$fw/Dive-into-Deep-Learning.pdf" ]; then
 	mv -f "_pdf/$fw/Dive-into-Deep-Learning.pdf" "_pdf/$fw/_pdf/Dive-into-Deep-Learning-$fw.pdf"
 fi
 if [ ! -f "_pdf/$fw/_pdf/Dive-into-Deep-Learning-$fw.pdf" ]; then
-	echo "ERROR: xelatex produced no PDF for $fw — see _pdf/$fw/Dive-into-Deep-Learning.log" >&2
+	echo "ERROR: $engine produced no PDF for $fw — see _pdf/$fw/Dive-into-Deep-Learning.log" >&2
 	exit 1
 fi
 mkdir -p _book/pdf

@@ -33,6 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import i18n  # noqa: E402
 import pptx_fit  # noqa: E402
+import rtl  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -233,7 +234,8 @@ def convert(qmd: Path, work: Path) -> str:
 LOGO = REPO / 'static/logo-with-text.png'
 QUARTO = REPO / '.venv-build/bin/quarto'
 # A deck is rebuilt when its .qmd or any of these is newer than the .pptx.
-TOOLS = [Path(__file__).resolve(), Path(pptx_fit.__file__).resolve(), LOGO]
+TOOLS = [Path(__file__).resolve(), Path(pptx_fit.__file__).resolve(),
+         Path(rtl.__file__).resolve(), LOGO]
 
 
 def deck_meta(qmd: Path):
@@ -283,6 +285,9 @@ def build_pptx(qmd: Path, pptx: Path, reference_doc: Path = None,
         if r.returncode:
             raise RuntimeError(f'pandoc failed for {qmd}:\n{r.stderr}')
         report = pptx_fit.fit(tmp_out, logo=LOGO)
+        if i18n.setting('dir') == 'rtl':
+            # pandoc's pptx writer sets every paragraph left to right
+            rtl.rtl_pptx(tmp_out)
         pptx.parent.mkdir(parents=True, exist_ok=True)
         pptx.write_bytes(tmp_out.read_bytes())
     if verbose:

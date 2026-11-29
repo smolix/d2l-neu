@@ -5,7 +5,8 @@ The per-part PDFs are cut out of the finished full-book LaTeX, so they share
 every byte of its content with the full PDF and need no second pipeline:
 
   1. `make pdf-<fw>` renders the full book: gen_pdf.py -> quarto --to latex ->
-     fix_latex.py -> XeLaTeX x3. That leaves, in _pdf/<fw>/,
+     fix_latex.py -> XeLaTeX x3 (LuaLaTeX for an Arabic-script locale,
+     i18n.pdf_engine()). That leaves, in _pdf/<fw>/,
      `Dive-into-Deep-Learning.tex` (with a `%D2L-SRC <file.md>` marker before
      each source file's top-level heading, put there by fix_latex.py) and
      `Dive-into-Deep-Learning.aux` (every label's final number).
@@ -284,12 +285,12 @@ def build_part(slug, fw, pdf_dir, out_dir, book_tex, full_labels):
         if f.suffix in ('.pdf', '.aux', '.toc', '.out', '.log'):
             f.unlink()
     for _ in range(3):
-        subprocess.run(['xelatex', '-interaction=nonstopmode',
+        subprocess.run([i18n.pdf_engine(), '-interaction=nonstopmode',
                         f'-jobname={job}', f'{job}.tex'], cwd=pdf_dir,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pdf = pdf_dir / f'{job}.pdf'
     if not pdf.exists():
-        sys.exit(f'ERROR [{slug}]: xelatex produced no PDF; see '
+        sys.exit(f'ERROR [{slug}]: {i18n.pdf_engine()} produced no PDF; see '
                  f'{pdf_dir / (job + ".log")}')
     out = out_dir / f'{BOOK}-{slug}-{fw}.pdf'
     shutil.move(pdf, out)

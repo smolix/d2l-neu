@@ -1933,6 +1933,102 @@ cell output wrap via fvextra either way (§6.6). The `pdf:` block in the HTML
 `_quarto.yml` is not used by any build (the PDFs render from `gen_pdf.py`'s
 generated project) and still says A4.
 
+### 6.6c Right-to-left PDFs and decks: LuaLaTeX with babel (Arabic script)
+
+XeLaTeX with fontspec cannot set Arabic: it has one font per family and no
+per-script switch inside a paragraph, so the Latin terms, code and math of an
+Arabic paragraph come out in the wrong font or as missing glyphs, and pandoc's
+`dir: rtl` does nothing useful under it. A locale written in Arabic script
+(ar, fa, ur) therefore builds its PDFs, part PDFs and Beamer decks with
+**LuaLaTeX and babel**. It opts in with two catalog settings (system fonts;
+`fc-list` must find them):
+
+```yaml
+dir: rtl
+fonts.pdf.arabic: "Noto Naskh Arabic"       # body text
+fonts.pdf.arabic_sans: "Noto Sans Arabic"   # headings, Beamer decks, code comments
+```
+
+Either key set makes `i18n.pdf_engine()` (`python3 tools/i18n.py pdf-engine`)
+answer `lualatex`; unset (English and every other language) it answers
+`xelatex` and nothing below happens, so their generated `_quarto.yml`,
+preambles and decks stay byte for byte as before. `i18n.rtl_pdf()` validates
+the settings: the language needs a babel name in `tools/rtl.py` (`BABEL`),
+`dir: rtl`, and no `fonts.pdf.cjk` (xeCJK needs XeLaTeX); `tools/i18n.py
+check` reports the same problems. The build host needs `texlive-luatex` and
+the fonts (`fonts-noto-core`); `make pdf-preflight` checks the engine.
+
+What changes for such a locale (the code is in `tools/rtl.py`):
+
+- **`gen_pdf.py`** writes `pdf-engine: lualatex`, no `mainfont`/`sansfont`/
+  `monofont` lines and no `lang`/`dir` (pandoc would load bidi or a second
+  babel), Quarto's `language:` block from the locale's `quarto.*` keys (so
+  figure and table captions read "الشكل 2.2"), and two generated headers in
+  place of `static/d2l-preamble.tex`: `static/d2l-rtl-preamble.tex`
+  (`rtl.book_preamble`) and `static/d2l-preamble-luatex.tex`
+  (`rtl.luatex_preamble`: `d2l-preamble.tex` without its XeTeX-only font
+  fallback block, from `% Characters the book's fonts lack.` through
+  `\XeTeXinterchartokenstate=1`; it fails if that block moves).
+- **`build_one_pdf.sh`** and **`build_part_pdfs.py`** compile with the engine.
+- **`slides_to_beamer.py`** appends `rtl.beamer_preamble` to the deck header,
+  compiles with the engine, and the bundle README names LuaLaTeX.
+- **`slides_to_pptx.py`** (for any `dir: rtl` locale) sets `rtl="1"` and right
+  alignment on every paragraph with a right-to-left letter (`rtl.rtl_pptx`);
+  pandoc's pptx writer leaves them left to right.
+
+The preamble, and why each part is there (each fixes a failure seen in the
+Arabic test renders, 2026-11):
+
+- `babel` with `bidi=basic,layout=tabular.lists.graphics.captions`, the
+  language as main (`onchar=ids fonts`) and English for Latin runs
+  (`hyphenrules=nohyphenation`: a hyphen in a right-to-left line lands on the
+  wrong side of the word). The book's Latin fonts become `\babelfont`s, and
+  `\setmathrm`/`sf`/`tt` keep them for `\mathrm` and friends (unicode-math
+  otherwise takes the Arabic text font).
+- The Arabic fonts use `Renderer=HarfBuzz`: luaotfload's node mode with
+  babel's onchar switching and unicode-math ends some paragraphs with a node
+  list LuaTeX's line breaker rejects (`invalid list tail`).
+- They are loaded **by file** (`rtl.resolve` asks `fc-list` at generation
+  time): the Beamer build sets `OSFONTDIR=static/fonts`, and luaotfload then
+  rebuilds its name database without the system fonts and finds no
+  "Noto Naskh Arabic". The Beamer bundle falls back to the name when the file
+  is not where it was (`\IfFileExists`).
+- luaotfload fallback chains (`\directlua`, fonts found with kpathsea) take
+  over from the XeTeX inter-character classes: DejaVu Sans, Noto Sans Math,
+  Noto Sans SC and Devanagari subsets from `static/fonts/`, after the Latin
+  text font for the Arabic families (Naskh lacks `•` and Greek), with Latin
+  Modern Sans last so a chain is never empty.
+- babel's per-character font mapping runs in math mode too, where fvextra's
+  line-break arrow sets its font and LaTeX refuses `\sffamily`; `\bbl@mapdir`
+  is wrapped in `\ifmmode`.
+- Code blocks, cell output, `\texttt` and the bibliography are set as English
+  left-to-right text (`\AtBeginEnvironment`), the bibliography with italic
+  `\emph` even under `fonts.emphasis: bold`. So are URLs (`\UrlFont`):
+  url.sty sets them in math mode, where the Arabic font has no Latin letters
+  and luaotfload's fallbacks do not apply.
+- Caption names come from babel's language file (`\setlocalecaption`), with
+  the locale's Quarto words (`quarto.crossref-fig-title`, `-tbl-title`,
+  `-ch-prefix`, `-apx-prefix`, `section-title-references`,
+  `toc-title-document`) in place of babel's. Quarto's own `\figurename` and
+  `\contentsname` do not hold: babel sets its names again whenever a code
+  block's `\selectlanguage{english}` ends, so figures after the first code
+  block were captioned "شكل" instead of "الشكل", and the running heads read
+  "باب 9" while the text says "الفصل 9". The babel names are applied once
+  more at the end of `\begin{document}`, after Quarto's English defaults.
+
+Test renders (2026-11-29; Arabic at en-2026.11.27 through d2l-localization's
+build-time copy of this code; LuaHBTeX 1.17, babel 24.1). The full PyTorch
+book (2,753 pages with the chapters translated so far) and the Basics,
+Advanced and Mathematics part PDFs each compile in three LuaLaTeX passes of
+about 10 minutes for the book. The log's only `Missing character`s are the
+ones the English XeLaTeX build has too: 🚀 and ױ in Inconsolata, ȩ in Source
+Serif. An Arabic Beamer deck (linear regression, 19 frames) fits with no
+overflow and no missing glyphs. Its LaTeX bundle compiles standalone with
+`lualatex`, falling back to TeX Live's Source Sans Pro. The deck's fitted
+sizes are about one step smaller than the English deck's, because the Arabic
+sans is scaled to the Latin x-height. Tests: `RightToLeft` in
+`tools/test_i18n.py`.
+
 ### 6.7 Resource-aware scheduling (GPU / CPU / RAM autodetect)
 
 `tools/detect_resources.py` determines host resources at the start of every

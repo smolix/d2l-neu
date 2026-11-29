@@ -84,6 +84,8 @@ book:
             href: https://vi.d2l.ai
           - text: "tr · Türkçe"
             href: https://tr.d2l.ai
+          - text: "ar · العربية"
+            href: https://ar.d2l.ai
           - text: "zh · 中文"
             href: https://zh.d2l.ai
           - text: "ja · 日本語"

@@ -342,6 +342,10 @@ class RightToLeft(unittest.TestCase):
                             '.sidebar-item-toggle[aria-expanded=false] .bi-chevron-right',
                             '[dir=rtl] .breadcrumb-item + .breadcrumb-item::before'):
                     self.assertIn(sel, head)
+                # code stays left to right, in the pages and the decks
+                self.assertIn('[dir=rtl] div.sourceCode, [dir=rtl] pre, [dir=rtl] .cell-output '
+                              '{ direction: ltr; text-align: left; }', head)
+                self.assertIn('[dir=rtl] .reveal pre { direction: ltr;', i18n.RTL_DECK_CSS)
                 # the desktop logo box moves to the right edge
                 self.assertIn('[dir=rtl] body.nav-sidebar #quarto-sidebar .sidebar-header '
                               '{ left: auto !important; right: 0 !important;', head)

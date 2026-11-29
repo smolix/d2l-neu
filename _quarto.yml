@@ -71,29 +71,29 @@ book:
       - icon: translate
         aria-label: Language
         menu:
-          # English first, then each group sorted by the name it shows, as
-          # d2l-localization's `l10n menu` sorts languages.json: Latin-script
-          # names first, then the other scripts.
+          # English first, then each group alphabetically by the language
+          # code every entry shows first, as d2l-localization's `l10n menu`
+          # sorts languages.json.
           - text: "en · English"
             href: /
-          - text: "de · Deutsch"
-            href: https://de.d2l.ai
-          - text: "pt · Português"
-            href: https://pt.d2l.ai
-          - text: "vi · Tiếng Việt"
-            href: https://vi.d2l.ai
-          - text: "tr · Türkçe"
-            href: https://tr.d2l.ai
-          - text: "uk · Українська"
-            href: https://uk.d2l.ai
           - text: "ar · العربية"
             href: https://ar.d2l.ai
-          - text: "zh · 中文"
-            href: https://zh.d2l.ai
+          - text: "de · Deutsch"
+            href: https://de.d2l.ai
           - text: "ja · 日本語"
             href: https://ja.d2l.ai
           - text: "ko · 한국어"
             href: https://ko.d2l.ai
+          - text: "pt · Português"
+            href: https://pt.d2l.ai
+          - text: "tr · Türkçe"
+            href: https://tr.d2l.ai
+          - text: "uk · Українська"
+            href: https://uk.d2l.ai
+          - text: "vi · Tiếng Việt"
+            href: https://vi.d2l.ai
+          - text: "zh · 中文"
+            href: https://zh.d2l.ai
           # Earlier editions, after every current language, in the same order.
           - text: "---"
           - text: "en · English (old)"

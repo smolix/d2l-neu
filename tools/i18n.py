@@ -317,6 +317,14 @@ RTL_HTML_CSS = (
     # over the 280px sidebar column at the left edge and the navbar starts at
     # its right edge. Quarto moves the sidebar to the right, so the logo moves
     # with it, the navbar ends at its left edge, and search sits at the far end.
+    # Code stays left to right: code blocks, cell outputs and inline code
+    # inherited dir=rtl, which right-aligned every line, put the copy button
+    # over the code, and moved a line's trailing punctuation (":", ")") to
+    # its other end. Inline code is isolated so its parentheses keep their
+    # direction inside Arabic text.
+    '[dir=rtl] div.sourceCode, [dir=rtl] pre, [dir=rtl] .cell-output '
+    '{ direction: ltr; text-align: left; }\n'
+    '[dir=rtl] code { direction: ltr; unicode-bidi: isolate; }\n'
     '@media (min-width: 992px) { '
     '[dir=rtl] body.nav-sidebar #quarto-header { left: 0 !important; right: 280px !important; } '
     '[dir=rtl] body.nav-sidebar #quarto-sidebar .sidebar-header { left: auto !important; '
@@ -325,9 +333,12 @@ RTL_HTML_CSS = (
     '{ margin-left: 0; margin-right: auto; } }')
 
 # The reveal.js decks of a `dir: rtl` locale: the progress bar fills from the
-# right. (reveal's own `rtl` mode would also do that, but it sets the slides
-# in `font-family: sans-serif` and makes the left arrow key go forward.)
-RTL_DECK_CSS = '[dir=rtl] .reveal .progress span { transform-origin: 100% 0; }'
+# right, and code stays left to right as on the pages. (reveal's own `rtl`
+# mode would also flip the bar, but it sets the slides in
+# `font-family: sans-serif` and makes the left arrow key go forward.)
+RTL_DECK_CSS = ('[dir=rtl] .reveal .progress span { transform-origin: 100% 0; } '
+                '[dir=rtl] .reveal pre { direction: ltr; text-align: left; } '
+                '[dir=rtl] .reveal code { direction: ltr; unicode-bidi: isolate; }')
 
 
 def _head_extras() -> str:

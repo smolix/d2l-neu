@@ -95,6 +95,10 @@ def prefetch(d2l):
 
 
 def child(d2l, name):
+    # SIGTERM/SIGHUP (forwarded by the parent) raise SystemExit: finally
+    # blocks run, and subprocess.run kills a bound grandchild on its way out
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda n, f: sys.exit(128 + n))
     driver, kwargs = d2l.HW_JOBS[name]
     kw = kwargs()
     if os.environ.get('D2L_HW_CONFIG'):

@@ -38233,7 +38233,9 @@ def _bound_call(fn, *args, threads=8, gpu=False):
     root = os.path.dirname(os.path.dirname(os.path.abspath(d2l.__file__)))
     env['PYTHONPATH'] = os.pathsep.join(
         [root] + [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p])
-    code = ('import json, sys\nfrom d2l import torch as d2l\n'
+    code = ('import json, os, sys\n'  # the mask before libgomp pins this
+            'os.environ["D2L_BOUND_MASK"] = ",".join(map(str, sorted('
+            'os.sched_getaffinity(0))))\nfrom d2l import torch as d2l\n'
             f'r = d2l.{fn}(*json.loads(sys.argv[1]))\n'
             'print("\\n" + json.dumps(r))')
     out = subprocess.run([sys.executable, '-c', code, json.dumps(args)],
@@ -38244,16 +38246,39 @@ def _bound_call(fn, *args, threads=8, gpu=False):
         raise RuntimeError(f'bound {fn} failed: {tail[0]}')
     return json.loads(out.stdout.strip().splitlines()[-1])
 
-def _too_few_cpus(k):
-    """None if this process may run k threads one per CPU, else the live
-    line saying why not (a notebook kernel the scheduler pinned to fewer
-    CPUs cannot repeat a committed run of k bound threads).
+def _mask_cores(cpus):
+    """The CPUs of `cpus` grouped by physical core (SMT siblings
+    together), in order of their first CPU: OpenMP's places for
+    OMP_PLACES=cores under that mask.
 
     Defined in :numref:`sec_lm_memory_tiers`"""
-    n = len(os.sched_getaffinity(0))
+    cpus, cores = set(cpus), []
+    for c in sorted(cpus):
+        try:
+            with open(f'/sys/devices/system/cpu/cpu{c}/topology/'
+                      'thread_siblings_list') as f:
+                text = f.read().strip()
+        except OSError:
+            text = str(c)
+        sib = set()
+        for part in text.split(','):
+            lo, _, hi = part.partition('-')
+            sib.update(range(int(lo), int(hi or lo) + 1))
+        core = sorted(sib & cpus) or [c]
+        if core not in cores:
+            cores.append(core)
+    return cores
+
+def _too_few_cpus(k):
+    """None if this process may run k threads one per core, else the
+    live line saying why not (a notebook kernel the scheduler pinned to
+    fewer cores cannot repeat a committed run of k bound threads).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    n = len(_mask_cores(os.sched_getaffinity(0)))
     if n >= k:
         return None
-    return (f'not comparable: {n} CPUs visible here, the committed run '
+    return (f'not comparable: {n} cores visible here, the committed run '
             f'bound {k} threads one per core')
 
 def _storage_spread():
@@ -38935,10 +38960,11 @@ class _Offloader:
     micro-batch, a CPU thread (`threads` intra-op threads) updates each
     tensor as it lands and sends its weights up into the slot's staging
     copy; apply() at a step's start installs the update of two steps
-    back.
+    back. pin: the CPUs the worker runs on (the update team's first
+    place, where OpenMP's spread binding expects its master), or None.
 
     Defined in :numref:`sec_lm_memory_tiers`"""
-    def __init__(self, model, threads):
+    def __init__(self, model, threads, pin=None):
         import queue
         import threading
         self.params = list(model.parameters())
@@ -38949,6 +38975,7 @@ class _Offloader:
         self.down, self.up = torch.cuda.Stream(), torch.cuda.Stream()
         self.queue, self.pending = queue.Queue(), []
         self.last, self.n, self.threads = False, 0, threads
+        self.pin = pin
         self.update_s = []  # the worker's seconds per step's update
         self.index = {id(p): i for i, p in enumerate(self.params)}
         self.hooks = [p.register_post_accumulate_grad_hook(self._hook)
@@ -38969,6 +38996,8 @@ class _Offloader:
         self.queue.put(('grad', i, landed))
 
     def _work(self):
+        if self.pin:  # this thread only (Linux: pid 0 is the caller)
+            os.sched_setaffinity(0, self.pin)
         slot, start = 0, None
         while True:
             item = self.queue.get()
@@ -39092,30 +39121,35 @@ def _transfer_seconds(off, repeats=5):
     return float(np.median(t[1:]))
 
 def _cpu_seconds(off, threads, repeats=3):
-    """The CPU update of every tensor, alone.
+    """The CPU update of every tensor, alone (on the worker's CPUs, if it
+    is pinned: the team's master where spread binding expects it).
 
     Defined in :numref:`sec_lm_memory_tiers`"""
-    t = []
+    t, old = [], os.sched_getaffinity(0)
+    if off.pin:
+        os.sched_setaffinity(0, off.pin)
     with _cpu_threads(threads):
         for _ in range(repeats + 1):
             start = time.perf_counter()
             for i in range(len(off.params)):
                 off.adam.update(i)
             t.append(time.perf_counter() - start)
+    os.sched_setaffinity(0, old)
     return float(np.median(t[1:]))
 
 def _offload_compute(c, tokens=None, arms=('compute', 'offload',
                                            'offload-32'),
-                     alone=True, steps=None):
+                     alone=True, steps=None, pin=None):
     torch.cuda.reset_peak_memory_stats()
     model = _offload_model(c)
-    off = _Offloader(model, c['cpu_threads'])
+    off = _Offloader(model, c['cpu_threads'], pin)
     threads = {'offload': c['cpu_threads'],
                'offload-32': c['contention_threads']}
     N = sum(p.numel() for p in off.params)
     rows, grid = [], tokens or c['tokens']
     try:
-        for arm in threads:  # untimed: the optimizer state and first faults
+        for arm in [a for a in threads if a in arms]:  # untimed: the
+            # optimizer state and first faults of the arms timed below
             off.threads = threads[arm]
             _offload_steps(model, off, grid[0], c, 1, c['warmup'])
         for T in grid:
@@ -39139,14 +39173,55 @@ def _offload_compute(c, tokens=None, arms=('compute', 'offload',
     torch.cuda.empty_cache()
     return df
 
+def _offload_records(c, tokens=None, arms=('compute', 'offload',
+                                           'offload-32'), alone=True):
+    """_offload_compute as JSON (rows, attrs), for _bound_call. In the
+    bound child, OpenMP has pinned the main thread to the first place,
+    the CPUs where the update team's master (the worker thread) belongs:
+    the worker is pinned there, and the main thread, which launches the
+    kernels and waits on the GPU, moves to the last core, which a spread
+    team of fewer threads than cores leaves free.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    mask = os.environ.get('D2L_BOUND_MASK')
+    cores = _mask_cores(map(int, mask.split(',')) if mask
+                        else os.sched_getaffinity(0))
+    pin = None
+    if len(cores) > c['cpu_threads']:
+        pin = cores[0]
+        os.sched_setaffinity(0, cores[-1])
+    df = _offload_compute(c, tokens, list(arms), alone, pin=pin)
+    return dict(rows=df.to_dict('records'), attrs=d2l._jsonable(df.attrs))
+
+def _offload_bound(c, tokens=None, arms=('compute', 'offload',
+                                         'offload-32'), alone=True):
+    """The offloaded run in a process of its own with the CPU update's
+    OpenMP threads bound one per core and the main thread on a core of its
+    own (_bound_call, _offload_records). Left to the OS, the update's
+    threads land two to a core in some runs, and the step at 1,024 tokens
+    then takes 0.45 s instead of 0.36.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()  # the child needs the card's memory
+    r = _bound_call('_offload_records', c, tokens, list(arms), alone,
+                    threads=c['cpu_threads'], gpu=True)
+    df = pd.DataFrame(r['rows'])
+    df.attrs.update(r['attrs'])  # the child's GPU (_hw_frame), N, peak
+    return df
+
 def _offload_live(r, same, c):
     """The offloaded run's live check: the offload arm at the smallest and
     the largest token count of the committed configuration c, with its
-    steps, warm-up and threads.
+    steps, warm-up and threads, bound as the committed run was (the
+    update's threads and one core for the main thread).
 
     Defined in :numref:`sec_lm_memory_tiers`"""
+    if _too_few_cpus(c['cpu_threads'] + 1):
+        return _too_few_cpus(c['cpu_threads'] + 1)
     picks = [min(c['tokens']), max(c['tokens'])]
-    live = _offload_compute(c, picks, arms=('offload',), alone=False)
+    live = _offload_bound(c, picks, arms=('offload',), alone=False)
     pts = []
     for T, s in zip(live.tokens, live.seconds):
         i = _row(r, tokens=T, arm='offload')
@@ -39161,12 +39236,14 @@ def hw_offload_run(config='box'):
     transfer-only and CPU-only times (rows with tokens 0), the parameter
     count N and the peak GPU memory (attrs); the live check repeats the
     smallest and largest token counts, offloaded, with the committed
-    steps (_offload_live).
+    steps (_offload_live). Both run in a process of their own with bound
+    threads (_offload_bound).
 
     Defined in :numref:`sec_lm_memory_tiers`"""
     c = HW_OFFLOAD_CONFIG[config]
-    return d2l._hw_result('box-storage', lambda: _offload_compute(c),
-                          dict(config=config, **c), entry='offload',
+    return d2l._hw_result('box-storage', lambda: _offload_bound(c),
+                          dict(config=config, bind=_HW_BIND, **c),
+                          entry='offload',
                           live_check=lambda r, same: _offload_live(r, same,
                                                                    c),
                           live_label='offloaded run')

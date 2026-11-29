@@ -2289,7 +2289,7 @@ class TestLiveConfigs(unittest.TestCase):
         with mock.patch.object(os, 'sched_getaffinity',
                                lambda pid: set(range(k - 1))):
             self.assertTrue(d2l._too_few_cpus(k).startswith(
-                f'not comparable: {k - 1} CPUs visible'))
+                f'not comparable: {k - 1} cores visible'))
         self.assertIsNone(d2l._too_few_cpus(1))
 
     def test_cpu_adam(self):
@@ -2318,17 +2318,40 @@ class TestLiveConfigs(unittest.TestCase):
 
     def test_offload(self):
         r, meta = self.committed('box-storage', 'offload')
-        cfg, calls = dict(meta['config']), []
+        cfg, calls, bound, pins, seen_pin = (dict(meta['config']), [], [],
+                                             [], [])
         cfg.pop('config')
+        bind = cfg.pop('bind', None)  # from box-storage v3 on
 
-        def compute(c, tokens=None, arms=(), alone=True, steps=None):
+        def call(fn, *args, threads=8, gpu=False):  # in process: no GPU
+            bound.append((fn, threads, gpu))  # JSON both ways, as for real
+            args = json.loads(json.dumps(args))
+            return json.loads(json.dumps(getattr(d2l, fn)(*args)))
+
+        def compute(c, tokens=None, arms=(), alone=True, steps=None,
+                    pin=None):
+            seen_pin.append(pin)
             calls.append((dict(c), list(tokens), tuple(arms), steps))
             rows = [dict(tokens=T, arm='offload', seconds=float(
                 r.seconds[(r.tokens == T) & (r.arm == 'offload')].iloc[0]))
                     for T in tokens]
             return pd.DataFrame(rows)
-        with mock.patch.object(d2l, '_offload_compute', compute):
+        with mock.patch.object(d2l, '_offload_compute', compute), \
+                mock.patch.object(d2l, '_bound_call', call), \
+                mock.patch.object(os, 'sched_getaffinity',
+                                  lambda pid: set(range(64))), \
+                mock.patch.object(os, 'sched_setaffinity',
+                                  lambda pid, cpus: pins.append(
+                                      sorted(cpus))):
             self.run_page(meta, d2l.hw_offload_run, 'box')
+        # the main thread moved to the last core; the worker's place is the
+        # first (_Offloader pins it; the mocked compute starts no worker)
+        self.assertEqual(pins, [d2l._mask_cores(range(64))[-1]])
+        self.assertEqual(seen_pin, [d2l._mask_cores(range(64))[0]])
+        self.assertEqual(bind, d2l._jsonable(d2l._HW_BIND))
+        # the live check: the offload arm, bound, with the update's threads
+        self.assertEqual(bound, [('_offload_records', cfg['cpu_threads'],
+                                  True)])
         (c, tokens, arms, steps), = calls
         self.assertEqual(d2l._jsonable(c), cfg)
         self.assertEqual(tokens, [min(cfg['tokens']), max(cfg['tokens'])])

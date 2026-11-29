@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:431ea8be052baa3db27a28911272856c622a2b21cbcbd2d20981d143f1acffdc",
+    "d2l_lib_fingerprint": "sha256:a35a401fe45d9bbc0f0a8bc6aebb4bdc5c46d4e70bb39d6e21d5980b0b4dd643",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -69,7 +69,7 @@
           "mime": "image/svg+xml",
           "asset": "server-paths/server-paths-gpu-matrix-1.svg",
           "bytes": 30775,
-          "sha256": "sha256:d9c08e8d4b9478d0e0f8ba73b0713cac9d655ab687c9ede3f5ac7fee1d691a99"
+          "sha256": "sha256:d1af7b2db7e75f14e4b4da1651c07743b9ed541aa8a608193a0ee9fd65273d9f"
         }
       ]
     },
@@ -97,7 +97,7 @@
           "mime": "image/svg+xml",
           "asset": "server-paths/server-paths-nccl-sweeps-1.svg",
           "bytes": 67317,
-          "sha256": "sha256:75df30cf8f1ee85756ca163db9672c935d54356a3320a1c752b9c478eaceefa7"
+          "sha256": "sha256:a52229727d2ebd1fe33807cc15907984b1938dac5d3d6647c41b7084aea2fcc3"
         }
       ]
     },
@@ -124,7 +124,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (both arms) on RTX 4090: 2 points, largest difference 1%\n"
+          "text": "live check (both arms) on RTX 4090: 2 points, largest difference 0%\n"
         }
       ]
     },
@@ -151,7 +151,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (all-to-all) on RTX 4090: 1 point, largest difference 1%\nall-to-all: tree 10 ms, star 14 ms, measured 24 ms (33 GB/s in all)\n      ring: tree 18 ms, star 29 ms, measured 39 ms (42 GB/s in all)\nNCCL all-to-all / all-reduce busbw at 256 MiB: 0.94 (tree 0.96)\n"
+          "text": "live check (all-to-all) on RTX 4090: 1 point, largest difference 2%\nall-to-all: tree 10 ms, star 14 ms, measured 24 ms (33 GB/s in all)\n      ring: tree 18 ms, star 29 ms, measured 39 ms (42 GB/s in all)\nNCCL all-to-all / all-reduce busbw at 256 MiB: 0.94 (tree 0.96)\n"
         }
       ]
     },

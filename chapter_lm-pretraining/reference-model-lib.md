@@ -989,8 +989,8 @@ def _reference_key(preset, step):
         if step not in T1_STEPS:
             raise ValueError(f'step is one of {T1_STEPS}')
         return f'lm-r2t1-s{step}-v1'
-    if preset in ('r2-16k-pi', 'r2-16k-yarn'):
-        return f'lm-{preset}-v1'
+    if preset in ('r2-16k-pi', 'r2-16k-yarn'):  # run 3's seed-0 T2 arms
+        return f'lm-{preset}-v2'
     raise ValueError(f'unknown preset {preset!r}')
 
 #@save

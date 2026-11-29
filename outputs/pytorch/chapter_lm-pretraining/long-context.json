@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:b2340521d71c7b18a48d190f300d285cd1d6f8291f5b60abfd9f69743a492212",
+    "d2l_lib_fingerprint": "sha256:dabeec36027ac0f4d843d81f2566ac5d1fd29a3145fa3b11e30037d812981954",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -67,7 +67,7 @@
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-scheme-checks-1.svg",
           "bytes": 28245,
-          "sha256": "sha256:574228e3fd04db6bfef95cf1c4dd8943a5eb3d8c2b0a5f0a8315ee353030e1ba"
+          "sha256": "sha256:c0b8ed2bc6c446db5e25a66489aa7985fa104db56f7b9aecfc8b9a9064461b17"
         }
       ]
     },
@@ -133,7 +133,7 @@
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-reach-train-1.svg",
           "bytes": 60031,
-          "sha256": "sha256:7a22e20556a2fd7e0290d8131d66ec153975e2663e4c79cc9cab91111905e384"
+          "sha256": "sha256:1536f19e96a421ec450bc21223c93d06f80890fe711702428481c6b91aebbde1"
         }
       ]
     },
@@ -198,14 +198,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "               arm     val 4K (Δ) NLL 12-16K 16K − 4K ctx near  far  reach detect.\n      PI (3 seeds) 3.060 (+0.034)      3.171 -0.021±0.003 0.67 0.25    512   8,192\n    YaRN (3 seeds) 3.040 (+0.014)      3.146 -0.020±0.003 0.81 0.26  4,096   8,192\nYaRN-prog (1 seed) 3.040 (+0.014)      3.146 -0.020±0.003 0.80 0.26  2,048   8,192\n              base 3.026 (+0.000)      4.945 +0.017±0.002 0.13 0.09      0       0\n   Qwen3-0.6B-Base              -          -            - 0.97 0.77 16,384  16,384\nYaRN-prog − YaRN, seed 0 of each (single seed): loss 12-16K +0.000 [-0.0001, +0.001]\n  near +0.00 [-0.01, +0.01], far +0.00 [-0.01, +0.004]\n"
+          "text": "               arm     val 4K (Δ) NLL 12-16K 16K − 4K ctx near  far  reach detect.\n      PI (3 seeds) 3.060 (+0.034)      3.170 -0.021±0.003 0.67 0.25    512   8,192\n    YaRN (3 seeds) 3.040 (+0.014)      3.146 -0.020±0.003 0.80 0.26  4,096   8,192\nYaRN-prog (1 seed) 3.040 (+0.014)      3.145 -0.020±0.003 0.80 0.26  2,048   8,192\n              base 3.026 (+0.000)      4.945 +0.017±0.002 0.13 0.09      0       0\n   Qwen3-0.6B-Base              -          -            - 0.97 0.77 16,384  16,384\nYaRN-prog − YaRN, seed 0 of each (single seed): loss 12-16K +0.000 [-0.001, +0.0002]\n  near +0.00 [-0.005, +0.01], far -0.01 [-0.01, +0.001]\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-arms-1.svg",
-          "bytes": 53080,
-          "sha256": "sha256:fa80996cd5972220f984b1235272a9e02a335fa6d9a397bcdfbcddb418b218af"
+          "bytes": 53135,
+          "sha256": "sha256:ce6f63d5e525533e0e6f040ca241d38408078c179b78f6eca598511e93a409b3"
         }
       ]
     },
@@ -217,8 +217,8 @@
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-position-1.svg",
-          "bytes": 76025,
-          "sha256": "sha256:be302857481beec0bfb4e4b30ef0d58ee1e8a7e041cb1f459a29d6705b7bd478"
+          "bytes": 76021,
+          "sha256": "sha256:c242a8324aa48c2b121179a547a304a4b35a87470c601bcf1714703f67566f2c"
         }
       ]
     },
@@ -229,14 +229,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "PI: reach 512, detectable to 8,192; far − base top octave +0.07 [+0.03, +0.11]\nYaRN: reach 4,096, detectable to 8,192; far − base top octave +0.08 [+0.04, +0.12]\nYaRN-prog: reach 2,048, detectable to 8,192; far − base top octave +0.08 [+0.04, +0.12]\nPI, zero-shot: reach 0, detectable to 0\nQwen3-0.6B-Base: reach 16,384, detectable to 16,384\nQwen3-0.6B-Base at 16K by gap: 32-64 0.99 [0.96, 1.00], 64-128 0.99 [0.96, 1.00],\n  128-256 0.98 [0.95, 0.99], 256-512 0.94 [0.91, 0.97], 0.5-1K 0.93 [0.89, 0.95],\n  1-2K 0.89 [0.85, 0.93], 2-4K 0.85 [0.80, 0.89], 4-8K 0.78 [0.72, 0.83], 8-16K 0.76 [0.70, 0.81]\n"
+          "text": "PI: reach 512, detectable to 8,192; far − base top octave +0.07 [+0.03, +0.11]\nYaRN: reach 4,096, detectable to 8,192; far − base top octave +0.09 [+0.05, +0.13]\nYaRN-prog: reach 2,048, detectable to 8,192; far − base top octave +0.08 [+0.04, +0.12]\nPI, zero-shot: reach 0, detectable to 0\nQwen3-0.6B-Base: reach 16,384, detectable to 16,384\nQwen3-0.6B-Base at 16K by gap: 32-64 0.99 [0.96, 1.00], 64-128 0.99 [0.96, 1.00],\n  128-256 0.98 [0.95, 0.99], 256-512 0.94 [0.91, 0.97], 0.5-1K 0.93 [0.89, 0.95],\n  1-2K 0.89 [0.85, 0.93], 2-4K 0.85 [0.80, 0.89], 4-8K 0.78 [0.72, 0.83], 8-16K 0.76 [0.70, 0.81]\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-recall-grid-1.svg",
-          "bytes": 62008,
-          "sha256": "sha256:f7eee3687e43bef618677986214ac37063da19ebcf4e303aa6dbf32d1054b3a1"
+          "bytes": 61997,
+          "sha256": "sha256:49ce1c7e1cb183e410b860cb23b0024561a81d55d6d4067027567de90b02de90"
         }
       ]
     },
@@ -247,14 +247,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "      arm   256-512    0.5-1K      1-2K      2-4K      4-8K     8-16K\n       PI 1.49±0.12 0.99±0.10 0.62±0.08 0.38±0.04 0.23±0.03 0.11±0.02\n     YaRN 1.49±0.12 0.98±0.10 0.61±0.08 0.38±0.04 0.22±0.03 0.10±0.02\nYaRN-prog 1.48±0.12 0.97±0.10 0.60±0.08 0.37±0.04 0.22±0.03 0.09±0.02\n"
+          "text": "      arm   256-512    0.5-1K      1-2K      2-4K      4-8K     8-16K\n       PI 1.49±0.12 0.99±0.10 0.62±0.08 0.38±0.04 0.23±0.03 0.11±0.02\n     YaRN 1.48±0.12 0.97±0.10 0.60±0.08 0.38±0.04 0.22±0.03 0.10±0.02\nYaRN-prog 1.48±0.12 0.97±0.10 0.60±0.08 0.37±0.04 0.22±0.03 0.09±0.02\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "long-context/long-context-gain-1.svg",
-          "bytes": 39807,
-          "sha256": "sha256:a07d6a71836996d5838c7e50baf1e49f06776286ce6d0d0602ce2a21c4619179"
+          "bytes": 39794,
+          "sha256": "sha256:99c2ebb64c23931a87a93ea225189f888d4620f044f6e8ebb33e35c7b4eaa502"
         }
       ]
     },
@@ -265,7 +265,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": " arm  seed     loss near recall  far recall     gain\n  PI     1      17M         67M not reached      17M\n  PI     2      17M         67M not reached      17M\nYaRN     1 at start    at start    at start at start\nYaRN     2 at start    at start    at start at start\nno timeline: PI s0, YaRN s0, YaRN-prog s0\n"
+          "text": "      arm  seed     loss near recall  far recall     gain\n       PI     0      17M         50M not reached      17M\n       PI     1      17M         67M not reached      17M\n       PI     2      17M         67M not reached      17M\n     YaRN     0 at start    at start    at start at start\n     YaRN     1 at start    at start    at start at start\n     YaRN     2 at start    at start    at start at start\nYaRN-prog     0      50M         50M         50M      50M\n"
         }
       ]
     },
@@ -276,7 +276,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "      arm              Δ val loss                 Δ suite        Δ near recall\n       PI +0.034 [+0.033, +0.036] -0.009 [-0.015, -0.003] -0.08 [-0.10, -0.07]\n     YaRN +0.014 [+0.013, +0.015] -0.006 [-0.011, -0.002] +0.00 [-0.02, +0.01]\nYaRN-prog +0.014 [+0.013, +0.015] -0.003 [-0.008, +0.002] -0.01 [-0.02, +0.00]\n"
+          "text": "      arm              Δ val loss                 Δ suite        Δ near recall\n       PI +0.034 [+0.033, +0.035] -0.008 [-0.013, -0.002] -0.08 [-0.10, -0.07]\n     YaRN +0.014 [+0.013, +0.015] -0.005 [-0.009, +0.000] +0.00 [-0.01, +0.01]\nYaRN-prog +0.014 [+0.013, +0.015] -0.004 [-0.010, +0.001] -0.01 [-0.02, +0.00]\n"
         }
       ]
     },
@@ -292,7 +292,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "YaRN − PI, T1 (5 seeds): loss -0.049 [-0.054, -0.043] (windows)\n  near +0.10 [+0.09, +0.11] (windows), far +0.05 [+0.04, +0.06] (windows)\nYaRN − PI, T2 (3 seeds): loss -0.025 [-0.028, -0.021] (seeds)\n  near +0.14 [+0.12, +0.15] (windows), far +0.01 [-0.003, +0.03] (windows)\n"
+          "text": "YaRN − PI, T1 (5 seeds): loss -0.049 [-0.054, -0.043] (windows)\n  near +0.10 [+0.09, +0.11] (windows), far +0.05 [+0.04, +0.06] (windows)\nYaRN − PI, T2 (3 seeds): loss -0.024 [-0.027, -0.022] (seeds)\n  near +0.13 [+0.12, +0.15] (windows), far +0.01 [-0.003, +0.03] (seeds)\n"
         }
       ]
     }

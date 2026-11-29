@@ -132,19 +132,27 @@ def pcie_ceiling(gen=4, lanes=16):
     return lanes * _PCIE_GTS[gen] * 1e9 * 128 / 130 / 8
 
 #@save
-@contextlib.contextmanager
-def _numa_bind(node):
-    """Run the block on the CPUs of NUMA node `node` (None: unchanged), so
-    buffers it allocates and first touches live on that node."""
-    if node is None:
-        yield
-        return
+def _node_cpus(node):
+    """The CPUs of NUMA node `node` (its sysfs cpulist)."""
     with open(f'/sys/devices/system/node/node{node}/cpulist') as f:
         cpus = set()
         for part in f.read().strip().split(','):
             a, _, b = part.partition('-')
             cpus.update(range(int(a), int(b or a) + 1))
+    return cpus
+
+#@save
+@contextlib.contextmanager
+def _numa_bind(node):
+    """Run the block on the CPUs of NUMA node `node` that this thread may
+    use (None, or none of the node's CPUs allowed: unchanged), so buffers
+    it allocates and first touches live on that node."""
+    cpus = set() if node is None else _node_cpus(node)
     old = os.sched_getaffinity(0)
+    cpus &= old  # narrow a scheduler's pinning, never widen it
+    if not cpus:
+        yield
+        return
     os.sched_setaffinity(0, cpus)
     try:
         yield
@@ -431,13 +439,42 @@ _H2D_MODES = {'pinned': dict(pinned=True),
               'pageable': dict(pinned=False)}
 
 #@save
+_H2D_PLATEAU_FROM = 2**28  # fit_h2d's plateau: the copies of 256 MiB and more
+
+#@save
+def _h2d_plateau(r, direction, plateau_from=_H2D_PLATEAU_FROM):
+    """(median GB/s, relative noise) of a committed sweep's pinned copies
+    of at least plateau_from bytes in one direction (fit_h2d's beta, the
+    number the page quotes) and the largest _hw_noise of those copies;
+    None when the sweep has no such copy."""
+    rows = np.flatnonzero((r['mode'] == 'pinned').to_numpy()
+                          & (r.direction == direction).to_numpy()
+                          & (r.bytes >= plateau_from).to_numpy())
+    if not len(rows):
+        return None
+    return (float(np.median(r.gbs.iloc[rows])),
+            max(d2l._hw_noise(r, int(i), 'gbs') for i in rows))
+
+#@save
 def _h2d_live(r, same):
-    pts = []
-    for d in ('h2d', 'd2h'):
-        i = _row(r, mode='pinned', direction=d, bytes=2**28)
-        pts.append((f'pinned {d} 256 MiB', r.gbs.iloc[i],
-                    d2l.hw_h2d_bench(2**28, True, d, repeats=5)['gbs'],
-                    d2l._hw_noise(r, i, 'gbs')))
+    """One standalone pinned copy of 256 MiB per direction. h2d is compared
+    with the committed plateau (the median of the sweep's copies of 256 MiB
+    and more), not with the sweep's own 256 MiB point: inside the sweep the
+    pinned h2d rate still climbs past 256 MiB (the buffers and copies
+    before a point lower it: 20.8 at 256 MiB, 24.1 GB/s at 1 GiB), while a
+    standalone copy reads the plateau (fix pass, entry 5 of the live-check
+    record; author ruling 2026-11-29). d2h, which does not climb there, is
+    compared with its 256 MiB point."""
+    plateau = _h2d_plateau(r, 'h2d')
+    if plateau is None:
+        return 'not comparable: no pinned h2d copies of 256 MiB or more'
+    i = _row(r, mode='pinned', direction='d2h', bytes=2**28)
+    pts = [('pinned h2d (plateau)', plateau[0],
+            d2l.hw_h2d_bench(2**28, True, 'h2d', repeats=5)['gbs'],
+            plateau[1]),
+           ('pinned d2h 256 MiB', r.gbs.iloc[i],
+            d2l.hw_h2d_bench(2**28, True, 'd2h', repeats=5)['gbs'],
+            d2l._hw_noise(r, i, 'gbs'))]
     return d2l._hw_agreement(pts, same, 'GB/s')
 
 #@save
@@ -470,7 +507,7 @@ def hw_h2d_sweep(sizes, modes=('pinned', 'pinned-2M', 'pageable'),
                           live_check=_h2d_live, live_label='host link')
 
 #@save
-def fit_h2d(h2d, alpha_below=2**20, plateau_from=2**28):
+def fit_h2d(h2d, alpha_below=2**20, plateau_from=_H2D_PLATEAU_FROM):
     """Per (mode, direction) of a host-link sweep: alpha (s) from
     fit_alpha_beta on the copies of at most alpha_below bytes, beta
     (bytes/s) as the median rate of the copies of at least plateau_from
@@ -1742,6 +1779,32 @@ def _offload_compute(c, tokens=None, arms=('compute', 'offload',
     return df
 
 #@save
+def _gpu_numa_node(index=0):
+    """The NUMA node of visible GPU index (sysfs numa_node of its PCI
+    function), or None when the kernel does not say (-1, no file)."""
+    p = torch.cuda.get_device_properties(index)
+    bus = f'{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0'
+    try:
+        with open(f'/sys/bus/pci/devices/{bus}/numa_node') as f:
+            node = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    return node if node >= 0 else None
+
+#@save
+def _offload_node():
+    """Where the offloaded run's child goes: on a host of several NUMA
+    nodes, GPU 0's node, so the update's threads and the pinned master,
+    moment and staging buffers (first touched by the main thread) share
+    it; None on a host of one node (nothing changes there)."""
+    if len(_numa_nodes()) < 2:
+        return None
+    node = _gpu_numa_node(0)
+    if node is None or not _node_cpus(node) & os.sched_getaffinity(0):
+        return None  # the kernel does not say, or no CPU of it allowed
+    return node
+
+#@save
 def _offload_records(c, tokens=None, arms=('compute', 'offload',
                                            'offload-32'), alone=True):
     """_offload_compute as JSON (rows, attrs), for _bound_call. In the
@@ -1767,14 +1830,27 @@ def _offload_bound(c, tokens=None, arms=('compute', 'offload',
     OpenMP threads bound one per core and the main thread on a core of its
     own (_bound_call, _offload_records). Left to the OS, the update's
     threads land two to a core in some runs, and the step at 1,024 tokens
-    then takes 0.45 s instead of 0.36."""
+    then takes 0.45 s instead of 0.36. On a host of several NUMA nodes the
+    child starts on GPU 0's node (_offload_node; recorded as
+    attrs['numa_node']): spread binding alone would put the update's
+    threads on every node while the main thread, pinned to the first
+    place, first touches the pinned buffers on node 0. A node of fewer
+    cores than an arm's threads (offload-32 on a node of 16 or 24 cores)
+    runs them two to a core; attrs['numa_cores'] records the node's
+    cores."""
     import gc
     gc.collect()
     torch.cuda.empty_cache()  # the child needs the card's memory
-    r = _bound_call('_offload_records', c, tokens, list(arms), alone,
-                    threads=c['cpu_threads'], gpu=True)
+    node = _offload_node()
+    with _numa_bind(node):  # the child inherits the node's CPUs
+        r = _bound_call('_offload_records', c, tokens, list(arms), alone,
+                        threads=c['cpu_threads'], gpu=True)
     df = pd.DataFrame(r['rows'])
     df.attrs.update(r['attrs'])  # the child's GPU (_hw_frame), N, peak
+    if node is not None:  # and how many cores the child had there
+        df.attrs['numa_node'] = node
+        df.attrs['numa_cores'] = len(_mask_cores(
+            _node_cpus(node) & os.sched_getaffinity(0)))
     return df
 
 #@save
@@ -1782,9 +1858,12 @@ def _offload_live(r, same, c):
     """The offloaded run's live check: the offload arm at the smallest and
     the largest token count of the committed configuration c, with its
     steps, warm-up and threads, bound as the committed run was (the
-    update's threads and one core for the main thread)."""
-    if _too_few_cpus(c['cpu_threads'] + 1):
-        return _too_few_cpus(c['cpu_threads'] + 1)
+    update's threads and one core for the main thread), on GPU 0's NUMA
+    node where the host has several (_offload_node)."""
+    with _numa_bind(_offload_node()):  # the CPUs the child would get
+        few = _too_few_cpus(c['cpu_threads'] + 1)
+    if few:
+        return few
     picks = [min(c['tokens']), max(c['tokens'])]
     live = _offload_bound(c, picks, arms=('offload',), alone=False)
     pts = []

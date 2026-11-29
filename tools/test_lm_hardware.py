@@ -2239,6 +2239,7 @@ class TestLiveConfigs(unittest.TestCase):
                 mock.patch.object(d2l, '_hw_visible_uuids', lambda: []), \
                 mock.patch.object(torch.cuda, 'get_device_properties',
                                   self.no_device), \
+                mock.patch.object(d2l, '_numa_nodes', lambda: [0]), \
                 contextlib.redirect_stdout(out):
             fn(*args, **kwargs)
         lines = [l for l in out.getvalue().splitlines() if 'live' in l]
@@ -2358,6 +2359,35 @@ class TestLiveConfigs(unittest.TestCase):
         self.assertEqual(tokens, [min(cfg['tokens']), max(cfg['tokens'])])
         self.assertEqual(arms, ('offload',))
         self.assertIsNone(steps)  # _offload_compute then runs cfg['steps']
+
+    def test_h2d(self):
+        """Run 3 (ruling of 2026-11-29): the host link's live check copies
+        256 MiB pinned per direction; h2d is compared with the committed
+        plateau (the median of the sweep's copies of 256 MiB and more, the
+        number the page quotes: fit_h2d's beta), not with the sweep's own
+        256 MiB point; d2h with its 256 MiB point."""
+        r, meta = self.committed('box-storage', 'h2d')
+        cfg, calls = meta['config'], []
+        plateau = d2l._h2d_plateau(r, 'h2d')[0]
+        d2h = r.gbs.iloc[d2l._row(r, mode='pinned', direction='d2h',
+                                  bytes=2**28)]
+        want = {'h2d': plateau, 'd2h': d2h}
+
+        def bench(nbytes, pinned=True, direction='h2d', repeats=None):
+            calls.append((nbytes, pinned, direction, repeats))
+            return dict(gbs=want[direction])
+        with mock.patch.object(d2l, 'hw_h2d_bench', bench):
+            line = self.run_page(meta, d2l.hw_h2d_sweep, sizes=cfg['sizes'],
+                                 modes=cfg['modes'],
+                                 directions=cfg['directions'])
+        self.assertEqual(calls, [(2**28, True, 'h2d', 5),
+                                 (2**28, True, 'd2h', 5)])
+        self.assertIn('2 points', line)
+        self.assertAlmostEqual(plateau, d2l.fit_h2d(r)['beta'][
+            ('pinned', 'h2d')] / 1e9, places=6)
+        # the committed sweep's own 256 MiB h2d point is below its plateau
+        i = d2l._row(r, mode='pinned', direction='h2d', bytes=2**28)
+        self.assertLess(r.gbs.iloc[i], plateau)
 
     def test_latency(self):
         r, meta = self.committed('box-microbench', 'latency')
@@ -3179,6 +3209,141 @@ class TestMemoryTiers(unittest.TestCase):
         self.assertEqual(env['PYTHONPATH'].split(os.pathsep)[0], REPO)
         with self.assertRaisesRegex(RuntimeError, 'bound _no_such failed'):
             d2l._bound_call('_no_such', threads=1)
+
+    def test_h2d_plateau(self):
+        """Run 3: the host link's live reference for h2d is the median of
+        the pinned copies of 256 MiB and more (not the pageable or 2 MiB-page
+        rows, not smaller copies), with the largest relative noise of those
+        copies (MAD or between-process spread); d2h keeps its 256 MiB point;
+        a sweep without such copies is not comparable."""
+        rows = [dict(mode=m, direction=d, bytes=s, gbs=g, ms=1.0, mad=0.01)
+                for m, d, s, g in (
+                    ('pinned', 'h2d', 2**27, 20.0), ('pinned', 'h2d', 2**28, 20.8),
+                    ('pinned', 'h2d', 2**29, 23.0), ('pinned', 'h2d', 2**30, 24.1),
+                    ('pinned', 'd2h', 2**28, 21.7), ('pinned', 'd2h', 2**29, 20.1),
+                    ('pinned', 'd2h', 2**30, 20.4), ('pageable', 'h2d', 2**30, 9.0),
+                    ('pinned-2M', 'h2d', 2**30, 26.0))]
+        r = pd.DataFrame(rows)
+        r.attrs['spread'] = {'gbs': [0.0, 0.03, 0.0, 0.0, 0.2, 0.0, 0.0, 0.5,
+                                     0.5]}
+        self.assertEqual(d2l._h2d_plateau(r, 'h2d'), (23.0, 0.03))
+        self.assertEqual(d2l._h2d_plateau(r, 'd2h'), (20.4, 0.2))
+        self.assertIsNone(d2l._h2d_plateau(r[r.bytes < 2**28], 'h2d'))
+        self.assertTrue(d2l._h2d_live(r[r.bytes < 2**28], True).startswith(
+            'not comparable'))
+        live = {'h2d': 24.0, 'd2h': 21.7}  # d2h: its own 256 MiB point
+        with mock.patch.object(d2l, 'hw_h2d_bench',
+                               lambda s, p, d, repeats: dict(gbs=live[d])):
+            text = d2l._h2d_live(r, True)
+        self.assertEqual(text, '2 points, largest difference 4%')
+        live['h2d'] = 30.0  # beyond max(5 x 3%, 10%) of 23
+        with mock.patch.object(d2l, 'hw_h2d_bench',
+                               lambda s, p, d, repeats: dict(gbs=live[d])):
+            text = d2l._h2d_live(r, True)
+        self.assertIn('differs: pinned h2d (plateau) 30 vs 23 GB/s', text)
+
+    @staticmethod
+    def fake_sysfs(files):
+        """open() with the sysfs paths of files served from strings."""
+        real = open
+
+        def fake(path, *args, **kwargs):
+            if path in files:
+                if files[path] is None:
+                    raise FileNotFoundError(path)
+                return io.StringIO(files[path])
+            return real(path, *args, **kwargs)
+        return mock.patch('builtins.open', fake)
+
+    def test_gpu_numa_node(self):
+        """Run 3: GPU 0's NUMA node is the numa_node of its PCI function in
+        sysfs; -1 (the kernel does not say) or no file is None."""
+        props = mock.Mock(pci_domain_id=1, pci_bus_id=0xc1,
+                          pci_device_id=0x1f)
+        path = '/sys/bus/pci/devices/0001:c1:1f.0/numa_node'
+        with mock.patch.object(torch.cuda, 'get_device_properties',
+                               lambda i: props):
+            for text, want in (('1\n', 1), ('0\n', 0), ('-1\n', None),
+                               (None, None)):
+                with self.fake_sysfs({path: text}):
+                    self.assertEqual(d2l._gpu_numa_node(0), want, text)
+
+    def test_offload_numa(self):
+        """Run 3 (lib review 3, finding 4): on a host of several NUMA nodes
+        the offloaded run's bound child is spawned inside _numa_bind(GPU 0's
+        node), so it inherits that node's CPUs (its threads and the pinned
+        buffers it first touches share the node), the parent's mask is
+        restored after, and the node is recorded; on one node nothing
+        changes (no affinity call, no numa_node attribute). The binding
+        narrows the thread's mask, never widens it. The live check counts
+        the cores of the node the child would get."""
+        c = dict(cpu_threads=8, tokens=[1024, 4096])
+        node1 = '/sys/devices/system/node/node1/cpulist'
+        seen, masks = [], []
+        mask = {'now': set(range(64))}
+
+        def call(fn, *args, threads=8, gpu=False):
+            seen.append((fn, sorted(mask['now']), threads, gpu))
+            return dict(rows=[dict(tokens=1024, arm='offload', seconds=0.36)],
+                        attrs=dict(gpu='RTX'))
+
+        def setaff(pid, cpus):
+            masks.append(sorted(cpus))
+            mask['now'] = set(cpus)
+        patches = lambda nodes, gpu_node: (
+            mock.patch.object(d2l, '_bound_call', call),
+            mock.patch.object(d2l, '_numa_nodes', lambda: nodes),
+            mock.patch.object(d2l, '_gpu_numa_node', lambda i=0: gpu_node),
+            mock.patch.object(os, 'sched_getaffinity',
+                              lambda pid: set(mask['now'])),
+            mock.patch.object(os, 'sched_setaffinity', setaff),
+            mock.patch.object(torch.cuda, 'empty_cache', lambda: None),
+            self.fake_sysfs({node1: '32-63\n'}))
+        with contextlib.ExitStack() as st:
+            for p in patches([0, 1], 1):
+                st.enter_context(p)
+            df = d2l._offload_bound(c, [1024], arms=('offload',))
+            self.assertIsNone(d2l._too_few_cpus(9))
+            with self.fake_sysfs({node1: '32-35\n'}):  # 4 cores on node 1
+                self.assertTrue(d2l._offload_live(None, True, c).startswith(
+                    'not comparable: 4 cores visible'))
+        self.assertEqual(seen, [('_offload_records', list(range(32, 64)), 8,
+                                 True)])
+        self.assertEqual(masks[:2], [list(range(32, 64)), list(range(64))])
+        self.assertEqual(df.attrs['numa_node'], 1)
+        self.assertEqual(df.attrs['numa_cores'], 32)
+        self.assertEqual(df.attrs['gpu'], 'RTX')
+        # a mask (scheduler slot, cpuset) is narrowed to the node, never
+        # widened; a node outside it leaves the child unbound
+        for start, want_mask, node in (({0, 1, 32, 33, 34}, [32, 33, 34], 1),
+                                       (set(range(8)), None, None)):
+            seen.clear(), masks.clear()
+            mask['now'] = set(start)
+            with contextlib.ExitStack() as st:
+                for p in patches([0, 1], 1):
+                    st.enter_context(p)
+                df = d2l._offload_bound(c, [1024], arms=('offload',))
+            self.assertEqual(masks[:1], [want_mask] if want_mask else [])
+            self.assertEqual(df.attrs.get('numa_node'), node)
+        mask['now'] = set(range(64))
+        # one node (this box): no binding, no attribute
+        seen.clear(), masks.clear()
+        with contextlib.ExitStack() as st:
+            for p in patches([0], 0):
+                st.enter_context(p)
+            df = d2l._offload_bound(c, [1024], arms=('offload',))
+        self.assertEqual(masks, [])
+        self.assertEqual(seen, [('_offload_records', list(range(64)), 8,
+                                 True)])
+        self.assertNotIn('numa_node', df.attrs)
+        # several nodes, but the kernel does not say where GPU 0 is
+        seen.clear(), masks.clear()
+        with contextlib.ExitStack() as st:
+            for p in patches([0, 1], None):
+                st.enter_context(p)
+            df = d2l._offload_bound(c, [1024], arms=('offload',))
+        self.assertEqual(masks, [])
+        self.assertNotIn('numa_node', df.attrs)
 
     def test_storage_spread(self):
         """regen_storage_prepare writes the same 'spread' entry into every

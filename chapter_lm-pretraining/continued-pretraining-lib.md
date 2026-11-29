@@ -689,65 +689,79 @@ def _suite_items(suite, model, tokenizer):
 ```
 
 ## GSM8K in Two Formats
-
-What the arms gained on a test set: 500 GSM8K test items (the seeded
-subset chapter 18's tasks draw, seed 0), greedy, in two formats. The
-completion format is chapter 18's `gsm8k_cot` task (eight written chains
-of thought, 256 new tokens, cut at the next `Q:`), the format of a base
-model. The chat format is one ChatML user turn and the assistant's
-generation prompt, with no system turn and no prefilled `<think>`: the
-format of the reasoning traces the arms train on. A chat reply gets 4,096
-new tokens. Its answer is the content of the last `\boxed{}` after its
-last `</think>`, else the number `extract_answer` finds there (the whole
-reply when it opened no think block). A reply cut at the budget has no
-answer, and neither has a reply that opened a think block and ended it
-with `<|im_end|>` before closing it: that is the pre-registered score.
-A second readout forces an answer from those replies (budget forcing,
-Muennighoff et al. 2025, s1): the reply so far, a `</think>` if a think
-block is open, and the cue `The final answer is $\boxed{`, continued
-greedily for at most 32 tokens up to the closing brace. Replies that
-answered on their own keep their score; the forced score puts a number
-on every item at a cost of 32 tokens per cut reply, and the cut share
-stays its own column (F21 review finding 1: traces averaging 15K tokens
-teach thinking past 4,096, so the pre-registered score alone may measure
-thinking length, not skill). Per item the table keeps the score, the
-forced score, whether the reply was cut at the budget, whether it opened
-and closed a think block, whether a completion reply wrote a ChatML or
-think marker (the text before the first marker is scored, since the reply
-has ended there), and the number of new tokens. The model's own file
-also keeps each reply's text, the extracted answer, the forced
-continuation and its answer, so the replies can be read and re-scored
-without generating them again; the merged artifact holds only the
-columns above. The settings of a cached file carry the scorer's version
-(`_GSM8K_SCORER`, raised whenever the answer rules change), so a file
+What the arms gained on a test set: 500 GSM8K test items (the seeded subset
+chapter 18's tasks draw, seed 0), in two formats. The completion format is
+chapter 18's `gsm8k_cot` task (eight written chains of thought, 256 new tokens,
+cut at the next `Q:`), the format of a base model. The chat format is one
+ChatML user turn and the assistant's generation prompt, with no system turn and
+no prefilled `<think>`: the format of the reasoning traces the arms train on. A
+chat reply gets 16,384 new tokens and is sampled with Qwen3's thinking-mode
+settings (temperature 0.6, top-p 0.95, top-k 20; one sample per item, seeded by
+the item's id, `_gsm8k_seed`); the completion format and the forced answers
+below decode greedily. Greedy chat replies loop: in run 3's pilots every greedy
+reply of arms A and C repeated a passage verbatim until the budget, from about
+the 600th token on, at 4,096 and 16,384 tokens alike (investigate/gsm8k16k;
+author ruling 2026-11-29). Arm A has learned where a trace closes
+(teacher-forced on held-out traces, it puts `</think>` first at its true place
+in 16 of 16); arm C, at a tenth of the learning rate, has not (0 of 16). A chat
+reply's answer is the content of the last `\boxed{}` after its last `</think>`,
+else the number `extract_answer` finds there (the whole reply when it opened no
+think block). A reply cut at the budget has no answer, and neither has a reply
+that opened a think block and ended it with `<|im_end|>` before closing it:
+that is the pre-registered score. A second readout forces an answer from those
+replies (budget forcing, Muennighoff et al. 2025, s1): the reply so far, a
+`</think>` if a think block is open, and the cue `The final answer is
+$\boxed{`, continued greedily for at most 32 tokens up to the closing brace.
+Replies that answered on their own keep their score; the forced score puts a
+number on every item at a cost of 32 tokens per cut reply, and the cut share
+stays its own column (F21 review finding 1: traces averaging 15K tokens teach
+thinking past 4,096, so the pre-registered score alone may measure thinking
+length, not skill). Per item the table keeps the score, the forced score,
+whether the reply was cut at the budget, whether it opened and closed a think
+block, whether a completion reply wrote a ChatML or think marker (the text
+before the first marker is scored, since the reply has ended there), and the
+number of new tokens. The model's own file also keeps each reply's text, the
+extracted answer, the forced continuation and its answer, so the replies can be
+read and re-scored without generating them again; the merged artifact holds
+only the columns above. The settings of a cached file carry the scorer's
+version (`_GSM8K_SCORER`, raised whenever the answer rules change), so a file
 scored under older rules is refused, not reused.
 
 Generation runs on a Transformers Qwen3 model, which batches prompts of
-different lengths (left padding), with an arm's weights mapped back from
-the book's layout (`_qwen3_hf_state` inverts `map_qwen3_state_dict`).
-Qwen3-0.6B's key-value cache costs 28 layers x 8 heads x 128 x 2 x 2 B =
-112 KiB per position, about 11 GiB at 24 chat replies of 4,096 + 300
-positions; measured, batch 24 peaks at 13.1 GiB allocated, and batch 32
-runs out of a 24 GiB card (the growing cache fragments the allocator, and
-SDPA's grouped-query expansion copies each layer's keys and values; F21
-review smoke). The forced answers prefill 4,400-token prompts and run 8 at
-a time. Greedy decoding with left padding in bf16 is not batch-invariant,
-so the batch sizes are part of each cached file's settings. One model's
-two formats take up to about 1.5 hours on a 4090 when every chat reply
-runs to the budget (the F22 pilot: 17 minutes per 100 chat items), so the
-five models can be scored side by side on separate cards: each process
-fills its model's cache file (`_cpt_gsm8k_all(cfgs, arms=())` for the
-base, `arms=[arm]` for one arm once the base's file exists), and
-`cpt-qwen-evals` reads them back.
-
+different lengths (left padding), with an arm's weights mapped back from the
+book's layout (`_qwen3_hf_state` inverts `map_qwen3_state_dict`). Qwen3-0.6B's
+key-value cache costs 28 layers x 8 heads x 128 x 2 x 2 B = 112 KiB per
+position, about 14 GiB at 8 chat replies of 16,384 + 300 positions; measured,
+batch 8 peaks at 16.3 GiB allocated (run 3's pilots). The forced answers
+prefill prompts of up to 16,700 tokens and run 2 at a time: at 8, the prefill's
+4 GiB padding mask (8 x 16.4K x 16.4K) did not fit beside the 19 GiB in use on
+a 24 GiB card. Decoding with left padding in bf16 is not batch-invariant, so
+the batch sizes are part of each cached file's settings. One model's two
+formats take up to about 20 hours on a 4090 when every chat reply runs to the
+budget (run 3's pilots: 144 seconds per item at 16,384), so the five models can
+be scored side by side on separate cards: each process fills its model's cache
+file (`_cpt_gsm8k_all(cfgs, arms=())` for the base, `arms=[arm], base=False`
+for one arm, which needs no base file), and `cpt-qwen-evals` reads them back.
 ```{.python .input #continued-pretraining-lib-gsm8k}
 %%tab pytorch
 #@save
-_CPT_GSM8K = dict(n=500, seed=0, budget=dict(completion=256, chat=4096),
-                  force=32)  # force: tokens after the forced-answer cue
+_CPT_GSM8K = dict(n=500, seed=0, budget=dict(completion=256, chat=16384),
+                  force=32,  # force: tokens after the forced-answer cue
+                  decoding=dict(chat=dict(  # Qwen3's thinking-mode settings
+                      strategy='sample', temperature=0.6, p=0.95, k=20)))
 
 #@save
-_GSM8K_BATCH = dict(completion=32, chat=24, force=8)  # per batch
+_GSM8K_BATCH = dict(completion=32, chat=8, force=2)  # per batch
+
+#@save
+def _gsm8k_seed(item_id):
+    """An item's sampling seed: a function of its id alone, so a re-run
+    with the same batches reproduces the reply, and in another order or
+    subset the item draws the same random numbers (its reply can still
+    change: batched bf16 logits depend on the batch). The base and every
+    arm draw the same numbers per item."""
+    import zlib
+    return zlib.crc32(f'gsm8k:{item_id}'.encode())
 
 #@save
 _GSM8K_CUE = 'The final answer is $\\boxed{'  # budget forcing (s1)
@@ -805,8 +819,8 @@ def gsm8k_force_prompt(prompt, text):
 
 def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
                 budget=None, batch_size=None, chat_prompt=None, force=None,
-                end_token='<|endoftext|>'):
-    """GSM8K replies of model (greedy) per item and format ('completion':
+                end_token='<|endoftext|>', decoding=None):
+    """GSM8K replies of model per item and format ('completion':
     the 8-shot prompt; 'chat': chat_prompt(question), by default
     gsm8k_chat_prompt): a DataFrame with format, item_id, score (exact
     match), forced (the score with budget forcing: a chat reply without an
@@ -819,7 +833,11 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
     (None when not forced). budget is {format: n}, batch_size {format or
     'force': n}; end_token is the tokenizer's document end (Qwen3's
     <|endoftext|>, SmolLM3's <|end_of_text|>), which ends a completion,
-    and with <|im_end|> a chat reply."""
+    and with <|im_end|> a chat reply. decoding is {format: generate's
+    strategy and its settings}; a format without one, and the forced
+    continuation, decode greedily; a sampled format draws one reply per
+    item from the item's own seed (_gsm8k_seed) unless its entry gives
+    generate's seed."""
     budget = {**_CPT_GSM8K['budget'], **(budget or {})}
     batch = {**_GSM8K_BATCH, **(batch_size or {})}
     force = _CPT_GSM8K['force'] if force is None else force
@@ -837,9 +855,12 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
                                    for it in items], None, list(ids.values()))
         else:
             raise ValueError(f"format is 'completion' or 'chat', not {fmt!r}")
+        how = dict((decoding or {}).get(fmt) or {})
+        if how.get('strategy', 'greedy') != 'greedy':
+            how.setdefault('seed', [_gsm8k_seed(it['id']) for it in items])
         gens = d2l.generate(model, tokenizer, prompts, budget[fmt],
                             eos_token_ids=eos, stop=stop,
-                            batch_size=batch[fmt])
+                            batch_size=batch[fmt], **how)
         if fmt == 'chat':
             preds = [gsm8k_chat_answer(g.text, g.finish_reason)
                      for g in gens]
@@ -941,27 +962,35 @@ def _cpt_gsm8k_one(folder, ident, model_fn, items):
         d2l._check_config(res, ident, path)
         return res
     model, tok = model_fn()
-    res = score_gsm8k(model, tok, items)
+    res = score_gsm8k(model, tok, items, decoding=_CPT_GSM8K['decoding'])
     os.makedirs(folder, exist_ok=True)
     d2l._write_result(path, 'json-table', res, dict(config=ident, label=''))
     return res
 
-def _cpt_gsm8k_all(cfgs, arms=None):
+def _cpt_gsm8k_settings():
+    """The GSM8K settings of every cached file and of the T2 result's
+    configuration: _CPT_GSM8K (decoding included), the batch sizes and the
+    scorer's version."""
+    return d2l._jsonable(dict(_CPT_GSM8K, batch=_GSM8K_BATCH,
+                              scorer=_GSM8K_SCORER))
+
+def _cpt_gsm8k_all(cfgs, arms=None, base=True):
     """GSM8K in both formats for the base and the final weights of every
     arm in arms (default: all of cfgs; T2), one Transformers model whose
     weights are swapped per arm; the settings of every cached file include
-    the batch sizes (batched greedy decoding in bf16 is not
+    the batch sizes (batched decoding in bf16 is not
     batch-invariant) and the scorer's version. Processes on separate
     cards fill the same per-model files with arms=() (the base only) and
-    arms=[arm], which the merge then reads back; the result keeps only the
-    columns of _CPT_COLUMNS['gsm8k'] (no reply text)."""
+    arms=[arm], which the merge then reads back; base=False leaves the
+    base out (an arm's process then needs no base file: a sampled reply
+    depends on its item's seed, not on what ran before); the result keeps
+    only the columns of _CPT_COLUMNS['gsm8k'] (no reply text)."""
     cfg0 = next(iter(cfgs.values()))
     arms = list(cfgs) if arms is None else list(arms)
     if set(arms) - set(cfgs):
         raise ValueError(f'no configuration for arms {set(arms) - set(cfgs)}')
     items = gsm8k_items(_CPT_GSM8K['n'], _CPT_GSM8K['seed'])
-    settings = d2l._jsonable(dict(_CPT_GSM8K, batch=_GSM8K_BATCH,
-                                  scorer=_GSM8K_SCORER))
+    settings = _cpt_gsm8k_settings()
     hf = {}
 
     def model(path=None):  # loaded once, on first need
@@ -977,7 +1006,7 @@ def _cpt_gsm8k_all(cfgs, arms=None):
     out = [_cpt_gsm8k_one(
         os.path.join(d2l._job_root(), 'cpt', 't2-base'), dict(
             settings=settings, base=_cpt_base_id(cfg0)), model,
-        items).assign(arm='base')]
+        items).assign(arm='base')] if base else []
     for arm in arms:
         cfg = cfgs[arm]
         path = os.path.join(_cpt_job(cfg), 'ckpt',
@@ -1475,11 +1504,13 @@ def _cpt_merge(parts, cfgs):
 
 def _cpt_config(arms, base, tokens, seq_len, batch_tokens, warmup=10,
                 final_frac=0.1):
-    """The configuration stored with a cpt_arms result (data included)."""
+    """The configuration stored with a cpt_arms result (data included;
+    T2 also the GSM8K settings, which only T2 scores)."""
     tier = 't2' if base.startswith('Qwen/') else 't1'
-    return dict(arms=arms, base=base, tokens=tokens, seq_len=seq_len,
-                batch_tokens=batch_tokens, warmup=warmup,
-                final_frac=final_frac, data=_cpt_data_id(tier))
+    out = dict(arms=arms, base=base, tokens=tokens, seq_len=seq_len,
+               batch_tokens=batch_tokens, warmup=warmup,
+               final_frac=final_frac, data=_cpt_data_id(tier))
+    return dict(out, gsm8k=_cpt_gsm8k_settings()) if tier == 't2' else out
 
 def cpt_arms(arms, base, tokens, seq_len, batch_tokens, warmup=10,
              final_frac=0.1):
@@ -1778,8 +1809,10 @@ the conditional rungs. The harder MATH-500 rung, run only if LC 64K or
 mid-training scored above 85% under ChatML or the two within 5 points,
 did not run on the gate's `chat` column (84% and 63%); with forced
 answers mid-training is at 93% and the rule would fire, so the removal
-holds only if the author's ruling on the chat budget (shared with the
-Qwen arms' claim 13) keeps `chat` at 4,096 tokens; commit `4b08ffe6d`
+holds only if the author's ruling on the chat budget keeps SmolLM3's
+`chat` at 4,096 tokens (the 2026-11-28 ruling; on 2026-11-29 the Qwen
+arms' claim 13 moved to 16,384 tokens and sampled chat replies, SmolLM3's
+settings were left unchanged); commit `4b08ffe6d`
 holds the rung's code. `smollm3-symbolic`, a part of the same merge
 once its name is in `PRETRAIN_RERUN_NAMES` (with `PRETRAIN_JOBS` and
 `_RERUN_ARTIFACT` entries like `smollm3-0`'s), runs only if the full

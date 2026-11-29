@@ -26931,10 +26931,23 @@ def _suite_items(suite, model, tokenizer):
     model.train(was_training)
     return res.per_item[['task', 'item_id', 'score']].reset_index(drop=True)
 
-_CPT_GSM8K = dict(n=500, seed=0, budget=dict(completion=256, chat=4096),
-                  force=32)  # force: tokens after the forced-answer cue
+_CPT_GSM8K = dict(n=500, seed=0, budget=dict(completion=256, chat=16384),
+                  force=32,  # force: tokens after the forced-answer cue
+                  decoding=dict(chat=dict(  # Qwen3's thinking-mode settings
+                      strategy='sample', temperature=0.6, p=0.95, k=20)))
 
-_GSM8K_BATCH = dict(completion=32, chat=24, force=8)  # per batch
+_GSM8K_BATCH = dict(completion=32, chat=8, force=2)  # per batch
+
+def _gsm8k_seed(item_id):
+    """An item's sampling seed: a function of its id alone, so a re-run
+    with the same batches reproduces the reply, and in another order or
+    subset the item draws the same random numbers (its reply can still
+    change: batched bf16 logits depend on the batch). The base and every
+    arm draw the same numbers per item.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    import zlib
+    return zlib.crc32(f'gsm8k:{item_id}'.encode())
 
 _GSM8K_CUE = 'The final answer is $\\boxed{'  # budget forcing (s1)
 
@@ -26989,8 +27002,8 @@ def gsm8k_force_prompt(prompt, text):
 
 def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
                 budget=None, batch_size=None, chat_prompt=None, force=None,
-                end_token='<|endoftext|>'):
-    """GSM8K replies of model (greedy) per item and format ('completion':
+                end_token='<|endoftext|>', decoding=None):
+    """GSM8K replies of model per item and format ('completion':
     the 8-shot prompt; 'chat': chat_prompt(question), by default
     gsm8k_chat_prompt): a DataFrame with format, item_id, score (exact
     match), forced (the score with budget forcing: a chat reply without an
@@ -27003,7 +27016,11 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
     (None when not forced). budget is {format: n}, batch_size {format or
     'force': n}; end_token is the tokenizer's document end (Qwen3's
     <|endoftext|>, SmolLM3's <|end_of_text|>), which ends a completion,
-    and with <|im_end|> a chat reply."""
+    and with <|im_end|> a chat reply. decoding is {format: generate's
+    strategy and its settings}; a format without one, and the forced
+    continuation, decode greedily; a sampled format draws one reply per
+    item from the item's own seed (_gsm8k_seed) unless its entry gives
+    generate's seed."""
     budget = {**_CPT_GSM8K['budget'], **(budget or {})}
     batch = {**_GSM8K_BATCH, **(batch_size or {})}
     force = _CPT_GSM8K['force'] if force is None else force
@@ -27021,9 +27038,12 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
                                    for it in items], None, list(ids.values()))
         else:
             raise ValueError(f"format is 'completion' or 'chat', not {fmt!r}")
+        how = dict((decoding or {}).get(fmt) or {})
+        if how.get('strategy', 'greedy') != 'greedy':
+            how.setdefault('seed', [_gsm8k_seed(it['id']) for it in items])
         gens = d2l.generate(model, tokenizer, prompts, budget[fmt],
                             eos_token_ids=eos, stop=stop,
-                            batch_size=batch[fmt])
+                            batch_size=batch[fmt], **how)
         if fmt == 'chat':
             preds = [gsm8k_chat_answer(g.text, g.finish_reason)
                      for g in gens]
@@ -27125,27 +27145,35 @@ def _cpt_gsm8k_one(folder, ident, model_fn, items):
         d2l._check_config(res, ident, path)
         return res
     model, tok = model_fn()
-    res = score_gsm8k(model, tok, items)
+    res = score_gsm8k(model, tok, items, decoding=_CPT_GSM8K['decoding'])
     os.makedirs(folder, exist_ok=True)
     d2l._write_result(path, 'json-table', res, dict(config=ident, label=''))
     return res
 
-def _cpt_gsm8k_all(cfgs, arms=None):
+def _cpt_gsm8k_settings():
+    """The GSM8K settings of every cached file and of the T2 result's
+    configuration: _CPT_GSM8K (decoding included), the batch sizes and the
+    scorer's version."""
+    return d2l._jsonable(dict(_CPT_GSM8K, batch=_GSM8K_BATCH,
+                              scorer=_GSM8K_SCORER))
+
+def _cpt_gsm8k_all(cfgs, arms=None, base=True):
     """GSM8K in both formats for the base and the final weights of every
     arm in arms (default: all of cfgs; T2), one Transformers model whose
     weights are swapped per arm; the settings of every cached file include
-    the batch sizes (batched greedy decoding in bf16 is not
+    the batch sizes (batched decoding in bf16 is not
     batch-invariant) and the scorer's version. Processes on separate
     cards fill the same per-model files with arms=() (the base only) and
-    arms=[arm], which the merge then reads back; the result keeps only the
-    columns of _CPT_COLUMNS['gsm8k'] (no reply text)."""
+    arms=[arm], which the merge then reads back; base=False leaves the
+    base out (an arm's process then needs no base file: a sampled reply
+    depends on its item's seed, not on what ran before); the result keeps
+    only the columns of _CPT_COLUMNS['gsm8k'] (no reply text)."""
     cfg0 = next(iter(cfgs.values()))
     arms = list(cfgs) if arms is None else list(arms)
     if set(arms) - set(cfgs):
         raise ValueError(f'no configuration for arms {set(arms) - set(cfgs)}')
     items = gsm8k_items(_CPT_GSM8K['n'], _CPT_GSM8K['seed'])
-    settings = d2l._jsonable(dict(_CPT_GSM8K, batch=_GSM8K_BATCH,
-                                  scorer=_GSM8K_SCORER))
+    settings = _cpt_gsm8k_settings()
     hf = {}
 
     def model(path=None):  # loaded once, on first need
@@ -27161,7 +27189,7 @@ def _cpt_gsm8k_all(cfgs, arms=None):
     out = [_cpt_gsm8k_one(
         os.path.join(d2l._job_root(), 'cpt', 't2-base'), dict(
             settings=settings, base=_cpt_base_id(cfg0)), model,
-        items).assign(arm='base')]
+        items).assign(arm='base')] if base else []
     for arm in arms:
         cfg = cfgs[arm]
         path = os.path.join(_cpt_job(cfg), 'ckpt',
@@ -27624,11 +27652,13 @@ def _cpt_merge(parts, cfgs):
 
 def _cpt_config(arms, base, tokens, seq_len, batch_tokens, warmup=10,
                 final_frac=0.1):
-    """The configuration stored with a cpt_arms result (data included)."""
+    """The configuration stored with a cpt_arms result (data included;
+    T2 also the GSM8K settings, which only T2 scores)."""
     tier = 't2' if base.startswith('Qwen/') else 't1'
-    return dict(arms=arms, base=base, tokens=tokens, seq_len=seq_len,
-                batch_tokens=batch_tokens, warmup=warmup,
-                final_frac=final_frac, data=_cpt_data_id(tier))
+    out = dict(arms=arms, base=base, tokens=tokens, seq_len=seq_len,
+               batch_tokens=batch_tokens, warmup=warmup,
+               final_frac=final_frac, data=_cpt_data_id(tier))
+    return dict(out, gsm8k=_cpt_gsm8k_settings()) if tier == 't2' else out
 
 def cpt_arms(arms, base, tokens, seq_len, batch_tokens, warmup=10,
              final_frac=0.1):

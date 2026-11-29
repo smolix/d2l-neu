@@ -1703,6 +1703,65 @@ class GSM8KTest(unittest.TestCase):
                          '1800')
         self.assertEqual(ans('</think> \\boxed{x} so 18', 'eos'), '18')
 
+    def test_sampled_chat(self):
+        """The CPT setting samples chat replies with Qwen3's thinking-mode
+        settings and a seed per item id; completion and forced answers stay
+        greedy; _cpt_gsm8k_one passes the setting."""
+        self.assertEqual(d2l._CPT_GSM8K['decoding'], dict(chat=dict(
+            strategy='sample', temperature=0.6, p=0.95, k=20)))
+        items = [dict(id=str(i), question=f'q{i}', prompt=f'P{i}',
+                      reference='18') for i in (7, 3)]
+        calls = []
+
+        def generate(model, tok, prompts, max_new, **kw):
+            calls.append((prompts, kw))
+            return [Gen('<think> 18', 'length', max_new) if kw['stop'] != [
+                '}'] else Gen('18', 'stop') for _ in prompts]
+        with mock.patch.object(d2l, 'generate', generate):
+            d2l.score_gsm8k(None, FakeChatTokenizer(), items,
+                            decoding=d2l._CPT_GSM8K['decoding'])
+            comp, chat, forced = [kw for _, kw in calls]
+            calls.clear()
+            d2l.score_gsm8k(None, FakeChatTokenizer(), items[::-1],
+                            formats=('chat',),
+                            decoding=d2l._CPT_GSM8K['decoding'])
+        self.assertEqual({k: chat[k] for k in ('strategy', 'temperature',
+                                               'p', 'k')},
+                         d2l._CPT_GSM8K['decoding']['chat'])
+        self.assertEqual(chat['seed'], [d2l._gsm8k_seed('7'),
+                                        d2l._gsm8k_seed('3')])
+        self.assertEqual(calls[0][1]['seed'], chat['seed'][::-1])  # by id
+        self.assertNotEqual(*chat['seed'])
+        self.assertEqual(d2l._gsm8k_seed('7'), zlib.crc32(b'gsm8k:7'))
+        for kw in (comp, forced):
+            self.assertEqual((kw.get('strategy', 'greedy'), 'seed' in kw),
+                             ('greedy', False))
+        got = {}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                d2l, 'score_gsm8k', lambda *a, **kw: got.update(kw) or
+                pd.DataFrame({'score': [1.0]})), mock.patch.object(
+                d2l, '_write_result', lambda *a, **kw: None):
+            d2l._cpt_gsm8k_one(tmp, {}, lambda: (None, None), items)
+        self.assertEqual(got['decoding'], d2l._CPT_GSM8K['decoding'])
+
+    def test_settings_in_config(self):
+        """The GSM8K settings (decoding included) are part of the T2
+        result's configuration and of every cached file; T1 has none."""
+        ids = lambda tier: dict(tier=tier)
+        with mock.patch.object(d2l, '_cpt_data_id', ids):
+            t2 = d2l._cpt_config({}, 'Qwen/Qwen3-0.6B-Base', 1, 2, 4)
+            t1 = d2l._cpt_config({}, 'ref', 1, 2, 4)
+            greedy = dict(d2l._CPT_GSM8K, decoding={})
+            with mock.patch.object(d2l, '_CPT_GSM8K', greedy):
+                t2g = d2l._cpt_config({}, 'Qwen/Qwen3-0.6B-Base', 1, 2, 4)
+        self.assertEqual(t2['gsm8k'], d2l._cpt_gsm8k_settings())
+        self.assertEqual(t2['gsm8k']['decoding']['chat']['temperature'],
+                         0.6)
+        self.assertEqual((t2['gsm8k']['batch'], t2['gsm8k']['scorer']),
+                         (d2l._GSM8K_BATCH, d2l._GSM8K_SCORER))
+        self.assertNotEqual(t2g['gsm8k'], t2['gsm8k'])
+        self.assertNotIn('gsm8k', t1)
+
     def test_force_prompt(self):
         cue = 'The final answer is $\\boxed{'
         self.assertEqual(d2l.gsm8k_force_prompt('P', '<think> 3 + 15'),
@@ -1745,7 +1804,7 @@ class GSM8KTest(unittest.TestCase):
         # forcing: only the cut reply (1) and the never-closed one (2)
         self.assertEqual(forced[1], [d2l.gsm8k_force_prompt(
             chat[1][i], replies['chat'][i].text) for i in (1, 2)])
-        self.assertEqual((forced[2], forced[3]['batch_size']), (32, 8))
+        self.assertEqual((forced[2], forced[3]['batch_size']), (32, 2))
         with mock.patch.object(d2l, 'generate', generate):
             calls.clear()
             off = d2l.score_gsm8k(None, FakeChatTokenizer(), items,
@@ -1757,8 +1816,11 @@ class GSM8KTest(unittest.TestCase):
                          ('completion', 'P0', 256, ['Q:'], [151643]))
         self.assertEqual((chat[1][0], chat[2], chat[3]['stop'],
                           sorted(chat[3]['eos_token_ids'])),
-                         (d2l.gsm8k_chat_prompt('q0'), 4096, None,
+                         (d2l.gsm8k_chat_prompt('q0'), 16384, None,
                           [151643, 151645]))
+        # without decoding every format decodes greedily
+        self.assertEqual({c[3].get('strategy', 'greedy') for c in calls},
+                         {'greedy'})
         r = res.set_index(['format', 'item_id'])
         self.assertEqual(list(r.loc['chat', 'score']), [1, 0, 0, 1, 0])
         self.assertEqual(list(r.loc['chat', 'forced']), [1, 1, 0, 1, 0])
@@ -1845,7 +1907,7 @@ class GSM8KTest(unittest.TestCase):
                                 t2['seq_len'], t2['batch_tokens'], 10, 0.1)
         log = []
 
-        def score(model, tok, items):
+        def score(model, tok, items, decoding=None):
             log.append(('score', model['w']))
             return pd.DataFrame(dict(format=['chat'], item_id=['0'],
                                      score=[1.0], forced=[1.0], cut=[False],
@@ -1907,7 +1969,7 @@ class GSM8KTest(unittest.TestCase):
                                 t2['seq_len'], t2['batch_tokens'], 10, 0.1)
         log, n = [], [0]
 
-        def score(model, tok, items):
+        def score(model, tok, items, decoding=None):
             log.append(('score', model['w']))
             n[0] += 1  # the order in which the models were scored
             return pd.DataFrame(dict(format=['chat'], item_id=['0'],
@@ -1929,6 +1991,12 @@ class GSM8KTest(unittest.TestCase):
                 mock.patch.object(d2l, '_file_id', lambda p: p), \
                 mock.patch.object(d2l, '_cpt_base_id',
                                   lambda cfg: ['qwen', 'rev']):
+            alone = d2l._cpt_gsm8k_all(cfgs, arms=['B'], base=False)
+            self.assertEqual(list(alone['arm']), ['B'])  # no base needed
+            self.assertEqual([k for k, _ in log], ['load', 'score'])
+            self.assertFalse(os.path.exists(os.path.join(
+                root, 'cpt', 't2-base', 'gsm8k.json.gz')))
+            log.clear()
             base = d2l._cpt_gsm8k_all(cfgs, arms=())
             self.assertEqual(list(base['arm']), ['base'])
             self.assertEqual(log, [('score', 'base')])
@@ -1936,6 +2004,9 @@ class GSM8KTest(unittest.TestCase):
                 log.clear()
                 one = d2l._cpt_gsm8k_all(cfgs, arms=[arm])
                 self.assertEqual(list(one['arm']), ['base', arm])
+                if arm == 'B':  # scored above, read back
+                    self.assertEqual(log, [])
+                    continue
                 self.assertEqual([k for k, _ in log], ['load', 'score'])
                 self.assertIn(f't2-{d2l._arm_slug(arm)}', log[0][1])
             log.clear()
@@ -1943,8 +2014,8 @@ class GSM8KTest(unittest.TestCase):
             self.assertEqual(log, [])
             self.assertEqual(list(merged['arm']), ['base', 'A', 'B', 'C',
                                                    'A′'])
-            self.assertEqual(list(merged['score']), [1.0, 4.0, 5.0, 2.0,
-                                                     3.0])
+            self.assertEqual(list(merged['score']), [2.0, 5.0, 1.0, 3.0,
+                                                     4.0])  # B scored first
             with self.assertRaisesRegex(ValueError, 'no configuration'):
                 d2l._cpt_gsm8k_all(cfgs, arms=['D'])
 

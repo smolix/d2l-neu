@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:553e3dcc2e33be7849b65dc2dc3086345d713a1b70b00b37c4cda8e9316b155e",
+    "d2l_lib_fingerprint": "sha256:d0eee0b00ac7ca2d5cbac10b2e0c8dfaf16d95e2d766bd178d8d46ad63c1e9bb",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -58,7 +58,7 @@
           "mime": "image/svg+xml",
           "asset": "budgets/budgets-lifetime-cost-1.svg",
           "bytes": 41308,
-          "sha256": "sha256:a4a0635fe07f1dd873ccecc212dfab1c12f93e45165001e9db48c1d412e785d8"
+          "sha256": "sha256:c4b595e87f25a97ae737640858c3da2552b50ffda301968e197ca910bcb578ae"
         }
       ]
     },
@@ -76,7 +76,7 @@
           "mime": "image/svg+xml",
           "asset": "budgets/budgets-ratio-band-1.svg",
           "bytes": 44498,
-          "sha256": "sha256:2b8bce5317e07a3876b19f860f338544832f18ad887ea222574dc3d51477ec8f"
+          "sha256": "sha256:b1f670d09e6079df36f1c89cc2b70807d00ec594d810a45920e511c87995a2d7"
         }
       ]
     },
@@ -105,7 +105,7 @@
           "mime": "image/svg+xml",
           "asset": "budgets/budgets-decode-rates-1.svg",
           "bytes": 36896,
-          "sha256": "sha256:d9671a9790295f17ebe5306cdc3a10956b328c71b3b25e6e681c9c8acb1a97c3"
+          "sha256": "sha256:fae2b59408b87a88b4a3e22c1bca01f0b3599913e01927c4feda24d5d748a836"
         }
       ]
     },
@@ -123,7 +123,7 @@
           "mime": "image/svg+xml",
           "asset": "budgets/budgets-anatomy-of-a-batch-1-step-1.svg",
           "bytes": 35745,
-          "sha256": "sha256:b94dd391a9384e953e1c93ba5321f2b03ef5c5ce61d1d62edd524f311439f906"
+          "sha256": "sha256:10e804f8928749636e93a7a12cde85a07e7c61d2d94d77a91249cf20f4ab5c74"
         }
       ]
     },
@@ -152,7 +152,7 @@
           "mime": "image/svg+xml",
           "asset": "budgets/budgets-repeated-data-1.svg",
           "bytes": 34479,
-          "sha256": "sha256:d052b15e28bbb083f4ee00d1edbb4fab0e5b737735a2ada3cbee3a8092cfd791"
+          "sha256": "sha256:2ae3766141e69e9fe9763ef9cf0781a5cab1f01e6e9c6249e997ba26c7ee9470"
         }
       ]
     },
@@ -224,7 +224,7 @@
           "mime": "image/svg+xml",
           "asset": "budgets/budgets-withheld-1.svg",
           "bytes": 48053,
-          "sha256": "sha256:3b40c67a9fc5e1f3e5434333af2ab193beec89f269135ca680d222421c1e6ce3"
+          "sha256": "sha256:982d8d387b91206c1275ffae53070848b36887344d7203c1b89d7953f27a1e5e"
         }
       ]
     },

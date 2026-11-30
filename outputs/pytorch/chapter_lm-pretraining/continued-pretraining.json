@@ -47,7 +47,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-quadratic-1.svg",
           "bytes": 26206,
-          "sha256": "sha256:55dc80672a6ba2353f3f7508101ffa80f21fc9429326d0d4d6b0915090791d60"
+          "sha256": "sha256:647acb290e3e3bad5874f8b65e57830695bf2d81c9c134e7610801627b8c95a4"
         }
       ]
     },
@@ -105,18 +105,18 @@
       ]
     },
     "continued-pretraining-data": {
-      "code_fingerprint": "sha256:e32abe9afa6c7a820bb4e4ce469ab6ab428edf384e7355a4a96ddc8a6485363d",
+      "code_fingerprint": "sha256:f3824557c58da6b2d01b645ccab35a1c47140a6245a4461e964c8131de45559e",
       "kind": "text",
       "outputs": [
         {
           "type": "stream",
           "name": "stdout",
-          "text": "                  stream documents tokens (Qwen)                                      source      licence\ndomain: reasoning traces    98,238    84,004,238 OpenThoughts3-1.2M + NuminaMath-CoT, ChatML   Apache-2.0\n     replay: FineWeb-Edu    23,247    24,000,050                        FineWeb-Edu file 005       ODC-By\n    val: held-out traces       196     2,204,992                           question-disjoint   Apache-2.0\n        val: FineWeb-Edu     8,341     8,218,474                      FineWeb-Edu validation       ODC-By\n           held-out book        46       386,078                               never trained CC BY-SA 4.0\n"
+          "text": "                  stream   docs Qwen tokens                                      source      licence\ndomain: reasoning traces 98,238  84,004,238 OpenThoughts3-1.2M + NuminaMath-CoT, ChatML   Apache-2.0\n     replay: FineWeb-Edu 23,247  24,000,050                        FineWeb-Edu file 005       ODC-By\n    val: held-out traces    196   2,204,992                           question-disjoint   Apache-2.0\n        val: FineWeb-Edu  8,341   8,218,474                      FineWeb-Edu validation       ODC-By\n           held-out book     46     386,078                               never trained CC BY-SA 4.0\n"
         }
       ]
     },
     "continued-pretraining-arms": {
-      "code_fingerprint": "sha256:741c2ae6aadc064e42947758b3ffe19816948bdacb69321bddea0cebaa7ef30a",
+      "code_fingerprint": "sha256:f291ff3ebe8a9a5442bb5ae87030135b96967aa087f44bef7afb2812f4669fcb",
       "kind": "mixed",
       "outputs": [
         {
@@ -129,12 +129,12 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-arms-1.svg",
           "bytes": 53218,
-          "sha256": "sha256:a5d6a00e0fcd23f2b6532744bb98170b94452b84c8623a53b73cbb0817c6af9e"
+          "sha256": "sha256:ea8ed88561d10962bf2a2ef71c3303cc95b4628c7f2e284ab159df8c9fe88797"
         }
       ]
     },
     "continued-pretraining-gsm8k": {
-      "code_fingerprint": "sha256:e7f00a0bf69710aac1f8edcba0c25c307a91cf09b49cc37d95d0cb632c9b8194",
+      "code_fingerprint": "sha256:3c3ec958fd7a94588049ad264dd2e92977f7289522748f18b923992467321457",
       "kind": "text",
       "outputs": [
         {
@@ -145,12 +145,12 @@
       ]
     },
     "continued-pretraining-rewarm-bump": {
-      "code_fingerprint": "sha256:6e08aa1a13f9d72d83e1a4e2dbb438644eee881298b81f9fc02c296c6c0776ad",
+      "code_fingerprint": "sha256:f1cfc949c2f585c6c6dadd5323e3e82d5890c5fa077fdae170b3df5a4b7e14aa",
       "kind": "text",
       "outputs": []
     },
     "continued-pretraining-bump-table": {
-      "code_fingerprint": "sha256:df4ec653fd9e299d62e8606b32d76676feb6b3e9371f4c3619a818c872f58e27",
+      "code_fingerprint": "sha256:05ceedfda9fc9cf37a10554b2fb28460fb82ca32ebab7fc0dee8005b32b723ef",
       "kind": "text",
       "outputs": [
         {
@@ -161,7 +161,7 @@
       ]
     },
     "continued-pretraining-frontier": {
-      "code_fingerprint": "sha256:88152357afa1b95ce4dd787e6037fd171a893fced21d2aa49680e75221948641",
+      "code_fingerprint": "sha256:1bcb2773b8529f188c9b2dacd4f44044a78de3006667d796b4ddd7922797fe17",
       "kind": "mixed",
       "outputs": [
         {
@@ -174,12 +174,12 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-frontier-1.svg",
           "bytes": 38794,
-          "sha256": "sha256:8fcdb85d4e126a996fcdd32f60ad922ba7f3a91654745129d142909938066cd2"
+          "sha256": "sha256:bb21bb87c46064142c8c9ad0bee414e905910442d4c2e79fd69b853891f18e4d"
         }
       ]
     },
     "continued-pretraining-frontier-chord": {
-      "code_fingerprint": "sha256:e2ddec96b1a8001138292df2ca4ac15a19b66037a3c49c8270f7fbcd9fe4b3a3",
+      "code_fingerprint": "sha256:44685620bb019a0b2724ee1bb933293a17946a7d4c20fc01356931817d3d3ed6",
       "kind": "text",
       "outputs": [
         {
@@ -190,7 +190,7 @@
       ]
     },
     "continued-pretraining-equal-tokens": {
-      "code_fingerprint": "sha256:6f0ed23207b5fa484bbe1aae77f83c0c88b485497218b9d338176d6de5c5ecae",
+      "code_fingerprint": "sha256:1649f7e826be4f3dff0e5ce4f578f2dc4e973ca53eb3814370bd646beb5c9f0e",
       "kind": "text",
       "outputs": [
         {
@@ -201,7 +201,7 @@
       ]
     },
     "continued-pretraining-suite-deltas": {
-      "code_fingerprint": "sha256:87c1a6e90d3b97b7c02ecd92dc970b673f55bc30180b8b8a900ba5bac260e75a",
+      "code_fingerprint": "sha256:816e9b72a6790d6decb49a94d191dbb87448ceb4aac5780ec6fa5141090dcf9a",
       "kind": "text",
       "outputs": [
         {
@@ -227,7 +227,7 @@
       ]
     },
     "continued-pretraining-t1-arms": {
-      "code_fingerprint": "sha256:e4032d41d3ac37ac4433a9b78fea2fafe8892a5d9e5a681971a10cd611fc7d9a",
+      "code_fingerprint": "sha256:9c768e27298bfb99d8f57f7bb799c7c0752e5c0d80075aa178d0f23a541f02bc",
       "kind": "text",
       "outputs": [
         {
@@ -238,7 +238,7 @@
       ]
     },
     "continued-pretraining-smollm3": {
-      "code_fingerprint": "sha256:1a61a8a17ca4d52eb080fd7a9517685f3021b8d1bd177353a8c1c243e4ebb070",
+      "code_fingerprint": "sha256:65eb290727d9402d9d893122f717beb32ea752b9f2c6ff90bfca665cc2eb0441",
       "kind": "mixed",
       "outputs": [
         {
@@ -251,12 +251,12 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-smollm3-1.svg",
           "bytes": 64881,
-          "sha256": "sha256:364d43c5262e3867275ff940e8bc3fe63e0bce891be9f44e671367b116f69e99"
+          "sha256": "sha256:864ded3334b83090e45eeebd49197dcdb94f0663cfef666ce0834288bc52839e"
         }
       ]
     },
     "continued-pretraining-stage-deltas": {
-      "code_fingerprint": "sha256:b3217a12c542ac205753740471781d6cd282fa023da12075ce67c9d31398972a",
+      "code_fingerprint": "sha256:32f0d793931cd148244cfa61d7c5928567efba54411dd755b5c8bdf108d6b10e",
       "kind": "text",
       "outputs": [
         {
@@ -267,7 +267,7 @@
       ]
     },
     "continued-pretraining-smollm3-calibration": {
-      "code_fingerprint": "sha256:a1f0c88c4f2733e5fa14777e7c77729d539bcb37caea3a5391fbdd8eba61be06",
+      "code_fingerprint": "sha256:3f4ccffd447b4f796e728cda802a5c96c5e70fd13888622d3753dac6b32e3986",
       "kind": "mixed",
       "outputs": [
         {
@@ -280,12 +280,12 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-smollm3-calibration-1.svg",
           "bytes": 36741,
-          "sha256": "sha256:a112407543dc67110a04ab066097b4223062eb2ebc31e925b9f0368a06d4c15b"
+          "sha256": "sha256:296eb8d16cd22010953613d7f0d31249d0428e7ed935e3c0bc517505f77cf601"
         }
       ]
     },
     "continued-pretraining-smollm3-live": {
-      "code_fingerprint": "sha256:1c94e617212a1c36c02df53646449ec4ee69e0a4ba87cdc98355f3a124d15052",
+      "code_fingerprint": "sha256:d42f5bb3b038041f01b71470f42f6692ba91ee1592124b3ca3dfa101052c797a",
       "kind": "text",
       "outputs": [
         {

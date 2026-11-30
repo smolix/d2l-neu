@@ -387,16 +387,74 @@ def luatex_preamble(text: str) -> str:
 # ── PowerPoint ───────────────────────────────────────────────────────
 
 RTL_CHARS = re.compile('[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefe]')   # Hebrew, Arabic
+BODY = re.compile(r'<(p|a):txBody>.*?</\1:txBody>', re.S)
 PARA = re.compile(r'<a:p>(.*?)</a:p>', re.S)
 TEXT = re.compile(r'<a:t>([^<]*)</a:t>')
+RUN = re.compile(r'<a:r>.*?</a:r>', re.S)
+# pandoc's pptx writer sets code, inline and block, in Consolas
+# (slides_to_pptx.py passes monofont=Consolas; pptx_fit.py finds code the
+# same way)
+CODE_FONT = 'typeface="Consolas"'
+# LEFT-TO-RIGHT EMBEDDING ... POP DIRECTIONAL FORMATTING around inline code in
+# a right-to-left paragraph: the classic embedding, which PowerPoint and
+# LibreOffice both honour (the isolates U+2066..2069 are newer)
+LRE, PDF = '\u202a', '\u202c'
 
 
-def _rtl_para(m) -> str:
-    """One <a:p>: right to left (rtl="1", right-aligned unless centred)
-    when its text has a right-to-left letter."""
-    body = m.group(1)
-    if not RTL_CHARS.search(''.join(TEXT.findall(body))):
-        return m.group(0)
+def _bullet_none(body: str) -> bool:
+    """Whether a paragraph's properties say <a:buNone/> (no bullet or number)."""
+    pm = re.match(r'<a:pPr\b[^>]*?(/?)>', body)
+    if not pm or pm.group(1):
+        return False
+    end = body.find('</a:pPr>')
+    return '<a:buNone' in body[:end]
+
+
+def _is_code_block(body: str) -> bool:
+    """A code-block paragraph: every run with text in the code font, and no
+    bullet or number (a list item may hold nothing but inline code)."""
+    runs = [r for r in RUN.findall(body) if re.search(r'<a:t>[^<]*\S', r)]
+    return bool(runs) and all(CODE_FONT in r for r in runs) and _bullet_none(body)
+
+
+def _ltr_run(r: str, all_runs: bool = False) -> str:
+    """A run of a right-to-left paragraph. Inline code (or, with `all_runs`,
+    any run: a list item with no right-to-left letter holds only code or
+    math) gets its text embedded left to right; inline code also the code
+    font for complex script where it has no right-to-left letter: next to
+    Arabic the digits and punctuation of `(256, 1, 28)` count as complex
+    script and were set in the Arabic sans."""
+    code = CODE_FONT in r
+    if not (code or all_runs):
+        return r
+    if code and '<a:cs ' not in r and not RTL_CHARS.search(''.join(TEXT.findall(r))):
+        r = re.sub(r'(<a:latin typeface="Consolas"\s*/>)', r'\1<a:cs typeface="Consolas" />', r,
+                   count=1)
+    return TEXT.sub(lambda t: (f'<a:t>{LRE}{t.group(1)}{PDF}</a:t>'
+                               if t.group(1).strip() and not t.group(1).startswith(LRE)
+                               else t.group(0)), r)
+
+
+def _turns(body: str, lists: bool = True) -> bool:
+    """Whether a paragraph of a right-to-left text body turns right to left:
+    with a right-to-left letter, unless it is a code block; with `lists`,
+    a list item without one too (only inline code or math), which had stood
+    left-aligned with its number outside the right-to-left list."""
+    if _is_code_block(body):
+        return False
+    if RTL_CHARS.search(''.join(TEXT.findall(body))):
+        return True
+    return (lists and not _bullet_none(body) and '<m:oMathPara' not in body
+            and bool(re.search(r'<(?:a|m):t>[^<]*\S', body)))
+
+
+def _rtl_para(body: str) -> str:
+    """A paragraph (the inside of <a:p>) right to left: rtl="1",
+    right-aligned unless centred, inline code left to right (`_ltr_run`).
+    The bidi algorithm had set `(256, 1, 28)` as "(28 ,1 ,256)" and moved
+    the closing parenthesis of `f(256, -1)` to the far end."""
+    ltr_only = not RTL_CHARS.search(''.join(TEXT.findall(body)))
+    body = RUN.sub(lambda r: _ltr_run(r.group(0), ltr_only), body)
     pm = re.match(r'<a:pPr\b([^>]*?)(/?)>', body)
     if not pm:
         return '<a:p><a:pPr rtl="1" algn="r"/>' + body + '</a:p>'
@@ -408,8 +466,55 @@ def _rtl_para(m) -> str:
     return f'<a:p><a:pPr{attrs}{pm.group(2)}>' + body[pm.end():] + '</a:p>'
 
 
+def _rtl_bodies(xml: str, lists: bool = True, follow: list | None = None) -> tuple:
+    """(xml with the paragraphs of each text body that holds right-to-left
+    text set right to left where `_turns` says so, one bool per paragraph:
+    turned). XML without text bodies counts as one body. With `follow` (the
+    choices for the same paragraphs elsewhere), a paragraph without a
+    right-to-left letter turns as its counterpart did."""
+    turned = []
+    def body(xml_body):
+        paras = PARA.findall(xml_body)
+        if not any(RTL_CHARS.search(''.join(TEXT.findall(q))) for q in paras):
+            turned.extend([False] * len(paras))
+            return xml_body
+        def para(m):
+            k = len(turned)
+            t = _turns(m.group(1), lists)
+            if (follow is not None and not t and k < len(follow) and follow[k]
+                    and not _is_code_block(m.group(1))):
+                t = True
+            turned.append(t)
+            return _rtl_para(m.group(1)) if t else m.group(0)
+        return PARA.sub(para, xml_body)
+    if BODY.search(xml):
+        out = BODY.sub(lambda m: body(m.group(0)), xml)
+    else:
+        out = body(xml) if '<a:p>' in xml else xml
+    return out, turned
+
+
+ALTERNATE = re.compile(r'(<mc:Choice\b.*?</mc:Choice>)(\s*)(<mc:Fallback>.*?</mc:Fallback>)', re.S)
+
+
 def rtl_pptx_xml(xml: str) -> str:
-    return PARA.sub(_rtl_para, xml)
+    """A slide's XML with each text body (shape or table cell) set by
+    `_rtl_bodies`. A shape with math comes twice: mc:Choice with the math as
+    OMML (PowerPoint 2010 and later) and mc:Fallback with it as plain text
+    (LibreOffice shows that one). There a display equation looks like any
+    list item, so a Fallback paragraph without a right-to-left letter turns
+    only where its Choice counterpart did (the same paragraphs in the same
+    order, as pandoc writes them; otherwise it stays)."""
+    out, pos = [], 0
+    for m in ALTERNATE.finditer(xml):
+        out.append(_rtl_bodies(xml[pos:m.start()])[0])
+        choice, turned = _rtl_bodies(m.group(1))
+        fb = m.group(3)
+        same = len(PARA.findall(fb)) == len(turned)
+        out.append(choice + m.group(2) + _rtl_bodies(fb, False, turned if same else None)[0])
+        pos = m.end()
+    out.append(_rtl_bodies(xml[pos:])[0])
+    return ''.join(out)
 
 
 def rtl_pptx(path: Path):

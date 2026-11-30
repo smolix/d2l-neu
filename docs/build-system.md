@@ -1975,8 +1975,22 @@ What changes for such a locale (the code is in `tools/rtl.py`):
   Arabic sans gets `Scale=` from `rtl.match_scale` (its alef as tall as
   Source Sans 3's capitals: 0.92 for Noto Sans Arabic; docs/slides.md).
 - **`slides_to_pptx.py`** (for any `dir: rtl` locale) sets `rtl="1"` and right
-  alignment on every paragraph with a right-to-left letter (`rtl.rtl_pptx`);
-  pandoc's pptx writer leaves them left to right.
+  alignment on every paragraph with a right-to-left letter (`rtl.rtl_pptx`,
+  after `pptx_fit`); pandoc's pptx writer leaves them left to right. Code
+  stays left to right: code blocks (Consolas runs only, no bullet) keep their
+  direction even with an Arabic letter in them; inline code in a
+  right-to-left paragraph is wrapped in LEFT-TO-RIGHT EMBEDDING U+202A ...
+  POP DIRECTIONAL FORMATTING U+202C and gets Consolas as its complex-script
+  font too (without them the bidi algorithm set the numbers of
+  `(256, 1, 28, 28)` in reverse order, moved the `)` of `data.describe()` to the far end, and
+  set digits next to Arabic in the Arabic sans). A list item with no
+  right-to-left letter (inline code or math only) in a text body with Arabic
+  turns too, so its number sits in the right-to-left list; in an
+  `mc:Fallback` (math as plain text, the copy LibreOffice shows) such a
+  paragraph turns only where its `mc:Choice` counterpart did, so display
+  equations stay put. The Beamer decks and the book need no such step:
+  babel's `\foreignlanguage{english}` around `\texttt` (the preamble's
+  `\texttt`) already sets inline code left to right.
 
 The preamble, and why each part is there (each fixes a failure seen in the
 Arabic test renders, 2026-11):

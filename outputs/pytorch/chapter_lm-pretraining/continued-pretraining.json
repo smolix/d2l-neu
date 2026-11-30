@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:18c0161072a997abbe02d0dc88518feeb5f42bc20b2a3e5f1e870c00bec710d8",
+    "d2l_lib_fingerprint": "sha256:1e4476df73f448fcc3b8c2121eae6d3b601697ae7517351f8081e32c6420a01c",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -29,7 +29,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "after 3.9M trace tokens (arm A): held-out trace loss 1.63 → 1.43 nats/token\ngeneral web text: 2.65 → 2.86\nsuite (6 tasks, mean accuracy): 61.6% → 63.0%\n"
+          "text": "after 3.9M trace tokens (arm A): held-out trace loss 1.63 → 1.47 nats/token\ngeneral web text: 2.65 → 2.81\nsuite (6 tasks, mean accuracy): 61.6% → 61.7%\n"
         }
       ]
     },
@@ -47,7 +47,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-quadratic-1.svg",
           "bytes": 26206,
-          "sha256": "sha256:f18c104bfa60497983c7ec9b7d3b081ee415acabc504a4ed53f7fcf6bdac1a29"
+          "sha256": "sha256:55dc80672a6ba2353f3f7508101ffa80f21fc9429326d0d4d6b0915090791d60"
         }
       ]
     },
@@ -111,7 +111,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "                  stream documents tokens (Qwen)                     source      licence\ndomain: reasoning traces     7,603    84,004,498 OpenThoughts3-1.2M, ChatML   Apache-2.0\n     replay: FineWeb-Edu    23,247    24,000,050       FineWeb-Edu file 005       ODC-By\n    val: held-out traces       196     2,204,992          question-disjoint   Apache-2.0\n        val: FineWeb-Edu     8,341     8,218,474     FineWeb-Edu validation       ODC-By\n           held-out book        46       386,078              never trained CC BY-SA 4.0\n"
+          "text": "                  stream documents tokens (Qwen)                                      source      licence\ndomain: reasoning traces    98,238    84,004,238 OpenThoughts3-1.2M + NuminaMath-CoT, ChatML   Apache-2.0\n     replay: FineWeb-Edu    23,247    24,000,050                        FineWeb-Edu file 005       ODC-By\n    val: held-out traces       196     2,204,992                           question-disjoint   Apache-2.0\n        val: FineWeb-Edu     8,341     8,218,474                      FineWeb-Edu validation       ODC-By\n           held-out book        46       386,078                               never trained CC BY-SA 4.0\n"
         }
       ]
     },
@@ -122,14 +122,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": " arm  trace loss  general loss  book loss suite mean GSM8K chat\nbase       1.663         2.650      2.052      61.6%       6.2%\n   A       1.302         2.881      2.214      60.6%       0.0%\n   B       1.313         2.694      2.152      61.5%       0.0%\n   C       1.357         2.716      2.120      62.0%       0.0%\n  A′       1.302         2.879      2.211      61.7%       0.0%\n"
+          "text": " arm  trace loss  general loss  book loss suite mean GSM8K chat\nbase       1.663         2.650      2.052      61.6%      11.8%\n   A       1.351         2.853      2.187      60.7%      57.0%\n   B       1.360         2.691      2.133      60.6%      55.2%\n   C       1.395         2.697      2.088      62.5%      31.2%\n  A′       1.351         2.853      2.186      61.9%      54.6%\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-arms-1.svg",
-          "bytes": 55057,
-          "sha256": "sha256:4f330541a368ae0d1fd27e54f6fc5e0a2a138792195dd7c12fa94d07d69946bd"
+          "bytes": 53218,
+          "sha256": "sha256:a5d6a00e0fcd23f2b6532744bb98170b94452b84c8623a53b73cbb0817c6af9e"
         }
       ]
     },
@@ -140,7 +140,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "model 8-shot chat forced  cut no </think> 8-shot chat tokens\n base  60.2% 6.2%  13.0%  86%          0%                 0%\n    A  46.8% 0.0%  38.0% 100%        100%                 0%\n    B  50.2% 0.0%  44.8% 100%        100%                 0%\n    C  59.6% 0.0%  48.2% 100%        100%                 0%\n   A′  45.6% 0.0%  44.6% 100%        100%                 0%\nchange against the base, points [95% CI, paired items]\narm               8-shot              chat               forced\n  A  -13.4 [-17.8, -9.0] -6.2 [-8.4, -4.2] +25.0 [+20.0, +30.0]\n  B  -10.0 [-14.2, -5.6] -6.2 [-8.4, -4.2] +31.8 [+26.8, +36.6]\n  C    -0.6 [-4.6, +3.4] -6.2 [-8.4, -4.2] +35.2 [+30.2, +40.2]\n A′ -14.6 [-19.0, -10.2] -6.2 [-8.4, -4.2] +31.6 [+26.6, +36.6]\n"
+          "text": "model 8-shot  chat forced cut no </think> 8-shot chat tokens\n base  60.2% 11.8%  14.2% 72%          0%                 0%\n    A  57.4% 57.0%  57.0%  1%          1%                23%\n    B  53.0% 55.2%  55.4%  1%          1%                14%\n    C  57.8% 31.2%  47.8%  0%         27%                13%\n   A′  55.6% 54.6%  54.6%  1%          1%                26%\nchange against the base, points [95% CI, paired items]\narm             8-shot                 chat               forced\n  A  -2.8 [-6.8, +1.0] +45.2 [+40.4, +50.0] +42.8 [+37.8, +47.8]\n  B -7.2 [-11.0, -3.6] +43.4 [+38.4, +48.2] +41.2 [+36.2, +46.2]\n  C  -2.4 [-6.0, +1.2] +19.4 [+14.8, +23.8] +33.6 [+28.8, +38.4]\n A′  -4.6 [-8.8, -0.6] +42.8 [+37.8, +47.6] +40.4 [+35.4, +45.4]\n"
         }
       ]
     },
@@ -156,7 +156,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "arm peak lr  bump (nats)  step of the peak healed by the end\n  A   1e-04        0.219                 9            -0.007\n  B   1e-04 no transient                30                 –\n  C   1e-05        0.071                18             0.008\n A′   1e-04        0.215                 9            -0.010\n"
+          "text": "arm peak lr  bump (nats)  step of the peak healed by the end\n  A   1e-04        0.211                 9             0.011\n  B   1e-04 no transient                30                 –\n  C   1e-05        0.055                18             0.010\n A′   1e-04        0.182                 9            -0.019\n"
         }
       ]
     },
@@ -167,14 +167,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "arm gain [95% CI]           forgetting [95% CI]\nA   0.361 [0.352, 0.369]    0.230 [0.227, 0.234]\nB   0.350 [0.342, 0.359]    0.043 [0.042, 0.045]\nC   0.307 [0.300, 0.313]    0.066 [0.064, 0.067]\nA′  0.361 [0.353, 0.370]    0.228 [0.224, 0.232]\nseed spread (A vs A′): gain 0.000, forgetting 0.002\nB: 97% [97%, 97%] of A's gain, 19% [18%, 20%] of A's forgetting\n"
+          "text": "arm gain [95% CI]           forgetting [95% CI]\nA   0.312 [0.306, 0.319]    0.202 [0.199, 0.206]\nB   0.303 [0.297, 0.309]    0.040 [0.039, 0.042]\nC   0.268 [0.263, 0.272]    0.047 [0.046, 0.048]\nA′  0.312 [0.305, 0.319]    0.203 [0.200, 0.206]\nseed spread (A vs A′): gain 0.000, forgetting 0.000\nB: 97% [97%, 97%] of A's gain, 20% [19%, 21%] of A's forgetting\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-frontier-1.svg",
-          "bytes": 36697,
-          "sha256": "sha256:1b9d0b3b62784a37197ea1566de53b6c738de87983fd492257ed680ee1dc6994"
+          "bytes": 38794,
+          "sha256": "sha256:8fcdb85d4e126a996fcdd32f60ad922ba7f3a91654745129d142909938066cd2"
         }
       ]
     },
@@ -185,7 +185,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "B − no-replay reference (base → C segment): +0.148 [+0.136, +0.159] nats/token\nseed spread (A vs A′): gain 0.000; C → A′ chord: none, B forgets less than C\n"
+          "text": "B − no-replay reference (base → C segment): +0.073 [+0.060, +0.085] nats/token\nseed spread (A vs A′): gain 0.000; C → A′ chord: none, B forgets less than C\n"
         }
       ]
     },
@@ -196,7 +196,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "domain loss at 60M domain tokens: A 1.314 (A′ 1.313), B 1.313\ngeneral loss at the same point: A 2.886 (A′ 2.881), B 2.694\nlearning rate there, share of the peak: A 24%, B 10%\n"
+          "text": "domain loss at 60M domain tokens: A 1.361 (A′ 1.362), B 1.360\ngeneral loss at the same point: A 2.854 (A′ 2.855), B 2.691\nlearning rate there, share of the peak: A 24%, B 10%\n"
         }
       ]
     },
@@ -212,17 +212,17 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "A                      -1.1  [-1.8, -0.3]\n"
+          "text": "A                      -0.9  [-1.6, -0.2]\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "B                      -0.1  [-0.8, +0.5]\n"
+          "text": "B                      -1.1  [-1.7, -0.5]\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "C                      +0.4  [-0.2, +0.9]\n"
+          "text": "C                      +0.8  [+0.3, +1.3]\n"
         }
       ]
     },
@@ -251,7 +251,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-smollm3-1.svg",
           "bytes": 64881,
-          "sha256": "sha256:6c3827b89c1f9e05cac8f971a3e58320593360a25b9938881fd645af3220165c"
+          "sha256": "sha256:364d43c5262e3867275ff940e8bc3fe63e0bce891be9f44e671367b116f69e99"
         }
       ]
     },
@@ -280,7 +280,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-smollm3-calibration-1.svg",
           "bytes": 36741,
-          "sha256": "sha256:769dd3ae2dcd3bf1b538a1d85cfa8f505a4dad918a38a706837ccb99a277c6a2"
+          "sha256": "sha256:a112407543dc67110a04ab066097b4223062eb2ebc31e925b9f0368a06d4c15b"
         }
       ]
     },

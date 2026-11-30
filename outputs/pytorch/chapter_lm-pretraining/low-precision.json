@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:40223bacf12ccb74c1172024bd6034818d4b2f2a20d392b725564c17e20e02b8",
+    "d2l_lib_fingerprint": "sha256:04a92617328bd40c20430d6c38905ab075c5b27b8b239f05d2d51f82d600e981",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -47,7 +47,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-block-error-1.svg",
           "bytes": 33457,
-          "sha256": "sha256:1193869377411f276b9a3b4bd619463e242eb0191aa05cbb56127b84840da8cb"
+          "sha256": "sha256:ee28dc35feb2f00ab8b09ae7d5c1e9a68c5d8b45bc31aadb4cb522ef5095c81b"
         }
       ]
     },
@@ -58,12 +58,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "  ρ   model  measured  zeroed\n  8  0.0370    0.0375     26%\n 16  0.1481    0.1480     49%\n 24  0.3333    0.3305     68%\n"
-        },
-        {
-          "type": "stream",
-          "name": "stdout",
-          "text": " 32  0.5926    0.5466     82%\n"
+          "text": "  ρ   model  measured  zeroed\n  8  0.0370    0.0375     26%\n 16  0.1481    0.1480     49%\n 24  0.3333    0.3305     68%\n 32  0.5926    0.5466     82%\n"
         }
       ]
     },
@@ -108,7 +103,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-sr-sum-1.svg",
           "bytes": 52925,
-          "sha256": "sha256:aa948251944b44980ce2a894080462a2425589c628d5577b4744e6c9e0810d5d"
+          "sha256": "sha256:ea057f3d3e8d3f42abdbbbc6bfe26b0bcdfe652281ebfffce6f1439180a1ef3d"
         }
       ]
     },
@@ -169,7 +164,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-gemm-sweep-1.svg",
           "bytes": 40265,
-          "sha256": "sha256:c7f6f4db1ef62adba079a97c485ea556027f38279a6d0e1610366bf98e4a563c"
+          "sha256": "sha256:787dcf8ec8304efd009b2ba272154716dbd1ec437ff6234c54f9c70fdf62dabd"
         }
       ]
     },
@@ -209,7 +204,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-amdahl-1.svg",
           "bytes": 49817,
-          "sha256": "sha256:f5db66a421b1ebb549cda39289b3966a76d11af38e45dc10f8216a9e39509141"
+          "sha256": "sha256:6b33c1352ee722ac7238a6249e3dd8d39459e1c3db0fd6e98465b6e9db0c9b6c"
         }
       ]
     },
@@ -238,7 +233,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-scaling-stats-1.svg",
           "bytes": 67522,
-          "sha256": "sha256:18e72bf90facacb7a7cf6209756aa7f1eb08053544c9a73d7a6e8aad9b49ba0a"
+          "sha256": "sha256:fb8c671e72f1b82bb3b4b12c2c0f55a763c6c5b2fb0c6bbabec93f55997b079c"
         }
       ]
     },

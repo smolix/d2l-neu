@@ -56,9 +56,14 @@ registrations, and those of the peS2o results (`lm-cpt-runs-v1`,
 `lm-cpt-t1-v1`) and of `lm-cpt-t1-v2` (trained on the all-endings tars),
 went when the trace-corpus results (`lm-cpt-runs-v2`, `lm-cpt-t1-v3`) were
 registered on 2026-11-29; the pruning tool lists the objects once no
-branch names them. The builder's check compares the rebuilt replay and
-general validation shards with the registered manifest's layout hashes,
-which equal manifest-v1's.
+branch names them. The T2 arms train on recipe 2
+(`lm-cpt-qwen-manifest-v5`, uploaded 2026-11-30): complete OpenThoughts3
+traces of at most 8,192 tokens mixed with short NuminaMath-CoT solutions,
+with recipe 1's held-out set. Manifest-v4 (recipe 1) stays registered:
+the builder's check compares the rebuilt replay, general and domain
+validation shards and the held-out ids with its layout hashes (replay
+and general validation equal manifest-v1's), and the T1 slices are
+recipe 1's.
 `lm-fwedu-replay-12m-v1` serves both, and 21.5's T1 replay.
 
 ```{.python .input #continued-pretraining-lib-hub}
@@ -82,6 +87,9 @@ d2l.DATA_HUB['lm-cpt-runs-v2'] = (
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
     'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
+d2l.DATA_HUB['lm-cpt-qwen-manifest-v5'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v5.json.gz',
+    '74b6e9a504e33a15d2513e1a1c0643028f215d6a')
 d2l.DATA_HUB['lm-traces-12m-v2'] = (
     d2l.LM_DATA_URL + 'lm-traces-12m-v2.tar',
     '980c2433b6ba8eed19a5c20221c3f1602c5c7272')
@@ -105,7 +113,7 @@ registered because version 2 copies its per-item cloze scores.
 %%tab pytorch
 #@save
 d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'] = (
-    'lm-cpt-qwen-manifest-v4', 'json-table')
+    'lm-cpt-qwen-manifest-v5', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['cpt-traces-12m'] = ('lm-traces-12m-v2', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-traces-val'] = ('lm-traces-val-v2', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-fwedu-replay-12m'] = (

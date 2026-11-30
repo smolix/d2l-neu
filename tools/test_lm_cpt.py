@@ -2229,7 +2229,7 @@ class PageCellsTest(unittest.TestCase):
             self.assertIn(d2l.PRETRAIN_ARTIFACTS[name][0], d2l.DATA_HUB)
         for name, new in (('cpt-runs', 'lm-cpt-runs-v2'),
                           ('cpt-t1', 'lm-cpt-t1-v3'),
-                          ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v4'),
+                          ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v5'),
                           ('cpt-traces-12m', 'lm-traces-12m-v2'),
                           ('cpt-traces-val', 'lm-traces-val-v2'),
                           ('smollm3-trajectory',
@@ -3142,8 +3142,11 @@ class MixCorpusTest(unittest.TestCase):
         self.assertEqual(src('t2'),
                          'OpenThoughts3-1.2M + NuminaMath-CoT, ChatML')
         self.assertEqual(src('t1'), 'OpenThoughts3-1.2M, plain text')
+        # recipe 2's manifest is registered (2026-11-30); recipe 1's stays
+        # registered for the builder's comparisons
         self.assertEqual(d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'][0],
-                         'lm-cpt-qwen-manifest-v4')
+                         'lm-cpt-qwen-manifest-v5')
+        self.assertIn(builder.RECIPE1_MANIFEST, d2l.DATA_HUB)
 
     def test_conversations_from_recipe1(self):
         """trace_conversations reads recipe 1's folder and, when its file is

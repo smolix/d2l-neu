@@ -26451,6 +26451,9 @@ d2l.DATA_HUB['lm-cpt-runs-v2'] = (
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
     'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
+d2l.DATA_HUB['lm-cpt-qwen-manifest-v5'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v5.json.gz',
+    '74b6e9a504e33a15d2513e1a1c0643028f215d6a')
 d2l.DATA_HUB['lm-traces-12m-v2'] = (
     d2l.LM_DATA_URL + 'lm-traces-12m-v2.tar',
     '980c2433b6ba8eed19a5c20221c3f1602c5c7272')
@@ -26459,7 +26462,7 @@ d2l.DATA_HUB['lm-traces-val-v2'] = (
     'fb99121aa3cc15c9f96012d082f830adb5fdd6fe')
 
 d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'] = (
-    'lm-cpt-qwen-manifest-v4', 'json-table')
+    'lm-cpt-qwen-manifest-v5', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['cpt-traces-12m'] = ('lm-traces-12m-v2', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-traces-val'] = ('lm-traces-val-v2', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-fwedu-replay-12m'] = (

@@ -26471,6 +26471,14 @@ d2l.PRETRAIN_ARTIFACTS['cpt-runs'] = (
 d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'] = (
     'lm-smollm3-trajectory-v2', 'json-table')
 
+d2l.PRETRAIN_SOURCES['numinamath-cot'] = (
+    'dataset', 'AI-MO/NuminaMath-CoT',
+    '9d8d210c9f6a36c8f3cd84045668c9b7800ef517', 'apache-2.0')
+d2l.PRETRAIN_SOURCE_FILES['openthoughts3-all'] = tuple(
+    f'data/train-{k:05d}-of-00120.parquet' for k in range(120))
+d2l.PRETRAIN_SOURCE_FILES['numinamath-cot'] = tuple(
+    f'data/train-{k:05d}-of-00005.parquet' for k in range(5))
+
 d2l.PRETRAIN_JOBS['cpt-t1'] = ('cpt_arms', lambda: d2l._cpt_t1_call())
 d2l.PRETRAIN_JOBS['cpt-qwen-A'] = ('cpt_arms', lambda: d2l._cpt_qwen_call())
 d2l.PRETRAIN_JOBS['cpt-qwen-B'] = ('cpt_arms', lambda: d2l._cpt_qwen_call())
@@ -26570,8 +26578,8 @@ def _mix_tokens(mix, step, streams):
 CptData = collections.namedtuple('CptData', ['table', 'shards', 'label'])
 
 _CPT_STREAMS = (  # key, row label, source, licence
-    ('traces', 'domain: reasoning traces', 'OpenThoughts3-1.2M',
-     'Apache-2.0'),
+    ('traces', 'domain: reasoning traces',
+     'OpenThoughts3-1.2M + NuminaMath-CoT', 'Apache-2.0'),
     ('replay', 'replay: FineWeb-Edu', 'FineWeb-Edu file 005', 'ODC-By'),
     ('val_domain', 'val: held-out traces', 'question-disjoint',
      'Apache-2.0'),
@@ -26579,8 +26587,12 @@ _CPT_STREAMS = (  # key, row label, source, licence
      'ODC-By'),
     ('val_book', 'held-out book', 'never trained', 'CC BY-SA 4.0'))
 
-_CPT_DIRS = {'t1': os.path.join('..', 'data', 'lm', 'cpt-t1-traces-v1'),
-             't2': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v1')}
+_CPT_T1_TRACES = 'OpenThoughts3-1.2M'  # T1 keeps recipe 1's selection
+
+_CPT_DIRS = {  # 'heldout': recipe 1's split.json and held-out set
+    't1': os.path.join('..', 'data', 'lm', 'cpt-t1-traces-v1'),
+    't2': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v2'),
+    'heldout': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v1')}
 
 _CPT_T1_KEYS = {'traces': 'cpt-traces-12m', 'val_domain': 'cpt-traces-val',
                 'replay': 'cpt-fwedu-replay-12m'}
@@ -26704,20 +26716,24 @@ def chatml(messages):
 
 def trace_conversations():
     """The 500 held-out reasoning-trace conversations of the section's
-    corpus (OpenThoughts3-1.2M; no training document asks their
-    questions), in id order: a DataFrame with doc_id, question_id, domain,
-    source and messages (role, content). Every reply is complete (its
-    </think> present, below the length cap: the corpus keeps complete
-    traces only). Local only,
-    written by tools/build_pretraining_data.py --stage cpt-qwen-traces,
-    which runs the first time they are needed; when the manifest is
-    committed, the ids must be the ones it lists (ids_sha1)."""
+    corpus (OpenThoughts3-1.2M; no training document asks their questions
+    or has more than 20% of its 50-token windows in them), in id order: a
+    DataFrame with doc_id, question_id, domain, source and messages (role,
+    content). Every reply is complete (its </think> present, below the
+    length cap). They are recipe 1's held-out set, unchanged by recipe 2's
+    training selection (the same ids, the manifest's ids_sha1). Local
+    only: read from recipe 1's folder (_CPT_DIRS['heldout'],
+    cpt-qwen-traces-v1, whose split.json and heldout.jsonl.gz are a
+    prerequisite of the T2 build), written on a fresh box by
+    tools/build_pretraining_data.py --stage cpt-qwen-heldout (recipe 1's
+    scan of 12 files, about 4 minutes; never the full T2 build), which
+    runs the first time they are needed under the folder's lock; when the
+    manifest is committed, the ids must be the ones it lists
+    (ids_sha1)."""
     import gzip
-    root = _CPT_DIRS['t2']
-    path = os.path.join(root, 'heldout.jsonl.gz')
-    with _locked(root + '.lock'):
-        if not os.path.exists(path):
-            _run_builder('cpt-qwen-traces')
+    path = os.path.join(_CPT_DIRS['heldout'], 'heldout.jsonl.gz')
+    if not os.path.exists(path):  # the builder takes the folder's lock
+        _run_builder('cpt-qwen-heldout')
     with gzip.open(path, 'rt', encoding='utf-8') as f:
         conv = pd.DataFrame([json.loads(line) for line in f])
     if _cpt_manifest_committed():
@@ -26763,12 +26779,14 @@ def qwen3_val_tokens(n=4, T=512):
 
 def _shard_table(shards, tier='t2'):
     """stream, documents, tokens, source, licence of each stream (the
-    traces' source names their rendering: ChatML at T2, plain text at
-    T1)."""
+    traces' source names their rendering: ChatML at T2, plain text at T1,
+    whose traces are recipe 1's OpenThoughts3-1.2M selection)."""
     form = {'t1': 'plain text', 't2': 'ChatML'}[tier]
-    rows = [(label, shards[k].n_docs, shards[k].n_tokens,
-             f'{src}, {form}' if k == 'traces' else src, lic)
-            for k, label, src, lic in _CPT_STREAMS]
+    rows = []
+    for k, label, src, lic in _CPT_STREAMS:
+        if k == 'traces':
+            src = f'{_CPT_T1_TRACES if tier == "t1" else src}, {form}'
+        rows.append((label, shards[k].n_docs, shards[k].n_tokens, src, lic))
     return pd.DataFrame(rows, columns=['stream', 'documents', 'tokens',
                                        'source', 'licence'])
 
@@ -26778,9 +26796,11 @@ def _cpt_qwen_regenerating():
 
 def cpt_data(tier='t2'):
     """The arms' data: CptData(table, shards, label). table: per stream
-    (domain reasoning traces, replay FineWeb-Edu, the three evaluation
-    sets: held-out traces, FineWeb-Edu validation, held-out book)
-    documents, tokens, source and licence. 't1': the R2-tokenized shards.
+    (domain reasoning: at T2 long OpenThoughts3-1.2M traces and short
+    NuminaMath-CoT solutions, 60:40 by tokens, at T1 OpenThoughts3-1.2M
+    traces; replay FineWeb-Edu; the three evaluation sets: held-out
+    traces, FineWeb-Edu validation, held-out book) documents, tokens,
+    source and licence. 't1': the R2-tokenized shards.
     't2': in a normal run the committed manifest's table (no shard is
     opened, built or downloaded; shards is None); in a regeneration of the
     Qwen arms the local Qwen-tokenized shards. shards: 'traces', 'replay',

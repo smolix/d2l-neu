@@ -54,7 +54,21 @@ disjoint, one per question; the overlap rule; the check's invariants
 failing on a changed byte, file list or target; the T1 epoch line), the
 endings (open, capped, complete; counted per split; a selection keeping
 complete traces only), the licence re-read on both build paths (a changed
-licence stops the build), `chatml`, `trace_conversations` (refuses
+licence stops the build); recipe 2's training selection (the last
+`\\boxed{}` with nested braces or none, two different boxed answers, the
+short wrap "<think> ...\\n</think>\\n\\n$\\boxed{X}$" read by the GSM8K chat
+scorer, the scan's reasons and the result independent of the order of the
+files, every selection rule counted in order on a component read to its
+end (benchmark 13-grams and exact questions, special strings, held-out
+questions and 13-grams, the long length cap, the 50-gram overlap), the
+held-out set's overlap with the mix, the 60:40 token targets met with
+whole documents in id order, determinism, the merged stream in id order,
+the check's mix lines failing on a broken wrap, length, held-out question,
+overlap or target, the manifest's key (v5 after recipe 1's v4), sources,
+licences and provenance, counts and id hashes, mix.json refused under
+other targets, licences or held-out set, an end-to-end scan, mix.json and
+re-read on tiny parquet files), the T2 and recipe-1 folders and stream
+sources, `trace_conversations` running only the held-out stage, `chatml`, `trace_conversations` (refuses
 conversations the committed manifest does not list) and `trace_windows`
 (one window per conversation, shorter ones whole; on the 500 built
 held-out conversations when they are on disk).
@@ -2509,6 +2523,654 @@ class TracesCorpusTest(unittest.TestCase):
                 builder.traces_split(d2l, None, root)
 
 
+class MixCorpusTest(unittest.TestCase):
+    """Recipe 2's training selection on small fixtures: 40 long
+    conversations (some over the length cap, some open, one asking a
+    held-out question, one copying a held-out reply) and 30 NuminaMath-CoT
+    rows (some from a dropped source, one without a box, one with two
+    different boxed answers, one with a GSM8K test 13-gram, one equal to a
+    short benchmark question, one with a special-token string, one asking
+    a held-out question, one quoting a held-out user turn), against 4
+    held-out conversations; 8-token windows."""
+    GSM = TracesCorpusTest.GSM
+    SHORT_Q = 'What is 7 times 8?'  # too short for a 13-gram
+    CAP = 130  # the fixture's long_cap (word ids)
+
+    def grams(self, held):
+        users = [r['messages'][0]['content'] for r, _ in held]
+        return {'gsm8k': builder.word_ngrams(self.GSM, 13),
+                'math500': set(), 'heldout': builder.text_grams(users, 13)}
+
+    def exact(self):
+        return builder.benchmark_exact({'gsm8k': [self.GSM, self.SHORT_Q],
+                                        'math500': []})
+
+    def mix(self):
+        return dict(builder.TRACES['mix'], long_cap=self.CAP)
+
+    def heldout(self, rng):
+        held = []
+        for i in range(4):
+            r = builder.trace_record(d2l, conversation(
+                words(rng, 20), words(rng, 80)), {}, 13, ['<|im_end|>'])
+            r.update(file=0, row=i, domain='math', source='s',
+                     difficulty=None)
+            held.append(r)
+        held.sort(key=lambda r: r['doc_id'])  # held-out sets are in id order
+        return list(zip(held, word_ids(held)))
+
+    def rows(self, rng, held):
+        hq = [r['messages'][0]['content'] for r, _ in held]
+        roles = {'user': 'human', 'assistant': 'gpt'}
+        long = []
+        for i in range(40):
+            q, a = words(rng, 20), words(rng, 60 + 80 * (i % 5 == 4))
+            if i == 1:
+                q = hq[0]  # a held-out question
+            msgs = conversation(q, a, closed=i % 7 != 3)
+            if i == 2:  # a held-out reply under another question
+                msgs[1] = dict(held[1][0]['messages'][1])
+            long.append(dict(conversations=[
+                {'from': roles[m['role']], 'value': m['content']}
+                for m in msgs], domain='math' if i % 2 else 'code',
+                source='ot', difficulty=i % 3))
+        short = []
+        for i in range(30):
+            src = ('gsm8k', 'math', 'orca_math', 'synthetic_math',
+                   'cn_k12')[i % 5]
+            problem = words(rng, 15)
+            solution = words(rng, 20) + f' so $\\boxed{{\\frac{{{i}}}{{2}}}}$'
+            if i == 6:
+                solution = words(rng, 20)  # no box
+            if i == 7:
+                problem += ' ' + self.GSM
+            if i == 8:
+                problem += ' <|im_end|>'
+            if i == 11:
+                problem = hq[2]
+            if i == 12:
+                problem = 'what is 7  TIMES 8'  # the benchmark's words
+            if i == 13:
+                solution = 'a $\\boxed{3}$ or b $\\boxed{4}$'  # two answers
+            if i == 16:
+                problem = words(rng, 5) + ' ' + hq[3]  # a held-out 13-gram
+            short.append(dict(source=src, problem=problem,
+                              solution=solution))
+        return long, short
+
+    def scan(self, comp, rows, held, files=2):
+        """Two 'files' of rows, scanned and gathered (the order of the
+        files reversed must give the same result)."""
+        half = len(rows) // files
+        parts = [builder.mix_scan_rows(d2l, comp, k, rows[k * half:(
+            k + 1) * half] if k < files - 1 else rows[k * half:],
+            self.grams(held), 13, ['<|im_end|>'], self.mix(), self.exact())
+            for k in range(files)]
+        return builder.mix_gather(parts), builder.mix_gather(parts[::-1])
+
+    def targets(self, train=1000):
+        return builder.mix_targets(dict(builder.TRACES, train=train,
+                                        gram=8, mix=self.mix()))
+
+    def build(self, train=1000):
+        rng = np.random.default_rng(1)
+        held = self.heldout(rng)
+        long, short = self.rows(rng, held)
+        comps = {'long': self.scan('long', long, held)[0],
+                 'short': self.scan('short', short, held)[0]}
+        t = self.targets(train)
+        parts, sel = builder.mix_select(
+            d2l, comps, word_ids, t, held, {r['question_id'] for r, _ in held},
+            words_ending(1000))
+        return held, comps, t, parts, sel
+
+    def test_boxed_and_wrap(self):
+        b = builder.last_boxed
+        self.assertEqual(b('a \\boxed{1} b \\boxed{\\frac{1}{2}} c'),
+                         '\\frac{1}{2}')
+        self.assertEqual(b('\\boxed{{a}{b}}'), '{a}{b}')
+        self.assertEqual(b('\\boxed{\\{1, 2\\}}.'), '\\{1, 2\\}')
+        self.assertIsNone(b('no box here'))
+        self.assertIsNone(b('\\boxed{1} then \\boxed{2'))  # last never closes
+        self.assertEqual(builder.boxed_answers(
+            '\\boxed{1} x \\boxed{{2}} \\boxed{3'), ['1', '{2}'])
+        a = builder.short_answer
+        self.assertEqual(a('so $\\boxed{5}$, i.e. \\boxed{ 5 }'),
+                         (' 5 ', None))
+        self.assertEqual(a('\\boxed{5} or \\boxed{6}'), (None, 'multi_box'))
+        self.assertEqual(a('none'), (None, 'no_box'))
+        self.assertEqual(a('\\boxed{ }'), (None, 'no_box'))
+        m = builder.numina_messages('What is 1+1?', 'One and one: $2$.', '2')
+        self.assertEqual(m, [
+            dict(role='user', content='What is 1+1?'),
+            dict(role='assistant', content='<think> One and one: $2$.\n'
+                 '</think>\n\n$\\boxed{2}$')])
+        row = dict(source='gsm8k', problem='p', solution='s $\\boxed{7}$')
+        reply = builder.short_messages(row)[1]['content']
+        self.assertEqual(reply, '<think> s $\\boxed{7}$\n</think>\n\n'
+                         '$\\boxed{7}$')
+        # the wrap shares the traces' opening, not the GSM8K forcing cue,
+        # and the chat scorer reads its answer after </think>
+        self.assertTrue(reply.startswith('<think> '))
+        self.assertNotIn('The final answer', reply)
+        self.assertNotIn(d2l._GSM8K_CUE, reply)
+        self.assertEqual(d2l.gsm8k_chat_answer(builder.short_messages(dict(
+            row, solution='4 + 8 = 12, so $\\boxed{12}$.'))[1]['content'],
+            'stop'), '12')
+        self.assertIsNone(builder.short_messages(dict(row, solution='s')))
+        self.assertIsNone(builder.short_messages(dict(
+            row, solution='\\boxed{}')))
+        mix = self.mix()
+        cand = lambda comp, r: builder.mix_candidate(d2l, comp, r, mix)[1]
+        self.assertIsNone(cand('short', row))
+        self.assertEqual(cand('short', dict(row, source='olympiads')),
+                         'source')
+        self.assertEqual(cand('short', dict(row, solution='s')), 'no_box')
+        self.assertEqual(cand('short', dict(
+            row, solution='\\boxed{1}, \\boxed{2}')), 'multi_box')
+        conv = lambda reply: dict(conversations=[
+            {'from': 'human', 'value': 'q'}, {'from': 'gpt', 'value': reply}])
+        self.assertIsNone(cand('long', conv('<think> a </think> b')))
+        self.assertEqual(cand('long', conv('<think> a')), 'open')
+        self.assertIsNone(cand('long', conv('<think> ' + 'a' * 60_000 +
+                                            ' </think> b')))
+        self.assertEqual(cand('long', conv('<think> ' + 'a' * 64_000 +
+                                           ' </think> b')), 'chars')
+        sources = mix['short_sources']
+        rec = dict(messages=builder.short_messages(row), source='gsm8k')
+        self.assertTrue(builder.short_wrapped(rec, sources))
+        self.assertFalse(builder.short_wrapped(dict(rec, source='olympiads'),
+                                               sources))
+        for old, new in (('{7}$', '{8}$'), ('<think> ', '<think>\n'),
+                         ('\n\n$', '\n\nThe final answer is $')):
+            text = rec['messages'][1]['content']
+            at = text.rindex(old)  # the last occurrence only
+            bad = [rec['messages'][0], dict(rec['messages'][1], content=(
+                text[:at] + new + text[at + len(old):]))]
+            self.assertFalse(builder.short_wrapped(dict(rec, messages=bad),
+                                                   sources), old)
+        self.assertEqual(sorted(mix['short_sources']),
+                         ['gsm8k', 'math', 'orca_math', 'synthetic_math'])
+        self.assertEqual((mix['long'], mix['short']), (0.6, 0.4))
+        self.assertEqual(builder.TRACES['mix']['long_cap'], 8192)
+        self.assertEqual(builder.TRACES['mix']['max_chars'], 64_000)
+
+    def test_scan(self):
+        rng = np.random.default_rng(1)
+        held = self.heldout(rng)
+        long, short = self.rows(rng, held)
+        (docs, counts), (again, _) = self.scan('long', long, held)
+        self.assertEqual([d['doc_id'] for d in docs],
+                         [d['doc_id'] for d in again])
+        self.assertEqual(counts['rows'], 40)
+        self.assertEqual(counts['open'], sum(i % 7 == 3 for i in range(40)))
+        self.assertEqual(counts['candidates'], 40 - counts['open'])
+        self.assertTrue(all(d['messages'] for d in docs))
+        (sdocs, scounts), _ = self.scan('short', short, held)
+        self.assertEqual((scounts['rows'], scounts['source'],
+                          scounts['no_box'], scounts['multi_box']),
+                         (30, 6, 1, 1))
+        self.assertEqual(len(sdocs), 22)
+        self.assertTrue(all(d['domain'] == 'math' for d in sdocs))
+        self.assertTrue(all(builder.short_wrapped(d, self.mix()[
+            'short_sources']) for d in sdocs))
+        # flags in the user turn: a GSM8K 13-gram, the benchmark's words,
+        # a special string, a held-out user turn's 13-gram (two: its own
+        # question and the one quoting it)
+        flag = lambda f: sum(1 for d in sdocs if f(d))
+        self.assertEqual(flag(lambda d: 'gsm8k' in d['contam']), 1)
+        self.assertEqual(flag(lambda d: d['exact'] == ['gsm8k']), 1)
+        self.assertEqual(flag(lambda d: d['special']), 1)
+        self.assertEqual(flag(lambda d: 'heldout' in d['contam']), 2)
+        self.assertEqual(len({(d['file'], d['row']) for d in sdocs}),
+                         len(sdocs))
+
+    def test_select_rules(self):
+        """Every rule on one component read to its end (a usable last
+        document, so each planted one is tested): the drops per rule, the
+        documents taken in id order, the held-out question, n-gram and
+        overlap excluded, the length cap."""
+        rng = np.random.default_rng(1)
+        held = self.heldout(rng)
+        long, short = self.rows(rng, held)
+        held_q = {r['question_id'] for r, _ in held}
+        known = np.unique(np.concatenate([builder.ngram_hashes(d2l, i, 8)
+                                          for _, i in held]))
+        ending = words_ending(1000)
+        cap = self.CAP
+        keep = lambda rec, ids: ('ending' if ending(rec, ids) != 'complete'
+                                 else 'length' if len(ids) > cap else None)
+        self.assertEqual(builder.MIX_RULES, (
+            'contaminated', 'benchmark_exact', 'special', 'heldout_question',
+            'heldout_ngram', 'ending', 'length', 'overlap'))
+        for comp, rows, kw in (('long', long, dict(keep=keep)),
+                               ('short', short, {})):
+            (docs, _), _ = self.scan(comp, rows, held)
+            last = dict(docs[0], doc_id='f' * 40, question_id='last',
+                        contam=[], exact=[], special=False,
+                        messages=conversation('sentinel', 'reply'))
+            docs = docs + [last]
+            ids = {d['doc_id']: x for d, x in zip(docs, word_ids(docs))}
+            expect, drops = [], dict.fromkeys(builder.MIX_RULES, 0)
+            for d in docs:  # the rules by hand, in order
+                x = ids[d['doc_id']]
+                h = builder.ngram_hashes(d2l, x, 8)
+                rules = [
+                    ('contaminated', 'gsm8k' in d['contam'] or
+                     'math500' in d['contam']),
+                    ('benchmark_exact', bool(d['exact'])),
+                    ('special', d['special']),
+                    ('heldout_question', d['question_id'] in held_q),
+                    ('heldout_ngram', 'heldout' in d['contam'])]
+                why = next((k for k, hit in rules if hit), None) or (
+                    kw['keep'](d, x) if kw else None) or (
+                    'overlap' if builder.gram_hits(known, h) > 0.2 * len(h)
+                    else None)
+                if why:
+                    drops[why] += 1
+                else:
+                    expect.append(d['doc_id'])
+            total = sum(len(ids[i]) + 1 for i in expect)
+            pairs, info = builder.select_mix(d2l, docs, word_ids, total,
+                                             held_q, known, 8, 0.2, batch=7,
+                                             **kw)
+            self.assertEqual([r['doc_id'] for r, _ in pairs], expect)
+            self.assertEqual(info['drops'], drops)
+            self.assertEqual(info['read'], len(docs))
+            self.assertTrue(all(np.array_equal(x, ids[r['doc_id']])
+                                for r, x in pairs))
+            self.assertLessEqual(info['overlap']['max'], 0.2)
+            self.assertFalse({r['question_id'] for r, _ in pairs} & held_q)
+            if comp == 'long':
+                self.assertEqual(drops['heldout_question'], 1)
+                self.assertEqual(drops['overlap'], 1)
+                self.assertEqual(drops['ending'], 0)  # open: at the scan
+                self.assertGreater(drops['length'], 0)
+                self.assertTrue(all(len(x) <= cap for _, x in pairs))
+            else:
+                self.assertEqual(
+                    [drops[k] for k in builder.MIX_RULES[:5]], [1] * 5)
+            # a target the supply cannot reach
+            with self.assertRaises(RuntimeError):
+                builder.select_mix(d2l, docs, word_ids, total + 1, held_q,
+                                   known, 8, 0.2, **kw)
+        # one stop in the middle: the drops counted only up to it
+        (docs, _), _ = self.scan('long', long, held)
+        pairs, info = builder.select_mix(d2l, docs, word_ids, 300, held_q,
+                                         known, 8, 0.2, keep=keep)
+        n = [len(x) + 1 for _, x in pairs]
+        self.assertTrue(sum(n) >= 300 > sum(n) - n[-1])
+        self.assertEqual(info['read'], [d['doc_id'] for d in docs].index(
+            pairs[-1][0]['doc_id']) + 1)
+        self.assertEqual(sum(info['drops'].values()) + len(pairs),
+                         info['read'])
+
+    def test_targets_and_merge(self):
+        held, comps, t, parts, sel = self.build()
+        self.assertEqual((t['long'], t['short']), (600, 400))
+        for comp in ('long', 'short'):
+            c, pairs = parts[comp], sel[comp]
+            n = [len(x) + 1 for _, x in pairs]
+            self.assertTrue(sum(n) >= t[comp] > sum(n) - n[-1])  # whole
+            ids = [e[0] for e in c['entries']]
+            self.assertEqual(ids, sorted(ids))
+            self.assertEqual(ids, [r['doc_id'] for r, _ in pairs])
+            self.assertEqual(c['counts']['tokens'], sum(n))
+            self.assertEqual(c['counts']['documents'], len(n))
+            self.assertEqual(len(c['entries'][0]), 6)
+            self.assertEqual(sum(v['tokens'] for v in c['counts'][
+                'by_source'].values()), sum(n))
+            self.assertEqual(c['counts']['endings']['complete'][
+                'documents'], len(n))
+        self.assertEqual(parts['short']['counts']['exact'],
+                         {'gsm8k': 1, 'math500': 0})
+        self.assertEqual(parts['short']['counts']['contaminated'],
+                         {'gsm8k': 1, 'math500': 0, 'heldout': 2})
+        self.assertEqual(parts['long']['pin'],
+                         list(d2l.PRETRAIN_SOURCES['openthoughts3'][1:3]))
+        self.assertEqual(len(parts['long']['files']), 120)
+        self.assertEqual(parts['short']['pin'][0], 'AI-MO/NuminaMath-CoT')
+        self.assertEqual(len(parts['short']['files']), 5)
+        merged = builder.mix_train(sel)
+        ids = [r['doc_id'] for r, _ in merged]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(len(ids), len(sel['long']) + len(sel['short']))
+        self.assertEqual(ids, [e[0] for e in builder.mix_entries(parts)])
+        mix = dict(parts, targets=t)
+        counts = builder.mix_counts(mix)
+        self.assertEqual(counts['tokens'], sum(len(x) + 1 for _, x in merged))
+        self.assertEqual(counts['by_domain']['math']['documents'],
+                         sum(r['domain'] == 'math' for r, _ in merged))
+
+    def test_determinism(self):
+        a = self.build()[3]
+        b = self.build()[3]
+        self.assertEqual(json.dumps(a, sort_keys=True),
+                         json.dumps(b, sort_keys=True))
+        rng = np.random.default_rng(1)
+        held = self.heldout(rng)
+        long, _ = self.rows(rng, held)
+        (x, cx), (y, cy) = self.scan('long', long, held)
+        self.assertEqual(([d['doc_id'] for d in x], cx),
+                         ([d['doc_id'] for d in y], cy))
+
+    def split_of(self, held):
+        """A recipe-1 split.json around the fixture's held-out set."""
+        e = lambda r: [r['doc_id'], r['question_id'], r['domain'],
+                       r['source'], 0, r['row']]
+        ends = builder.endings_count(held, words_ending(1000))
+        return dict(
+            files=list(d2l.PRETRAIN_SOURCE_FILES['openthoughts3']),
+            pin=list(d2l.PRETRAIN_SOURCES['openthoughts3'][1:3]),
+            targets=dict(builder.TRACES, heldout=4, val=150),
+            train=[], heldout=[e(r) for r, _ in held],
+            counts=dict(rows=10, train=dict(documents=0), heldout=dict(
+                documents=4, endings=ends, overlap=0.0, max_overlap=0.0,
+                dropped=0), val_domain=dict(endings=builder.endings_count(
+                    builder.prefix_docs(held, 150), words_ending(1000)))))
+
+    def test_heldout_vs_mix(self):
+        held, _, _, _, sel = self.build()
+        train = builder.mix_train(sel)
+        o = builder.heldout_vs_mix(d2l, held, train, 8)
+        self.assertEqual((o['hits'], o['overlap'], o['max_overlap']),
+                         (0, 0.0, 0.0))
+        self.assertTrue(builder.overlap_ok(o))
+        # a training document holding a held-out reply: that document's
+        # share, and the share of all held-out windows
+        r, x = held[0]
+        o = builder.heldout_vs_mix(d2l, held, train + [(r, x)], 8)
+        w = len(builder.ngram_hashes(d2l, x, 8))
+        self.assertEqual((o['hits'], o['max_overlap']), (w, 1.0))
+        self.assertAlmostEqual(o['overlap'], w / o['windows'])
+        self.assertFalse(builder.overlap_ok(o))
+        self.assertFalse(builder.overlap_ok(dict(overlap=0.03,
+                                                 max_overlap=0.1)))
+        self.assertTrue(builder.overlap_ok(dict(overlap=0.01,
+                                                max_overlap=0.2)))
+
+    def test_check_and_manifest(self):
+        held, comps, t, parts, sel = self.build()
+        split = self.split_of(held)
+        lic = {c: 'apache-2.0' for c in ('long', 'short')}
+        mix = dict(parts, targets=t, licences=lic,
+                   heldout_ids_sha1=builder.entries_sha1(split['heldout']))
+        pairs = dict(sel, heldout=held)
+        targets = dict(builder.TRACES, train=1000, gram=8,
+                       mix=self.mix(), heldout=4, val=150, seq_len=4,
+                       batch=2, steps=1, overlap_target=0.5)
+        fails = lambda m=mix, p=pairs: [
+            text for good, text in builder.check_mix(
+                d2l, split, m, p, targets, words_ending(1000)) if not good]
+        self.assertEqual(fails(), [])
+        # a short document out of its wrap, a long one over the cap, a
+        # held-out question, a changed target: each fails one line
+        r0, x0 = sel['short'][0]
+        msgs = [r0['messages'][0], dict(r0['messages'][1], content=r0[
+            'messages'][1]['content'].replace('<think> ', '<think>\n'))]
+        self.assertEqual(len(fails(p=dict(pairs, short=[(dict(
+            r0, messages=msgs), x0)] + sel['short'][1:]))), 1)
+        r1, x1 = sel['long'][0]
+        long = [(r1, np.concatenate([x1, x1]))] + sel['long'][1:]
+        self.assertTrue(any('at most' in f for f in fails(p=dict(
+            pairs, long=long))))
+        bad = dict(parts['short'], entries=[
+            parts['short']['entries'][0][:1] + [split['heldout'][0][1]] +
+            parts['short']['entries'][0][2:]] + parts['short']['entries'][1:])
+        self.assertEqual(fails(m=dict(mix, short=bad)),
+                         ['no held-out question or text in the mix; ids '
+                          'unique'])
+        self.assertEqual(len(fails(m=dict(mix, targets=dict(
+            t, long=t['long'] + 1)))), 1)
+        # a held-out reply in training: both overlap lines fail
+        r2, x2 = held[0]
+        self.assertEqual(len([f for f in fails(p=dict(
+            pairs, long=sel['long'] + [(r2, x2)])) if 'overlap' in f]), 2)
+        # the shards: the merged stream in id order, val_domain unchanged
+        with tempfile.TemporaryDirectory() as root:
+            shards = {
+                'traces': builder.write_traces(
+                    d2l, builder.mix_train(sel), os.path.join(root, 'traces'),
+                    60_000, 0, builder.MIX_ATTRIBUTION),
+                'val_domain': builder.write_traces(
+                    d2l, builder.prefix_docs(held, 150),
+                    os.path.join(root, 'val_domain'), 60_000, 0)}
+            lines = builder.check_trace_shards(d2l, split, shards, targets,
+                                               't2', mix)
+            self.assertEqual([x for good, x in lines if not good], [])
+            got = list(shards['traces'].meta(0)['doc_id'])
+            self.assertEqual(got, [e[0] for e in builder.mix_entries(mix)])
+            with open(os.path.join(root, 'traces', 'manifest.json')) as f:
+                self.assertIn('NuminaMath-CoT', json.load(f)['attribution'])
+            with open(os.path.join(root, 'val_domain', 'manifest.json')) as f:
+                self.assertEqual(json.load(f)['attribution'],
+                                 builder.TRACES_ATTRIBUTION)
+            hv = builder.heldout_vs_mix(d2l, held, builder.mix_train(sel), 8)
+            res = builder.traces_result(d2l, split, mix, 'table', {'k': 'h'},
+                                        hv)
+        self.assertEqual([x[0] for x in res['sources']['traces']],
+                         ['open-thoughts/OpenThoughts3-1.2M',
+                          'AI-MO/NuminaMath-CoT'])
+        self.assertEqual(len(res['sources']['traces'][0]), 2 + 120)
+        self.assertEqual(res['sources']['heldout'][2:], split['files'])
+        got = res['licence']
+        self.assertEqual(got['traces'], 'apache-2.0')
+        self.assertEqual(got['traces_licences'], mix['licences'])
+        self.assertEqual(set(got['numinamath_provenance']),
+                         {'gsm8k', 'math', 'orca_math', 'synthetic_math',
+                          'solutions'})
+        self.assertIn('MIT', got['numinamath_provenance']['gsm8k'])
+        for name in ('OpenThoughts3-1.2M', 'NuminaMath-CoT', 'FineWeb-Edu',
+                     'GPT-4o', 'GPT-4-Turbo', 'GSM8K', 'MATH'):
+            self.assertIn(name, res['attribution'])
+        self.assertEqual(res['ids_sha1'], dict(
+            train=builder.entries_sha1(builder.mix_entries(mix)),
+            heldout=__import__('hashlib').sha1(' '.join(
+                r['doc_id'] for r, _ in held).encode()).hexdigest()))
+        c = res['counts']
+        self.assertEqual(set(c), {'recipe1', 'heldout', 'val_domain',
+                                  'train', 'mix', 'heldout_vs_mix'})
+        self.assertEqual(set(c['mix']), {'long', 'short'})
+        self.assertEqual(c['train']['documents'],
+                         len(builder.mix_entries(mix)))
+        self.assertEqual(c['recipe1'], dict(rows=10, train=dict(documents=0)))
+        self.assertEqual(c['heldout'], split['counts']['heldout'])
+        self.assertEqual(c['heldout_vs_mix'], hv)
+        self.assertEqual(res['targets']['mix'], t)
+        with self.assertRaises(ValueError):
+            builder.traces_result(d2l, split, dict(mix, licences=dict(
+                lic, short='cc-by-nc-4.0')), 'table', {}, hv)
+
+    def test_manifest_keys(self):
+        """The build writes v5 while v4 (recipe 1) is registered and
+        compares the unchanged streams with v4; once v5 is registered it
+        writes v5 again, compared with v4 while v4 stays in DATA_HUB."""
+        self.assertEqual(builder.RECIPE1_MANIFEST, 'lm-cpt-qwen-manifest-v4')
+        hub = {'lm-cpt-qwen-manifest-v4': ('u', 's')}
+        art = lambda key: mock.patch.dict(
+            d2l.PRETRAIN_ARTIFACTS, {'cpt-qwen-manifest': (key,
+                                                           'json-table')})
+        with mock.patch.dict(d2l.DATA_HUB, hub, clear=True):
+            with art('lm-cpt-qwen-manifest-v4'):
+                self.assertEqual(builder.manifest_keys(d2l), (
+                    'lm-cpt-qwen-manifest-v5', 'lm-cpt-qwen-manifest-v4'))
+            d2l.DATA_HUB['lm-cpt-qwen-manifest-v5'] = ('u', 's')
+            with art('lm-cpt-qwen-manifest-v5'):
+                self.assertEqual(builder.manifest_keys(d2l), (
+                    'lm-cpt-qwen-manifest-v5', 'lm-cpt-qwen-manifest-v4'))
+                del d2l.DATA_HUB['lm-cpt-qwen-manifest-v4']
+                self.assertEqual(builder.manifest_keys(d2l), (
+                    'lm-cpt-qwen-manifest-v5', 'lm-cpt-qwen-manifest-v5'))
+
+    def test_end_to_end(self):
+        """mix_split and mix_pairs on tiny parquet files (row groups of
+        three, non-candidates between candidates) through a stand-in
+        hf_hub_download: the scan, mix.json, its reuse, the re-read by
+        (file, row) with ids and sources checked."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        rng = np.random.default_rng(2)
+        held = self.heldout(rng)
+        roles = {'user': 'human', 'assistant': 'gpt'}
+        ot3 = lambda msgs, i: {
+            'conversations': [{'from': roles[m['role']], 'value':
+                               m['content']} for m in msgs],
+            'domain': 'math', 'source': 'ot', 'difficulty': i}
+        files = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            def write(name, rows):
+                pq.write_table(pa.Table.from_pylist(rows),
+                               os.path.join(tmp, name), row_group_size=3)
+                files[name] = rows
+            for f in ('a.parquet', 'b.parquet'):
+                write(f, [ot3(conversation(words(rng, 20), words(rng, 60),
+                                           closed=i % 3 != 1), i)
+                          for i in range(9)])
+            write('n.parquet', [dict(
+                source=('gsm8k', 'cn_k12')[i % 4 == 1],
+                problem=words(rng, 15),
+                solution=words(rng, 20) + f' $\\boxed{{{i}}}$')
+                for i in range(16)])
+            fetch = lambda repo, name, repo_type, revision: os.path.join(
+                tmp, name)
+            patches = [
+                mock.patch('huggingface_hub.hf_hub_download', fetch),
+                mock.patch.dict(d2l.PRETRAIN_SOURCE_FILES, {
+                    'openthoughts3-all': ('a.parquet', 'b.parquet'),
+                    'numinamath-cot': ('n.parquet',)}),
+                mock.patch.dict(builder.TRACES, workers=1, train=500,
+                                gram=8, mix=self.mix()),
+                mock.patch.object(builder, 'trace_licence', lambda d2l,
+                                  name='openthoughts3': d2l.PRETRAIN_SOURCES[
+                                      name][3]),
+                mock.patch.object(builder, 'benchmark_texts', lambda d2l: {
+                    'gsm8k': [self.GSM, self.SHORT_Q], 'math500': []}),
+                mock.patch.object(builder, 'special_strings',
+                                  lambda tok: ['<|im_end|>']),
+                mock.patch.object(builder, 'chatml_ids',
+                                  lambda d2l, tok: word_ids),
+                mock.patch.object(builder, 'qwen_ending', lambda tok, near:
+                                  words_ending(1000))]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                split = self.split_of(held)
+                root = os.path.join(tmp, 'v2')
+                mix, sel = builder.mix_split(d2l, None, root, split, held)
+                c = mix['long']['counts']
+                self.assertEqual((c['rows'], c['open'], c['candidates']),
+                                 (18, 6, 12))
+                c = mix['short']['counts']
+                self.assertEqual((c['rows'], c['source']), (16, 4))
+                for comp, name in (('long', None), ('short', 'n.parquet')):
+                    for e in mix[comp]['entries']:  # (file, row) in place
+                        f = name or ('a.parquet', 'b.parquet')[e[4]]
+                        self.assertEqual(files[f][e[5]]['source'], e[3])
+                self.assertTrue(any(e[5] % 3 for e in mix['long'][
+                    'entries']))  # rows past a group's first
+                again, none = builder.mix_split(d2l, None, root, split)
+                self.assertIsNone(none)
+                self.assertEqual(again, json.loads(json.dumps(mix)))
+                pairs = builder.mix_pairs(d2l, None, mix)
+                for comp in ('long', 'short'):
+                    self.assertEqual(
+                        [(r['doc_id'], r['messages'], list(x))
+                         for r, x in pairs[comp]],
+                        [(r['doc_id'], r['messages'], list(x))
+                         for r, x in sel[comp]])
+                bad = json.loads(json.dumps(mix))
+                bad['short']['entries'][0][3] = 'math'
+                with self.assertRaisesRegex(ValueError, 'source'):
+                    builder.mix_pairs(d2l, None, bad)
+                bad = json.loads(json.dumps(mix))
+                bad['long']['entries'][0][5] += 1
+                with self.assertRaisesRegex(ValueError, 'id'):
+                    builder.mix_pairs(d2l, None, bad)
+
+    def test_mix_json_reread(self):
+        """mix.json is reused only under the same targets, licences and
+        held-out set; both cards are re-read on the reuse path."""
+        held, comps, t, parts, sel = self.build()
+        split = self.split_of(held)
+        read = []
+
+        def licence(d2l, name='openthoughts3'):
+            read.append(name)
+            return d2l.PRETRAIN_SOURCES[name][3]
+        with mock.patch.object(builder, 'trace_licence', licence):
+            head = builder.mix_header(d2l, split)
+            self.assertEqual(head['targets'], builder.mix_targets())
+            with tempfile.TemporaryDirectory() as root:
+                def write(**kw):
+                    with open(os.path.join(root, 'mix.json'), 'w') as f:
+                        json.dump(dict(head, **parts, **kw), f)
+                write()
+                read.clear()
+                mix, again = builder.mix_split(d2l, None, root, split)
+                self.assertIsNone(again)
+                self.assertEqual(mix['short'], json.loads(json.dumps(
+                    parts['short'])))
+                self.assertEqual(read, ['openthoughts3', 'numinamath-cot'])
+                for kw in (dict(targets=dict(head['targets'], long=1)),
+                           dict(licences=dict(head['licences'],
+                                              short='cc-by-nc-4.0')),
+                           dict(heldout_ids_sha1='0' * 40)):
+                    write(**kw)
+                    with self.assertRaises(SystemExit):
+                        builder.mix_split(d2l, None, root, split)
+        _, repo, rev, lic = d2l.PRETRAIN_SOURCES['numinamath-cot']
+        card = lambda found: mock.patch(
+            'huggingface_hub.HfApi', lambda: mock.Mock(dataset_info=lambda
+                *a, **k: mock.Mock(sha=rev, card_data={'license': found})))
+        with card(lic):
+            self.assertEqual(builder.trace_licence(d2l, 'numinamath-cot'),
+                             'apache-2.0')
+        with card('cc-by-nc-4.0'), self.assertRaises(SystemExit):
+            builder.trace_licence(d2l, 'numinamath-cot')
+
+    def test_dirs_and_streams(self):
+        self.assertTrue(d2l._CPT_DIRS['t2'].endswith('cpt-qwen-traces-v2'))
+        self.assertTrue(d2l._CPT_DIRS['heldout'].endswith(
+            'cpt-qwen-traces-v1'))
+        self.assertEqual(builder.split_root(d2l), os.path.join(
+            ROOT, 'data', 'lm', 'cpt-qwen-traces-v1'))
+        self.assertEqual(d2l._CPT_STREAMS[0][2:],
+                         ('OpenThoughts3-1.2M + NuminaMath-CoT', 'Apache-2.0'))
+        shards = {k: mock.Mock(n_docs=1, n_tokens=2)
+                  for k, *_ in d2l._CPT_STREAMS}
+        src = lambda tier: d2l._shard_table(shards, tier).iloc[0]['source']
+        self.assertEqual(src('t2'),
+                         'OpenThoughts3-1.2M + NuminaMath-CoT, ChatML')
+        self.assertEqual(src('t1'), 'OpenThoughts3-1.2M, plain text')
+        self.assertEqual(d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'][0],
+                         'lm-cpt-qwen-manifest-v4')
+
+    def test_conversations_from_recipe1(self):
+        """trace_conversations reads recipe 1's folder and, when its file is
+        missing, runs only the held-out stage, never the full T2 build."""
+        with tempfile.TemporaryDirectory() as root:
+            ran = []
+
+            def builder_run(stage):
+                ran.append(stage)
+                import gzip
+                with gzip.open(os.path.join(root, 'heldout.jsonl.gz'),
+                               'wt') as f:
+                    f.write(json.dumps(dict(
+                        doc_id='a', question_id='a', domain='math',
+                        source='s', messages=conversation('q', 'a'))) + '\n')
+            with mock.patch.dict(d2l._CPT_DIRS, heldout=root,
+                                 t2=os.path.join(root, 'nowhere')), \
+                    mock.patch.object(d2l, '_run_builder', builder_run), \
+                    mock.patch.object(d2l, '_cpt_manifest_committed',
+                                      lambda: False):
+                self.assertEqual(list(d2l.trace_conversations()['doc_id']),
+                                 ['a'])
+                d2l.trace_conversations()
+            self.assertEqual(ran, ['cpt-qwen-heldout'])
+        self.assertIn('cpt-qwen-heldout', builder.STAGES)
+
+
 class FakeTokenizer:
     """ChatML markers as ids 1 and 2, every other character its code."""
     unk_token_id = 0
@@ -2568,8 +3230,9 @@ class TraceWindowsTest(unittest.TestCase):
             man = lambda h: mock.patch.object(
                 d2l, 'load_artifact', lambda name: mock.Mock(
                     ids_sha1=dict(heldout=h)))
-            with mock.patch.dict(d2l._CPT_DIRS, t2=root), mock.patch.object(
-                    d2l, '_cpt_manifest_committed', lambda: True):
+            with mock.patch.dict(d2l._CPT_DIRS, heldout=root), \
+                    mock.patch.object(d2l, '_cpt_manifest_committed',
+                                      lambda: True):
                 with man(ok):
                     self.assertEqual(list(d2l.trace_conversations()[
                         'doc_id']), ['a', 'b'])
@@ -2577,8 +3240,8 @@ class TraceWindowsTest(unittest.TestCase):
                     d2l.trace_conversations()
 
     @unittest.skipUnless(os.path.exists(os.path.join(
-        ROOT, 'data', 'lm', 'cpt-qwen-traces-v1', 'heldout.jsonl.gz')),
-        'the trace corpus is not built here')
+        ROOT, 'chapter_lm-pretraining', d2l._CPT_DIRS['heldout'],
+        'heldout.jsonl.gz')), 'the held-out traces are not built here')
     def test_built_heldout(self):
         cwd = os.getcwd()
         os.chdir(os.path.join(ROOT, 'chapter_lm-pretraining'))

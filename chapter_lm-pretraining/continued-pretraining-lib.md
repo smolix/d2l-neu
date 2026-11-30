@@ -118,6 +118,25 @@ d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'] = (
     'lm-smollm3-trajectory-v2', 'json-table')
 ```
 
+The Hub inputs of the trace corpus's training selection (recipe 2, author
+ruling 2026-11-29): all 120 parquet files of OpenThoughts3-1.2M (its
+complete traces of at most 8,192 tokens) and the five training files of
+NuminaMath-CoT (its short solutions). Recipe 1's every-tenth subset
+(`PRETRAIN_SOURCE_FILES['openthoughts3']`, in the data path's registry)
+still defines the held-out set and the T1 stand-in.
+
+```{.python .input #continued-pretraining-lib-sources}
+%%tab pytorch
+#@save
+d2l.PRETRAIN_SOURCES['numinamath-cot'] = (
+    'dataset', 'AI-MO/NuminaMath-CoT',
+    '9d8d210c9f6a36c8f3cd84045668c9b7800ef517', 'apache-2.0')
+d2l.PRETRAIN_SOURCE_FILES['openthoughts3-all'] = tuple(
+    f'data/train-{k:05d}-of-00120.parquet' for k in range(120))
+d2l.PRETRAIN_SOURCE_FILES['numinamath-cot'] = tuple(
+    f'data/train-{k:05d}-of-00005.parquet' for k in range(5))
+```
+
 The long jobs that `tools/lm_regen.py` runs (one card each): the four Qwen
 arms, their evaluation and merge (`cpt-qwen-evals`: the full evaluation
 sets, the suite and GSM8K in two formats for the base and every arm), the
@@ -276,26 +295,35 @@ def load_state_dict(self, state):
 
 ## The Data
 
-The domain stream is reasoning traces: OpenThoughts3-1.2M at a pinned
-revision, a pinned subset of its files (`PRETRAIN_SOURCE_FILES`), one
-document per conversation (ChatML under Qwen3's tokenizer at T2, plain
-`User: …\nAssistant: …` text under the reference tokenizer at T1), each
-document's id the sha1 of its ChatML text. Replay is FineWeb-Edu file 005;
-the evaluation sets are held-out traces (500 conversations whose questions
-no training document asks; `val_domain` is their first 2.2M tokens of whole
-conversations), FineWeb-Edu's validation shard and the held-out book
-sections (the book is never trained). T1 reads the hosted R2-tokenized
-shards (or, before their upload, the builder's local output); T2 reads the
-local Qwen-tokenized shards (`uint32`, never hosted), built by
+The domain stream is reasoning in ChatML under Qwen3's tokenizer at T2, one
+document per conversation, each document's id the sha1 of its ChatML text.
+Its training selection (recipe 2, author ruling 2026-11-29) mixes long and
+short reasoning by tokens: 60% complete OpenThoughts3-1.2M traces of at
+most 8,192 tokens, 40% NuminaMath-CoT solutions (grade-school to MATH-level
+sources) wrapped in the traces' format (the solution in a think block, then
+its boxed answer), both in id order; small students learn short chains
+better than long ones and learn to stop from them (Li et al. 2025,
+arXiv:2502.12143). The held-out set and the T1 stand-in are recipe 1's,
+from a pinned tenth of OpenThoughts3's files
+(`PRETRAIN_SOURCE_FILES['openthoughts3']`; plain `User: …\nAssistant: …`
+text under the reference tokenizer at T1); its `split.json` and
+`heldout.jsonl.gz` live in `cpt-qwen-traces-v1` (`--stage
+cpt-qwen-heldout`, a prerequisite of the T2 build). Replay is FineWeb-Edu
+file 005; the evaluation sets are held-out traces (500 conversations whose
+questions no training document asks; `val_domain` is their first 2.2M
+tokens of whole conversations), FineWeb-Edu's validation shard and the
+held-out book sections (the book is never trained). T1 reads the hosted
+R2-tokenized shards (or, before their upload, the builder's local output);
+T2 reads the local Qwen-tokenized shards (`uint32`, never hosted), built by
 `tools/build_pretraining_data.py --stage cpt-qwen-traces` the first time a
-regeneration needs them (it downloads 2.8 GB of parquet and takes about
-4 minutes of CPU). Most of the dataset's traces stop at its generation
-cap; the corpus keeps the complete ones only (`</think>` present, below the
-length cap), and the manifest counts each split's documents and tokens by
-ending (all complete). The book is evaluation only: its held-out sections
-(`shards['val_book']`) are built from the book corpus on first use under
-either tokenizer (seconds; deterministic), and its train sections are not
-in the shards at all.
+regeneration needs them (it downloads about 30 GB of parquet). Most of
+OpenThoughts3's traces stop at its generation cap; both selections keep
+complete ones only (`</think>` present, below the length cap), and the
+manifest counts each split's documents and tokens by ending (all complete)
+and each mix component's documents dropped by each rule. The book is
+evaluation only: its held-out sections (`shards['val_book']`) are built
+from the book corpus on first use under either tokenizer (seconds;
+deterministic), and its train sections are not in the shards at all.
 
 The data enter each arm's job identity and each result's stored
 configuration (`_cpt_data_id`): at T2 the committed manifest's layout
@@ -312,8 +340,8 @@ CptData = collections.namedtuple('CptData', ['table', 'shards', 'label'])
 
 #@save
 _CPT_STREAMS = (  # key, row label, source, licence
-    ('traces', 'domain: reasoning traces', 'OpenThoughts3-1.2M',
-     'Apache-2.0'),
+    ('traces', 'domain: reasoning traces',
+     'OpenThoughts3-1.2M + NuminaMath-CoT', 'Apache-2.0'),
     ('replay', 'replay: FineWeb-Edu', 'FineWeb-Edu file 005', 'ODC-By'),
     ('val_domain', 'val: held-out traces', 'question-disjoint',
      'Apache-2.0'),
@@ -322,8 +350,13 @@ _CPT_STREAMS = (  # key, row label, source, licence
     ('val_book', 'held-out book', 'never trained', 'CC BY-SA 4.0'))
 
 #@save
-_CPT_DIRS = {'t1': os.path.join('..', 'data', 'lm', 'cpt-t1-traces-v1'),
-             't2': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v1')}
+_CPT_T1_TRACES = 'OpenThoughts3-1.2M'  # T1 keeps recipe 1's selection
+
+#@save
+_CPT_DIRS = {  # 'heldout': recipe 1's split.json and held-out set
+    't1': os.path.join('..', 'data', 'lm', 'cpt-t1-traces-v1'),
+    't2': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v2'),
+    'heldout': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v1')}
 
 #@save
 _CPT_T1_KEYS = {'traces': 'cpt-traces-12m', 'val_domain': 'cpt-traces-val',
@@ -447,20 +480,24 @@ def chatml(messages):
 
 def trace_conversations():
     """The 500 held-out reasoning-trace conversations of the section's
-    corpus (OpenThoughts3-1.2M; no training document asks their
-    questions), in id order: a DataFrame with doc_id, question_id, domain,
-    source and messages (role, content). Every reply is complete (its
-    </think> present, below the length cap: the corpus keeps complete
-    traces only). Local only,
-    written by tools/build_pretraining_data.py --stage cpt-qwen-traces,
-    which runs the first time they are needed; when the manifest is
-    committed, the ids must be the ones it lists (ids_sha1)."""
+    corpus (OpenThoughts3-1.2M; no training document asks their questions
+    or has more than 20% of its 50-token windows in them), in id order: a
+    DataFrame with doc_id, question_id, domain, source and messages (role,
+    content). Every reply is complete (its </think> present, below the
+    length cap). They are recipe 1's held-out set, unchanged by recipe 2's
+    training selection (the same ids, the manifest's ids_sha1). Local
+    only: read from recipe 1's folder (_CPT_DIRS['heldout'],
+    cpt-qwen-traces-v1, whose split.json and heldout.jsonl.gz are a
+    prerequisite of the T2 build), written on a fresh box by
+    tools/build_pretraining_data.py --stage cpt-qwen-heldout (recipe 1's
+    scan of 12 files, about 4 minutes; never the full T2 build), which
+    runs the first time they are needed under the folder's lock; when the
+    manifest is committed, the ids must be the ones it lists
+    (ids_sha1)."""
     import gzip
-    root = _CPT_DIRS['t2']
-    path = os.path.join(root, 'heldout.jsonl.gz')
-    with _locked(root + '.lock'):
-        if not os.path.exists(path):
-            _run_builder('cpt-qwen-traces')
+    path = os.path.join(_CPT_DIRS['heldout'], 'heldout.jsonl.gz')
+    if not os.path.exists(path):  # the builder takes the folder's lock
+        _run_builder('cpt-qwen-heldout')
     with gzip.open(path, 'rt', encoding='utf-8') as f:
         conv = pd.DataFrame([json.loads(line) for line in f])
     if _cpt_manifest_committed():
@@ -506,12 +543,14 @@ def qwen3_val_tokens(n=4, T=512):
 
 def _shard_table(shards, tier='t2'):
     """stream, documents, tokens, source, licence of each stream (the
-    traces' source names their rendering: ChatML at T2, plain text at
-    T1)."""
+    traces' source names their rendering: ChatML at T2, plain text at T1,
+    whose traces are recipe 1's OpenThoughts3-1.2M selection)."""
     form = {'t1': 'plain text', 't2': 'ChatML'}[tier]
-    rows = [(label, shards[k].n_docs, shards[k].n_tokens,
-             f'{src}, {form}' if k == 'traces' else src, lic)
-            for k, label, src, lic in _CPT_STREAMS]
+    rows = []
+    for k, label, src, lic in _CPT_STREAMS:
+        if k == 'traces':
+            src = f'{_CPT_T1_TRACES if tier == "t1" else src}, {form}'
+        rows.append((label, shards[k].n_docs, shards[k].n_tokens, src, lic))
     return pd.DataFrame(rows, columns=['stream', 'documents', 'tokens',
                                        'source', 'licence'])
 
@@ -521,9 +560,11 @@ def _cpt_qwen_regenerating():
 
 def cpt_data(tier='t2'):
     """The arms' data: CptData(table, shards, label). table: per stream
-    (domain reasoning traces, replay FineWeb-Edu, the three evaluation
-    sets: held-out traces, FineWeb-Edu validation, held-out book)
-    documents, tokens, source and licence. 't1': the R2-tokenized shards.
+    (domain reasoning: at T2 long OpenThoughts3-1.2M traces and short
+    NuminaMath-CoT solutions, 60:40 by tokens, at T1 OpenThoughts3-1.2M
+    traces; replay FineWeb-Edu; the three evaluation sets: held-out
+    traces, FineWeb-Edu validation, held-out book) documents, tokens,
+    source and licence. 't1': the R2-tokenized shards.
     't2': in a normal run the committed manifest's table (no shard is
     opened, built or downloaded; shards is None); in a regeneration of the
     Qwen arms the local Qwen-tokenized shards. shards: 'traces', 'replay',

@@ -1758,6 +1758,95 @@ class GSM8KTest(unittest.TestCase):
             d2l._cpt_gsm8k_one(tmp, {}, lambda: (None, None), items)
         self.assertEqual(got['decoding'], d2l._CPT_GSM8K['decoding'])
 
+    def test_shard_bounds(self):
+        b = d2l.gsm8k_shard_bounds
+        self.assertEqual(b(500, 4), [(0, 128), (128, 256), (256, 384),
+                                     (384, 500)])
+        self.assertEqual(b(100, 4), [(0, 32), (32, 64), (64, 96), (96, 100)])
+        self.assertEqual(b(500, 1), [(0, 500)])
+        self.assertEqual([y - x for x, y in b(500, 5)],
+                         [96, 96, 96, 96, 116])
+        with self.assertRaises(ValueError):  # only two 32-item blocks
+            b(64, 4)
+        with self.assertRaises(ValueError):  # not a multiple of 32
+            b(500, 4, align=12)
+
+    def test_shards_equal_one_run(self):
+        """Item shards scored apart and merged give one run's frame, and
+        every generate batch (completion, chat, forced) holds the items it
+        holds in one run; the shard files go once merged; a missing shard
+        is refused."""
+        items = [dict(id=str(i), question=f'q{i}', prompt=f'P{i}',
+                      reference='18') for i in range(100)]
+
+        def run(shards):
+            calls, seeds = [], []
+
+            def generate(model, tok, prompts, max_new, batch_size=8, **kw):
+                kind = 'force' if kw['stop'] == ['}'] else (
+                    'completion' if kw['stop'] == ['Q:'] else 'chat')
+                calls.extend((kind, tuple(prompts[j:j + batch_size]))
+                             for j in range(0, len(prompts), batch_size))
+                if 'seed' in kw:
+                    seeds.extend(zip(prompts, kw['seed']))
+                if kind == 'force':
+                    return [Gen('18', 'stop') for _ in prompts]
+                if kind == 'completion':
+                    return [Gen('The answer is 18.', 'stop') for _ in prompts]
+                return [Gen('<think> 18 18', 'length', max_new)
+                        if int(pr.split('q')[-1].split('<')[0]) % 3 == 0
+                        else Gen('<think> 9 </think> 9') for pr in prompts]
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                    d2l, 'generate', generate):
+                fn = lambda: (None, FakeChatTokenizer())
+                for i in range(shards):
+                    self.assertIsNone(d2l._cpt_gsm8k_one(
+                        tmp, dict(m='x'), fn, items, shard=(i, shards)))
+                if shards:
+                    os.rename(os.path.join(tmp, 'gsm8k-shard2of4.json.gz'),
+                              os.path.join(tmp, 'aside'))
+                    with self.assertRaises(FileNotFoundError):
+                        d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items)
+                    os.rename(os.path.join(tmp, 'aside'),
+                              os.path.join(tmp, 'gsm8k-shard2of4.json.gz'))
+                    with self.assertRaises(ValueError):  # another model
+                        d2l._cpt_gsm8k_one(tmp, dict(m='y'), fn, items)
+                    n = len(calls)  # a shard already there is not rescored
+                    d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items,
+                                       shard=(1, 4))
+                    self.assertEqual(len(calls), n)
+                    stale = os.path.join(tmp, 'gsm8k-shard0of2.json.gz')
+                    open(stale, 'w').close()  # another k: refused
+                    with self.assertRaises(FileNotFoundError):
+                        d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items)
+                    os.remove(stale)
+                    open(os.path.join(tmp, 'gsm8k-shard3of4.json.gz.9.tmp'),
+                         'w').close()  # a temporary file: skipped
+                res = d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items)
+                left = sorted(f for f in os.listdir(tmp)
+                              if not f.endswith('.tmp'))
+            return res, calls, left, sorted(seeds)
+        one, one_calls, _, one_seeds = run(0)
+        four, four_calls, left, four_seeds = run(4)
+        self.assertEqual(one_seeds, four_seeds)
+        self.assertEqual(len(one_seeds), 100)
+        self.assertEqual(left, ['gsm8k.json.gz'])
+        pd.testing.assert_frame_equal(one.reset_index(drop=True),
+                                      four.reset_index(drop=True))
+        for kind in ('completion', 'chat'):
+            self.assertEqual(
+                sorted(c for k, c in one_calls if k == kind),
+                sorted(c for k, c in four_calls if k == kind))
+        forced = lambda calls: [c for k, c in calls if k == 'force']
+        self.assertEqual(forced(one_calls), forced(four_calls))
+        self.assertEqual(len(forced(one_calls)), 17)  # 34 cut, in pairs
+        # shard 0 holds 11 cut items: forcing per shard would pair them
+        # differently from here on
+        self.assertEqual(sum(int(i) % 3 == 0 for i in range(32)), 11)
+        self.assertEqual(one['forced'].sum(), 100 + 34)
+        self.assertEqual(one['item_id'].tolist(),
+                         [it['id'] for it in items] * 2)
+
     def test_settings_in_config(self):
         """The GSM8K settings (decoding included) are part of the T2
         result's configuration and of every cached file; T1 has none."""

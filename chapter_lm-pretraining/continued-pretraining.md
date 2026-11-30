@@ -264,9 +264,10 @@ d2l.lm_free()
 ```{.python .input #continued-pretraining-data}
 %%tab pytorch
 data = d2l.cpt_data('t2')
-print(data.table.rename(columns=dict(tokens='tokens (Qwen)')).to_string(
-    index=False, formatters={'documents': '{:,}'.format,
-                             'tokens (Qwen)': '{:,}'.format}))
+print(data.table.rename(columns=dict(documents='docs',
+                                     tokens='Qwen tokens')).to_string(
+    index=False, formatters={'docs': '{:,}'.format,
+                             'Qwen tokens': '{:,}'.format}))
 ```
 
 ### The Arms

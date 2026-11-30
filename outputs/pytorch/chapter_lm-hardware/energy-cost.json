@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:f5cfad5b7fdbff6f307db5f5051b4715d4aa08f0d2c5b68bd4d5fbad47d9134c",
+    "d2l_lib_fingerprint": "sha256:449a8b97cfc676af513f598403056cf46a64efcc7cc3662555972705d7837d78",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -34,7 +34,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (matrix product, 3 s) on RTX 4090: 2 points, largest difference 3%\n"
+          "text": "live check (matrix product, 3 s) on another RTX 4090: 2 points, largest\n  difference 1%\n"
         }
       ]
     },
@@ -57,7 +57,7 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-dvfs-1.svg",
           "bytes": 51750,
-          "sha256": "sha256:17841cedf54dc80fe8db946d1644fa39407853bf351a83d4508178290cf74116"
+          "sha256": "sha256:b2d102bb9476e3dc91d472deb405378d09b787f6d02e9ccf6304913c7e78789a"
         }
       ]
     },
@@ -105,14 +105,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (J/token at b = 1, 64) on RTX 4090: 2 points, largest difference 10%\nL = 512: knee at b = 20; d log(J/token) / d log b -0.84 below, -0.32 above\nL = 2,048: knee at b = 5; d log(J/token) / d log b -0.82 below, -0.22 above\n"
+          "text": "live check (J/token at b = 1, 64) on another RTX 4090: 2 points, largest\n  difference 6%\nL = 512: knee at b = 20; d log(J/token) / d log b -0.84 below, -0.32 above\nL = 2,048: knee at b = 5; d log(J/token) / d log b -0.82 below, -0.22 above\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-decode-energy-1.svg",
           "bytes": 42477,
-          "sha256": "sha256:d1e5390a8c4909c305b0d788731570ecdb0acdc49c8653205d80f30aaf319715"
+          "sha256": "sha256:a30671a88ca610986cd4ff0a0db76a469fc76d41ab1a8edb454f3661060f9e5a"
         }
       ]
     },
@@ -128,7 +128,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (training steps, 3 s) on RTX 4090: 2 points, largest difference 9%\n"
+          "text": "live check (training steps, 3 s) on another RTX 4090: 2 points, largest\n  difference 8%\n"
         }
       ]
     },
@@ -139,7 +139,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "                       item  value      unit       kind age (d)\n   rent A100 PCIe 40 GB (2)   1.86 USD/GPU-h      quote       4\n    rent A100 SXM 80 GB (3)   2.48 USD/GPU-h      quote       4\n          rent H100 SXM (3)   4.89 USD/GPU-h      quote       4\n              rent B200 (3)   7.99 USD/GPU-h      quote       4\n          rent RTX 4090 (1)  0.340 USD/GPU-h      quote       4\nbuy 4-card server, RTX 4090 12,000       USD assumption       4\n          buy GPU, H100 SXM 25,000       USD      quote       4\n                electricity  0.143   USD/kWh      quote       4\n                        PUE   1.54     ratio assumption       4\n    ops owned box, RTX 4090 0.0500 USD/GPU-h assumption       4\n   ops datacenter, H100 SXM  0.300 USD/GPU-h assumption       4\n                       life 35,040         h assumption       4\n"
+          "text": "                       item  value      unit       kind age (d)\n   rent A100 PCIe 40 GB (2)   1.86 USD/GPU-h      quote       5\n    rent A100 SXM 80 GB (3)   2.48 USD/GPU-h      quote       5\n          rent H100 SXM (3)   4.89 USD/GPU-h      quote       5\n              rent B200 (3)   7.99 USD/GPU-h      quote       5\n          rent RTX 4090 (1)  0.340 USD/GPU-h      quote       5\nbuy 4-card server, RTX 4090 12,000       USD assumption       5\n          buy GPU, H100 SXM 25,000       USD      quote       5\n                electricity  0.143   USD/kWh      quote       5\n                        PUE   1.54     ratio assumption       5\n    ops owned box, RTX 4090 0.0500 USD/GPU-h assumption       5\n   ops datacenter, H100 SXM  0.300 USD/GPU-h assumption       5\n                       life 35,040         h assumption       5\n"
         }
       ]
     },
@@ -200,7 +200,7 @@
           "mime": "image/svg+xml",
           "asset": "energy-cost/energy-cost-owned-rented-1.svg",
           "bytes": 46460,
-          "sha256": "sha256:287c338b9e5bb6c8f3e122fb2f64b19a9611130c13ebcd9bcff095e02e9e9d6c"
+          "sha256": "sha256:224cb1379ef063b206024b3f11fc415fa7851432d5772fa5f245ac349e57c8d2"
         }
       ]
     },

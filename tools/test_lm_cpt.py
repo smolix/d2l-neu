@@ -2305,7 +2305,8 @@ class PageCellsTest(unittest.TestCase):
                'lm-cpt-qwen-manifest-v3', 'lm-traces-12m-v1',
                'lm-traces-val-v1', 'lm-cpt-t1-v2',
                'lm-pes2o-12m-v1', 'lm-pes2o-val-v1', 'lm-cpt-runs-v1',
-               'lm-cpt-t1-v1', 'lm-smollm3-trajectory-v1'}
+               'lm-cpt-t1-v1', 'lm-smollm3-trajectory-v1',
+               'lm-cpt-runs-v2'}  # recipe 1's arms (replaced 2026-11-30)
         keys = {v[0] for v in d2l.PRETRAIN_ARTIFACTS.values()}
         self.assertFalse(old & keys)
         # run step (2026-11-29): the replaced keys are deregistered, except
@@ -2316,7 +2317,7 @@ class PageCellsTest(unittest.TestCase):
                      'cpt-fwedu-replay-12m', 'cpt-t1', 'cpt-runs',
                      'smollm3-trajectory'):
             self.assertIn(d2l.PRETRAIN_ARTIFACTS[name][0], d2l.DATA_HUB)
-        for name, new in (('cpt-runs', 'lm-cpt-runs-v2'),
+        for name, new in (('cpt-runs', 'lm-cpt-runs-v3'),
                           ('cpt-t1', 'lm-cpt-t1-v3'),
                           ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v5'),
                           ('cpt-traces-12m', 'lm-traces-12m-v2'),

@@ -81,9 +81,9 @@ d2l.DATA_HUB['lm-smollm3-trajectory-v2'] = (
 d2l.DATA_HUB['lm-cpt-t1-v3'] = (
     d2l.LM_DATA_URL + 'lm-cpt-t1-v3.json.gz',
     'cecb4cabd2a96676d33323e8307a46fdbe145fee')
-d2l.DATA_HUB['lm-cpt-runs-v2'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-runs-v2.json.gz',
-    '762ec8bc1afb8da459362f149be0ff7ee6bf05b8')
+d2l.DATA_HUB['lm-cpt-runs-v3'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-runs-v3.json.gz',
+    'f612500af89da3e57ea62c01693c8216f105773b')
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
     'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
@@ -101,7 +101,9 @@ d2l.DATA_HUB['lm-traces-val-v2'] = (
 The section's results. A regeneration run shows a result it has not
 computed yet as pending (with the T1 arms as the stand-in for the Qwen
 arms) instead of failing. The arms' results on the trace corpus are
-`lm-cpt-runs-v2` and `lm-cpt-t1-v3` (their stored configurations name the
+`lm-cpt-runs-v3` (recipe 2, uploaded 2026-11-30; it replaced
+`lm-cpt-runs-v2`, the arms trained on recipe 1, whose registration went)
+and `lm-cpt-t1-v3` (their stored configurations name the
 data they trained on, so a result from another corpus is refused; a test
 checks that no artifact name points at a replaced key). The SmolLM3
 trajectory is
@@ -121,7 +123,7 @@ d2l.PRETRAIN_ARTIFACTS['cpt-fwedu-replay-12m'] = (
 d2l.PRETRAIN_ARTIFACTS['cpt-t1'] = (
     'lm-cpt-t1-v3', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['cpt-runs'] = (
-    'lm-cpt-runs-v2', 'json-table')
+    'lm-cpt-runs-v3', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'] = (
     'lm-smollm3-trajectory-v2', 'json-table')
 ```

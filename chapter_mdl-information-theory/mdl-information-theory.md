@@ -817,8 +817,8 @@ does to the logits of the incorrect classes.
 
 Soft targets can also come from another trained model. *Knowledge distillation*
 :cite:`Hinton.Vinyals.Dean.2015` trains a compact *student* network to imitate a
-larger *teacher* network, an approach applied to language models in
-:numref:`sec_lm_distillation`. Instead of training on a one-hot label, the
+larger *teacher* network[, an approach applied to language models in
+:numref:`sec_lm_distillation`]{.content-visible when-profile="staging"}. Instead of training on a one-hot label, the
 student trains on the teacher's full probability distribution over classes. The
 fact that a handwritten "2" resembles a "7" much more than it resembles a "0" is
 information a one-hot label discards; it lives in the teacher's logits for the

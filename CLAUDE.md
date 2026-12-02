@@ -32,6 +32,7 @@ python3 -m http.server 8000 -d _book    # preview at http://localhost:8000/
 | Full pipeline | `ulimit -u 8000; make all`, then `make capture-outputs` if `0 failed` | GPU box, 2.5–3 h | §4.7 |
 | Re-run a locked notebook | `make rerun-locked FILES=...`, then `make capture-outputs FILES=... UNLOCK=1` | its hardware | §4.8 |
 | Publish | `make deploy` | credentials | §4.11 |
+| Staging book (new LM part) | `make html PROFILE=staging`, `make upload-r2 PROFILE=staging` | any host | §4.16 |
 | Resource plan | `make detect` | any host | — |
 
 Venvs: one per framework (`.venv-pytorch`, `-tensorflow`, `-jax`, `-mxnet`,
@@ -308,7 +309,20 @@ when that directory is missing.
   store is a portable baseline: a CPU/Apple-Silicon machine renders the whole
   book and re-runs only the CPU notebooks it touches. See `docs/build-system.md`
   §3.1/§3.3a.
-- **Part structure (2026-07-17 restructure, per Alex):** front matter
+- **Two books, one tree (2026-12-02, per Alex):** the **release** profile
+  (default; d2l.ai, PDFs, `make deploy`, translations, `en-*` tags) puts the
+  first-edition *NLP: Pretraining* (18) and *NLP: Applications* (19) in the
+  Language Models slot (part page `chapter_language-models/index.md` says
+  so), then Image Models 20, math 21–26, Tools 27, Attic 28–30. The
+  **staging** profile (`make html PROFILE=staging`, uploaded to d2l.smola.org)
+  has the new Language Models part and the numbering described below.
+  `_quarto.yml` holds both TOC variants between `# @profile` markers
+  (`tools/book_profile.py` toggles them; commit only the release state);
+  `STAGING_NUMBERING` is the literal map, `RELEASE_NUMBERING` is derived.
+  Text outside the LM part that cites it uses `when-profile="staging"`
+  spans. Library, notebooks, store and audit cover both books.
+  `docs/build-system.md` §4.1a, `docs/build-guide.md` §4.16.
+- **Part structure (2026-07-17 restructure, per Alex; staging numbering):** front matter
   (introduction is unnumbered) | **Basics** = ch. 1–8 (preliminaries through
   Sequence Models) | **Advanced** = 9 Optimization, 10 Attention, 11
   Transformers, 12 State Space Models (formerly "Gated and Linear
@@ -327,7 +341,8 @@ when that directory is missing.
   40 GP, 41 HPO, 42 RecSys (GP leads the Attic: it is the
   Bayesian-optimization background HPO builds on). The two NLP
   Pretraining/Applications chapters were deleted on 2026-11-14 (PR #188):
-  ch. 19 (`chapter_lm-encoders`) replaces them, and their `seq2seq.md` moved
+  ch. 19 (`chapter_lm-encoders`) replaces them (on staging; the release
+  book restored them on 2026-12-02, see above), and their `seq2seq.md` moved
   to ch. 12 as §12.2 with its labels (kept mainly for history; the ch. 12
   pass will likely cut most of it). The Attic moved to the very end, after Tools, on
   2026-11-11; the PDFs number every chapter as the HTML does (no appendix
@@ -339,7 +354,7 @@ when that directory is missing.
   were redundant, and ch. 12's rename marks the book's pivot to the
   linear-recurrence/SSM view. The preface still describes the old three-part
   plan and needs a
-  full rewrite (deferred, per Alex). **Invariant:** `CHAPTER_NUMBERING`
+  full rewrite (deferred, per Alex). **Invariant (per profile):** `CHAPTER_NUMBERING`
   dict order must equal `_quarto.yml` chapter order — `gen_pdf.py` emits
   the PDF book in dict order and `fix_latex.py` pairs tex `\chapter`s
   against it positionally; a mismatch silently misnumbers the PDF (see

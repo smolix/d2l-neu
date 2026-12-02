@@ -81,6 +81,21 @@ SLIDES_FILTER ?= $(FILES)
 SRC_MDS := $(wildcard $(SOURCE)/chapter_*/*.md) $(SOURCE)/index.md
 TOOLS   := $(wildcard tools/*.py)
 
+# ── Book profile (tools/book_profile.py, docs/build-system.md §4.1a) ──
+# release (default): d2l.ai, PDFs, `make deploy`, translations; the Language
+# Models slot holds the first-edition NLP chapters. staging: d2l.smola.org,
+# with the new Language Models part (`make html PROFILE=staging`). Every make
+# run first switches _quarto.yml to the requested profile (a no-op when it is
+# already there), so a plain `make` always restores the committed release
+# state. Quarto sees the profile as QUARTO_PROFILE (`when-profile` content).
+PROFILE ?= release
+export D2L_PROFILE := $(PROFILE)
+export QUARTO_PROFILE := $(PROFILE)
+_profile_ok := $(shell python3 tools/book_profile.py apply $(PROFILE) >&2 && echo ok)
+ifneq ($(_profile_ok),ok)
+$(error cannot switch _quarto.yml to the book profile '$(PROFILE)' (release or staging))
+endif
+
 # Logging: each recipe logs to logs/<target>-YYYYMMDD-HHMMSS.log
 # PYTHONUNBUFFERED ensures output streams to the log file in real time.
 LOGDIR := logs

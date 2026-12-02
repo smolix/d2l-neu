@@ -10,8 +10,12 @@ fig_book_org draws the parts of the book as panels and the chapters as boxes;
 arrows mark the chapter dependencies stated in the chapter introductions. One
 arrow from the Basics panel to the Advanced panel stands for "every Advanced
 chapter builds on the Basics".
-Chapter numbers follow CHAPTER_NUMBERING in tools/d2l_preprocess.py; update
-them here when the book is renumbered.
+The Basics and Advanced chapter numbers are written below; update them when
+the book is renumbered. The math and Tools numbers come from
+CHAPTER_NUMBERING_BY_PROFILE in tools/d2l_preprocess.py, which differ between
+the two book profiles (tools/book_profile.py): front-book-org.svg is the
+release book's figure, front-book-org-staging.svg the staging book's, and the
+preface shows each in its profile.
 """
 import os
 import sys
@@ -20,6 +24,7 @@ from matplotlib.patches import FancyBboxPatch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_mdl_figures as fl  # noqa: E402  (applies the shared rcParams)
+from d2l_preprocess import CHAPTER_NUMBERING_BY_PROFILE  # noqa: E402
 
 np, plt, T = fl.np, fl.plt, fl.T
 INK = fl.INK
@@ -72,7 +77,22 @@ def _arrow(ax, pts):
                                 shrinkA=0, shrinkB=0, mutation_scale=13))
 
 
-def fig_book_org():
+MATH_CHAPTERS = [
+    ("chapter_mdl-linear-algebra", "Linear\nAlgebra"),
+    ("chapter_mdl-calculus", "Calculus"),
+    ("chapter_mdl-optimization", "Optimization"),
+    ("chapter_mdl-probability-statistics", "Probability\nand Statistics"),
+    ("chapter_mdl-information-theory", "Information\nTheory"),
+    ("chapter_mdl-dynamics", "Dynamics")]
+TOOLS_CHAPTER = "chapter_appendix-tools-for-deep-learning"
+
+
+def _chapter_number(numbering, chapter_dir):
+    return numbering[f"{chapter_dir}/index.md"][0]
+
+
+def fig_book_org(profile="release"):
+    numbering = CHAPTER_NUMBERING_BY_PROFILE[profile]
     # The figure is sized to the layout in inches, so data units are inches
     # and the fonts keep their point sizes.
     basics_bot = HEAD + PITCH_Y + BOX_H + PAD
@@ -108,8 +128,10 @@ def fig_book_org():
     # ---------------- Tools: one tall box beside Basics -------------------- #
     # A one-chapter part needs no panel: the box spans the Basics panel.
     t_x0, t_x1 = basics_right + PANEL_GAP, _x(4) + BOX_W + PAD
-    B[39] = _box(ax, t_x0, basics_top, t_x1 - t_x0, basics_bot - basics_top,
-                 "39 Tools for\nDeep Learning", ACCENT["tools"])
+    tools_no = _chapter_number(numbering, TOOLS_CHAPTER)
+    B["tools"] = _box(ax, t_x0, basics_top, t_x1 - t_x0,
+                      basics_bot - basics_top,
+                      f"{tools_no} Tools for\nDeep Learning", ACCENT["tools"])
 
     # ---------------- Advanced: rows 0-1, columns 0-4 --------------------- #
     adv_top = basics_bot + PANEL_GAP
@@ -132,12 +154,10 @@ def fig_book_org():
     width = _x(4) + BOX_W
     n, gap = 6, 0.14
     w6 = (width - (n - 1) * gap) / n
-    for i, text in enumerate([
-            "33 Linear\nAlgebra", "34 Calculus", "35 Optimization",
-            "36 Probability\nand Statistics", "37 Information\nTheory",
-            "38 Dynamics"]):
-        B[33 + i] = _box(ax, i * (w6 + gap), app_top + HEAD, w6, BOX_H, text,
-                         ACCENT["appendix"])
+    for i, (chapter_dir, title) in enumerate(MATH_CHAPTERS):
+        text = f"{_chapter_number(numbering, chapter_dir)} {title}"
+        B[chapter_dir] = _box(ax, i * (w6 + gap), app_top + HEAD, w6, BOX_H,
+                              text, ACCENT["appendix"])
     _panel(ax, -PAD, app_top, width + PAD, app_bot,
            "Mathematics for Deep Learning")
 
@@ -173,10 +193,15 @@ def fig_book_org():
     down(14, 15)
     down(16, 17)
 
-    fl.save(fig, "front-book-org")
+    fl.save(fig, "front-book-org" if profile == "release"
+            else f"front-book-org-{profile}")
 
 
-FIGURES = [fig_book_org]
+def fig_book_org_staging():
+    fig_book_org("staging")
+
+
+FIGURES = [fig_book_org, fig_book_org_staging]
 
 
 def main():

@@ -21,7 +21,7 @@ script only assigns IDs the first time, never rewrites existing ones.
 Usage:
     python tools/add_cell_ids.py [--check] [--dry-run] [--verbose] [files...]
 
-By default, processes every chapter_*/*.md in CHAPTER_NUMBERING. With
+By default, processes every chapter_*/*.md in ALL_CHAPTER_FILES. With
 explicit file arguments, processes only those.
 """
 
@@ -31,7 +31,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from d2l_preprocess import (CHAPTER_NUMBERING, FRAMEWORKS, is_python_block,
+from d2l_preprocess import (ALL_CHAPTER_FILES, FRAMEWORKS, is_python_block,
                              is_boilerplate, extract_tab)
 
 
@@ -349,7 +349,7 @@ def main():
     parser = argparse.ArgumentParser(
         description='Assign stable cell IDs to Python code fences')
     parser.add_argument('files', nargs='*', type=Path,
-                        help='Specific .md files to process (default: all in CHAPTER_NUMBERING)')
+                        help='Specific .md files to process (default: all in ALL_CHAPTER_FILES)')
     parser.add_argument('--check', action='store_true',
                         help='Report what would change but do not write')
     parser.add_argument('--dry-run', action='store_true',
@@ -363,7 +363,7 @@ def main():
     if args.files:
         files = list(args.files)
     else:
-        files = [args.source / rel for rel in CHAPTER_NUMBERING.keys()]
+        files = [args.source / rel for rel in ALL_CHAPTER_FILES]
         files = [f for f in files if f.exists()]
 
     total_changes = 0

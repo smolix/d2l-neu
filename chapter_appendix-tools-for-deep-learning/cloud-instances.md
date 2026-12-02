@@ -198,7 +198,7 @@ Most of the book's notebooks require less than 8 GB of GPU memory and every sing
 1. [code] **Peak memory and batch size.** Most of the book's notebooks stay
    below 8 GB of GPU memory, so a 24 GB card in :numref:`tab_cloud_prices`
    leaves room for a larger batch. Run the encoder fine-tuning of
-   :numref:`sec_lm_bert` on a GPU, for example in a hosted
+   [:numref:`sec_natural-language-inference-bert`]{.content-hidden when-profile="staging"}[:numref:`sec_lm_bert`]{.content-visible when-profile="staging"} on a GPU, for example in a hosted
    notebook (:numref:`sec_hosted_notebooks`), once with its batch size and
    once with half of it. Record the peak of
    each of the three views of GPU memory in :numref:`fig_bg_allocator` for

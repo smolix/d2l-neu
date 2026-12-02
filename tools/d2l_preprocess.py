@@ -96,10 +96,10 @@ def page_frameworks(src_path, text=None):
     (the frameworks its code tabsets show). An untagged page (a chapter
     index, a prose-only section, or one whose cells are all untagged) takes
     the union over the tagged pages of its chapter directory, its siblings in
-    CHAPTER_NUMBERING; with no tagged sibling it carries all four. So the
+    ALL_CHAPTER_FILES; with no tagged sibling it carries all four. So the
     index of a PyTorch+JAX Advanced chapter is PyTorch+JAX, while a Basics,
     math or Tools index stays four-framework. LIB_ONLY files (absent from
-    CHAPTER_NUMBERING) are not siblings. Used for slide decks
+    ALL_CHAPTER_FILES) are not siblings. Used for slide decks
     (gen_slides.has_framework_code) and exercise panes (expand_exercise_tabs).
     """
     src_path = Path(src_path)
@@ -107,7 +107,7 @@ def page_frameworks(src_path, text=None):
            else _file_tab_frameworks(src_path))
     if not own:
         chapter = src_path.parent.name
-        for rel in CHAPTER_NUMBERING:
+        for rel in ALL_CHAPTER_FILES:
             rp = Path(rel)
             if rp.parent.name == chapter and rp.name != src_path.name:
                 own |= _file_tab_frameworks(src_path.parent / rp.name)
@@ -1286,6 +1286,58 @@ def number_headings(text, chapter_number):
     return '\n'.join(result)
 
 
+_INDEX_PROFILE_RE = re.compile(
+    r'^[ \t]*<!--\s*@profile\s+([\w-]+)\s*-->[ \t]*\n'
+    r'(.*?)'
+    r'^[ \t]*<!--\s*@profile\s+end\s*-->[ \t]*\n', re.M | re.S)
+_INDEX_CHAPTERS_RE = re.compile(r'@@chapters:([\w-]+)@@')
+
+
+def part_chapter_numbers(numbering):
+    """{part directory: [chapter numbers]} from a CHAPTER_NUMBERING map.
+
+    A part page is an unnumbered `chapter_x/index.md`; the chapters that
+    follow it in the map, up to the next unnumbered index page, belong to it.
+    """
+    parts, current = {}, None
+    for rel, nums in numbering.items():
+        d, name = rel.split('/', 1)
+        if name == 'index.md' and not nums:
+            current = d
+            parts[d] = []
+        elif current and nums and len(nums) == 1:
+            parts[current].append(nums[0])
+    return parts
+
+
+def apply_index_profile(text, profile, numbering):
+    """The landing page's profile-specific pieces (tools/book_profile.py).
+
+    `<!-- @profile staging -->` ... `<!-- @profile end -->` (or `release`)
+    keeps its lines only in that profile; `@@chapters:<part dir>@@` becomes
+    the part's chapter range in the profile's numbering ("21&ndash;26",
+    or "20" for a one-chapter part).
+    """
+    def keep(m):
+        name = m.group(1)
+        if name not in ('release', 'staging'):
+            raise ValueError(f'index.md: unknown profile {name!r}')
+        return m.group(2) if name == profile else ''
+    text = _INDEX_PROFILE_RE.sub(keep, text)
+    if '@profile' in text:
+        raise ValueError('index.md: unbalanced <!-- @profile --> markers')
+    parts = part_chapter_numbers(numbering)
+
+    def chapters(m):
+        nums = parts.get(m.group(1))
+        if not nums:
+            raise ValueError(f'index.md: no numbered chapters in part '
+                             f'{m.group(1)!r}')
+        lo, hi = min(nums), max(nums)
+        return str(lo) if lo == hi else f'{lo}&ndash;{hi}'
+    return _INDEX_CHAPTERS_RE.sub(chapters, text)
+
+
 def convert_index(src_path):
     """Convert the main book index.md.
 
@@ -1297,6 +1349,7 @@ def convert_index(src_path):
 
     # Strip ```toc ... ``` fenced blocks (TOC is driven by _quarto.yml).
     text = re.sub(r'(?ms)^```toc\s*\n.*?^```\s*\n?', '', text)
+    text = apply_index_profile(text, PROFILE, CHAPTER_NUMBERING)
 
     # If the source already starts with YAML front matter, keep it as-is;
     # otherwise inject one with the title + suppressed numbering.
@@ -1322,7 +1375,14 @@ def convert_index(src_path):
 # Chapter numbering: maps source file to [chapter, section, ...] or None
 # None = unnumbered (frontmatter/references). [1] = chapter 1. [2,3] = section 2.3.
 # Generated from d2l-en/index.md and each chapter's toc block.
-CHAPTER_NUMBERING = {
+#
+# Two book profiles (tools/book_profile.py, docs/build-system.md §4.1a): this
+# literal is the STAGING book (d2l.smola.org), with the new Language Models
+# part as chapters 18-31. The RELEASE book (d2l.ai, the default) is derived
+# from it below: the first-edition NLP chapters (LEGACY_LM_NUMBERING) take the
+# Language Models slot and every later chapter moves up. Edit this literal for
+# any chapter outside the Language Models slot; both profiles follow.
+STAGING_NUMBERING = {
     'chapter_preface/index.md': None,
     'chapter_installation/index.md': None,
     'chapter_notation/index.md': None,
@@ -1713,6 +1773,88 @@ CHAPTER_NUMBERING = {
     'chapter_recommender-systems/deepfm.md': [42, 10],
     'chapter_references/zreferences.md': None,
 }
+
+# Release book: the first-edition chapters Natural Language Processing:
+# Pretraining and Applications fill the Language Models slot (the part page
+# chapter_language-models/index.md stays and says so) until the new part is
+# ready. Their order is their index.md toc blocks'.
+LEGACY_LM_NUMBERING = {
+    'chapter_natural-language-processing-pretraining/index.md': [18],
+    'chapter_natural-language-processing-pretraining/word2vec.md': [18, 1],
+    'chapter_natural-language-processing-pretraining/approx-training.md': [18, 2],
+    'chapter_natural-language-processing-pretraining/word-embedding-dataset.md': [18, 3],
+    'chapter_natural-language-processing-pretraining/word2vec-pretraining.md': [18, 4],
+    'chapter_natural-language-processing-pretraining/glove.md': [18, 5],
+    'chapter_natural-language-processing-pretraining/subword-embedding.md': [18, 6],
+    'chapter_natural-language-processing-pretraining/similarity-analogy.md': [18, 7],
+    'chapter_natural-language-processing-pretraining/bert.md': [18, 8],
+    'chapter_natural-language-processing-pretraining/bert-dataset.md': [18, 9],
+    'chapter_natural-language-processing-pretraining/bert-pretraining.md': [18, 10],
+    'chapter_natural-language-processing-applications/index.md': [19],
+    'chapter_natural-language-processing-applications/sentiment-analysis-and-dataset.md': [19, 1],
+    'chapter_natural-language-processing-applications/sentiment-analysis-rnn.md': [19, 2],
+    'chapter_natural-language-processing-applications/sentiment-analysis-cnn.md': [19, 3],
+    'chapter_natural-language-processing-applications/natural-language-inference-and-dataset.md': [19, 4],
+    'chapter_natural-language-processing-applications/natural-language-inference-attention.md': [19, 5],
+    'chapter_natural-language-processing-applications/finetuning-bert.md': [19, 6],
+    'chapter_natural-language-processing-applications/natural-language-inference-bert.md': [19, 7],
+}
+
+LM_PART_PREFIX = 'chapter_lm-'
+
+
+def _splice_lm_slot(staging, legacy, renumber):
+    """`staging` with its chapter_lm-* entries replaced by `legacy`, in place.
+
+    With `renumber`, chapters after the slot are shifted so that numbering
+    stays consecutive (release); without it every value is kept (the union
+    order used for the library and for corpus-wide tools).
+    """
+    lm_chapters = sorted({v[0] for k, v in staging.items()
+                          if k.startswith(LM_PART_PREFIX) and v})
+    legacy_chapters = sorted({v[0] for v in legacy.values() if v})
+    assert lm_chapters and legacy_chapters[0] == lm_chapters[0], \
+        'the legacy chapters must start where the Language Models part does'
+    shift = len(legacy_chapters) - len(lm_chapters)
+    out, placed = {}, False
+    for rel, nums in staging.items():
+        if rel.startswith(LM_PART_PREFIX):
+            if not placed:
+                out.update(legacy)
+                placed = True
+            if renumber:
+                continue
+        if renumber and nums and nums[0] > lm_chapters[-1]:
+            nums = [nums[0] + shift, *nums[1:]]
+        out[rel] = nums
+    assert placed
+    return out
+
+
+RELEASE_NUMBERING = _splice_lm_slot(STAGING_NUMBERING, LEGACY_LM_NUMBERING,
+                                    renumber=True)
+CHAPTER_NUMBERING_BY_PROFILE = {
+    'release': RELEASE_NUMBERING,
+    'staging': STAGING_NUMBERING,
+}
+
+# Every rendered source of either profile, in one fixed order (the staging
+# book with the legacy chapters just before the Language Models part). The
+# d2l library is built in this order whatever the profile, so it carries both
+# parts' #@save blocks and a symbol both define resolves to the Language
+# Models copy (last writer wins, tools/build_lib.py). Corpus-wide tools
+# (cell ids, lint, imports) walk it too.
+ALL_CHAPTER_FILES = list(_splice_lm_slot(STAGING_NUMBERING,
+                                         LEGACY_LM_NUMBERING, renumber=False))
+
+try:
+    import book_profile
+except ImportError:  # imported as tools.d2l_preprocess
+    from tools import book_profile
+PROFILE = book_profile.current()
+# The active profile's map. Its key order must equal the active _quarto.yml's
+# chapter order (gen_pdf.py checks it).
+CHAPTER_NUMBERING = CHAPTER_NUMBERING_BY_PROFILE[PROFILE]
 
 CHAPTER_FILES = list(CHAPTER_NUMBERING.keys())
 

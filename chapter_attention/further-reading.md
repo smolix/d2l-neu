@@ -132,8 +132,8 @@ global layers of Llama 4 :cite:`Meta.2025`. Finally, low aggregate perplexity
 on long documents does not guarantee effective retrieval across the full
 window: :citet:`Liu.Lin.Hewitt.ea.2024` demonstrate a *"lost in the middle"*
 phenomenon where accuracy drops significantly when relevant facts appear in
-the middle of a long context rather than near the start or end (see
-:numref:`sec_lm_long_context`).
+the middle of a long context rather than near the start or end[ (see
+:numref:`sec_lm_long_context`)]{.content-visible when-profile="staging"}.
 
 ## Cost
 
@@ -159,8 +159,8 @@ Gemma 2 :cite:`Gemma.Team.2024`, 5:1 in Gemma 3 ($w = 1{,}024$,
 in Llama 4 :cite:`Meta.2025`.
 
 Beyond fixed positional windows, hardware-aligned *content-based sparse
-attention* has emerged for long-context training and decoding
-(:numref:`sec_lm_sparse_attention`), including *Native Sparse Attention*
+attention* has emerged for long-context training and decoding[
+(:numref:`sec_lm_sparse_attention`)]{.content-visible when-profile="staging"}, including *Native Sparse Attention*
 (NSA, :cite:`Yuan.Gao.Dai.ea.2025`), *Mixture of Block Attention* (MoBA,
 :cite:`Lu.Jiang.Liu.ea.2025`), and *DeepSeek Sparse Attention*
 :cite:`Liu.Mei.Lin.ea.2025`.
@@ -175,7 +175,7 @@ multiplications with warp-specialized softmax exponentiation and supports FP8
 via incoherent orthogonal pre-rotations. *FlexAttention*
 :cite:`Dong.Feng.Guessous.ea.2025` compiles arbitrary score-modification
 closures and block masks into fused Triton kernels, while parallel KV-cache
-decoding kernels (:numref:`sec_lm_decode_kernels`) split the key axis and
+decoding kernels[ (:numref:`sec_lm_decode_kernels`)]{.content-visible when-profile="staging"} split the key axis and
 reduce partial $(m_B, s_B, \mathbf{o}_B)$ states via online softmax.
 
 ### Gated Recurrences and Hybrids
@@ -204,9 +204,9 @@ automated via ACDC :cite:`Conmy.MavorParker.Lynch.ea.2023` or first-order
 :cite:`Nanda.2023,Kramar.Lieberum.Shah.ea.2024,Zhang.Nanda.2024,Heimersheim.Nanda.2024`.
 When features outnumber residual-stream dimensions (*superposition*,
 :cite:`Elhage.Hume.Olsson.ea.2022`), *sparse autoencoders* and attribution
-graphs disentangle polysemantic directions into monosemantic features
-:cite:`Bricken.Templeton.Batson.ea.2023,Cunningham.Ewart.Riggs.ea.2024,Ameisen.Lindsey.Pearce.ea.2025`
-(:numref:`sec_lm_interpretability`). These interventional tools also resolve
+graphs disentangle polysemantic directions into monosemantic features[
+(:numref:`sec_lm_interpretability`)]{.content-visible when-profile="staging"}
+:cite:`Bricken.Templeton.Batson.ea.2023,Cunningham.Ewart.Riggs.ea.2024,Ameisen.Lindsey.Pearce.ea.2025`. These interventional tools also resolve
 the classical debate between :citet:`Jain.Wallace.2019` and
 :citet:`Wiegreffe.Pinter.2019` over whether attention weights constitute
 faithful explanations.

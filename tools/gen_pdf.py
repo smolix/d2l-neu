@@ -282,8 +282,13 @@ def main():
     # reordered silently misnumbers the whole PDF (build-system.md §4.1).
     quarto_yml = Path(__file__).parent.parent / '_quarto.yml'
     if quarto_yml.exists():
+        # Lines of the inactive book profile are commented out
+        # (tools/book_profile.py); only the active ones count.
+        toc = '\n'.join(
+            line for line in quarto_yml.read_text(encoding='utf-8').split('\n')
+            if not line.lstrip().startswith('#'))
         yml_order = re.findall(r'- (?:part: )?(chapter_[\w-]+/[\w.-]+)\.qmd',
-                               quarto_yml.read_text(encoding='utf-8'))
+                               toc)
         dict_order = [rel[:-3] for rel in CHAPTER_NUMBERING
                       if rel != 'chapter_references/zreferences.md']
         if yml_order != dict_order:

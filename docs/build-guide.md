@@ -243,6 +243,7 @@ framework.
 | Publish a data file for a `DATA_HUB` entry | [4.13](#413-publish-a-data-artifact-data_hub) |
 | `make html` says outputs are stale | [4.12](#412-diagnose-a-stale-or-failing-freshness-gate) |
 | Build a translated edition, or build in another checkout | [4.14](#414-build-a-translated-edition-or-in-any-checkout) |
+| Build or publish the staging book (new Language Models part) | [4.16](#416-the-two-books-release-and-staging) |
 | Cut an English release tag (`en-YYYY.MM.DD`) | [4.15](#415-cut-an-english-release) |
 
 ### 4.1 Render the book on a laptop
@@ -602,7 +603,9 @@ python3 tools/create_forum_topics.py --create  # create topics, insert the links
 ```
 
 Buckets: `staging-d2l` serves d2l.smola.org and is the default; `d2l-en`
-serves d2l.ai and en.d2l.ai. The previous edition stays in `d2l-en-v2` at
+serves d2l.ai and en.d2l.ai. The staging site shows the staging book (`make
+html PROFILE=staging` first), the production buckets the release book; the
+upload refuses the other one ([4.16](#416-the-two-books-release-and-staging)). The previous edition stays in `d2l-en-v2` at
 en-v2.d2l.ai, linked as "English (old)" at the bottom of the navbar's
 language menu (`_quarto.yml`), with "中文 (第一版)" at zh-v1.d2l.ai; other
 languages' old editions go under the same divider when their new sites
@@ -817,6 +820,44 @@ or `outputs/`; and `.all-quick.ok` records an English `make all-quick` on a
 clean tree at this exact commit. The push goes to
 `https://github.com/smolix/d2l-neu.git` after `gh auth setup-git` (SSH needs a
 hardware key).
+
+### 4.16 The two books: release and staging
+
+Until the new Language Models part is ready, two books are built from this
+tree ([build-system §4.1a](build-system.md#41a-book-profiles-release-dlai-and-staging-d2lsmolaorg)):
+
+- **release** (default): d2l.ai, the PDFs, `make deploy`, the translations
+  and the `en-*` tags. The Language Models slot holds a short part page and
+  the first edition's *NLP: Pretraining* (ch. 18) and *NLP: Applications*
+  (ch. 19); Image Models is 20, the math appendix 21–26, Tools 27, the Attic
+  28–30.
+- **staging**: d2l.smola.org. The new Language Models part (ch. 18–31) and
+  today's numbering after it.
+
+```bash
+make html                          # release book
+make html PROFILE=staging          # staging book (switches _quarto.yml)
+make upload-r2 PROFILE=staging     # staging-d2l: needs a PROFILE=staging _book/
+make html                          # switch back: any make without PROFILE restores release
+```
+
+Rules:
+
+- Never commit `_quarto.yml` in the staging state; `python3
+  tools/book_profile.py check` says which state it is in, and `apply release`
+  restores it (any plain `make` does too).
+- New sections of the Language Models part go into `STAGING_NUMBERING` and
+  the commented `# @profile staging` lines of `_quarto.yml`.
+- Text outside that part that cites it wraps the reference in
+  `[...]{.content-visible when-profile="staging"}` (and, where a
+  first-edition section covers the topic, a `content-hidden` twin for
+  release).
+- Notebooks, the library, capture and `make audit-outputs` cover both
+  books at once; nothing needs re-running when you switch.
+- `upload_r2.sh` refuses a release build for `staging-d2l` and a staging
+  build for `d2l-<code>`. After `make html PROFILE=staging` the slides and
+  PDFs in `_book/` are whatever was last built (release); the incremental
+  upload leaves the decks already on the staging bucket in place.
 
 ## 5. Rules that bite
 

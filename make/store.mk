@@ -39,7 +39,7 @@ test-trap:
 	@mkdir -p $(LOGDIR)
 	@{ python3 tools/test_refresh_stale_trap.py && python3 tools/test_freshness_deps.py \
 		&& python3 tools/test_notebook_locks.py \
-		&& python3 tools/test_notebook_venvs.py; } 2>&1 | tee $(LOGDIR)/test-trap-$(TS).log
+		&& python3 tools/test_notebook_venvs.py && python3 tools/test_book_profile.py; } 2>&1 | tee $(LOGDIR)/test-trap-$(TS).log
 
 # CPU unit tests of the Language Models part's library code (rule T1 of the
 # ch. 18 spec): every tools/test_lm_*.py plus tools/test_build_lib_async.py,

@@ -313,7 +313,7 @@ title-block-style: none
     <article class="d2l-part">
       <a class="cover" href="pdf/parts/Dive-into-Deep-Learning-basics-pytorch.pdf"><img src="static/landing/parts/basics.webp" alt="Cover of Basics, PDF" width="400" height="505" loading="lazy"></a>
       <h3><a href="chapter_basics/index.html">Basics</a></h3>
-      <p class="range">Chapters 1&ndash;8 &middot; PyTorch, JAX, TensorFlow, MXNet</p>
+      <p class="range">Chapters @@chapters:chapter_basics@@ &middot; PyTorch, JAX, TensorFlow, MXNet</p>
       <p>Begin here if you are new to deep learning. Starting from tensors and automatic differentiation, you will build linear models, multilayer perceptrons, convolutional networks, and sequence models from the ground up.</p>
       <p class="after">By the end, you will be able to train, debug, and evaluate neural networks on images and text, with a solid grasp of core techniques such as dropout and batch normalization.</p>
       <p class="links"><a href="chapter_basics/index.html">Read online</a> &middot; <a href="pdf/parts/Dive-into-Deep-Learning-basics-pytorch.pdf">Download the PDF</a></p>
@@ -321,29 +321,36 @@ title-block-style: none
     <article class="d2l-part">
       <a class="cover" href="pdf/parts/Dive-into-Deep-Learning-advanced-pytorch.pdf"><img src="static/landing/parts/advanced.webp" alt="Cover of Advanced, PDF" width="400" height="505" loading="lazy"></a>
       <h3><a href="chapter_advanced/index.html">Advanced</a></h3>
-      <p class="range">Chapters 9&ndash;17 &middot; PyTorch, JAX</p>
+      <p class="range">Chapters @@chapters:chapter_advanced@@ &middot; PyTorch, JAX</p>
       <p>Continue here once you are comfortable training neural networks. You will cover modern optimization (all the way to Muon), attention and Transformers, state space models (from Mamba to hybrid architectures), GPU performance and distributed training, reinforcement learning, GANs, and diffusion models.</p>
       <p class="after">By the end, you will be able to build and train a Transformer, diagnose performance bottlenecks on single or multiple GPUs, and train both RL agents and modern generative models.</p>
       <p class="links"><a href="chapter_advanced/index.html">Read online</a> &middot; <a href="pdf/parts/Dive-into-Deep-Learning-advanced-pytorch.pdf">Download the PDF</a></p>
     </article>
+<!-- @profile staging -->
     <article class="d2l-part">
       <a class="cover" href="pdf/parts/Dive-into-Deep-Learning-language-models-pytorch.pdf"><img src="static/landing/parts/language-models.webp" alt="Cover of Language Models, PDF" width="400" height="505" loading="lazy"></a>
       <h3><a href="chapter_language-models/index.html">Language Models</a> <span class="status">In preparation</span></h3>
-      <p class="range">Chapters 18&ndash;31 &middot; PyTorch</p>
+      <p class="range">Chapters @@chapters:chapter_language-models@@ &middot; PyTorch</p>
       <p>Follow the full lifecycle of building a state-of-the-art large language model&mdash;from data curation and pretraining to post-training, systems, and serving.</p>
       <p class="after">Currently published as chapter outlines&mdash;full chapters coming soon.</p>
       <p class="links"><a href="chapter_language-models/index.html">Read the outline</a> &middot; <a href="pdf/parts/Dive-into-Deep-Learning-language-models-pytorch.pdf">Download the PDF</a></p>
     </article>
+<!-- @profile end -->
     <article class="d2l-part">
       <a class="cover" href="pdf/parts/Dive-into-Deep-Learning-mathematics-for-deep-learning-pytorch.pdf"><img src="static/landing/parts/mathematics-for-deep-learning.webp" alt="Cover of Mathematics for Deep Learning, PDF" width="400" height="505" loading="lazy"></a>
       <h3><a href="chapter_mathematics-for-deep-learning/index.html">Mathematics for Deep Learning</a></h3>
-      <p class="range">Chapters 33&ndash;38 &middot; PyTorch, JAX, TensorFlow, MXNet</p>
+      <p class="range">Chapters @@chapters:chapter_mathematics-for-deep-learning@@ &middot; PyTorch, JAX, TensorFlow, MXNet</p>
       <p>Use it as a quick reference or work through all six chapters: linear algebra, calculus, optimization, probability and statistical learning, information theory, and dynamics.</p>
       <p class="after">By the end, you will be able to follow every derivation in the main text and read research papers that take this background for granted.</p>
       <p class="links"><a href="chapter_mathematics-for-deep-learning/index.html">Read online</a> &middot; <a href="pdf/parts/Dive-into-Deep-Learning-mathematics-for-deep-learning-pytorch.pdf">Download the PDF</a></p>
     </article>
   </div>
-  <p class="d2l-also">Two additional sections are still in transition. <a href="chapter_image-models/index.html">Image Models</a> (Chapter 32, carried over from the first edition&rsquo;s computer vision chapter) is slated for a full rewrite and expansion. Meanwhile, the <a href="chapter_attic/index.html">Attic</a> (Chapters 40&ndash;44: Gaussian processes, hyperparameter optimization, and recommender systems) preserves first-edition chapters that have not yet been updated for the second edition.</p>
+<!-- @profile release -->
+  <p class="d2l-also">Three more parts are still in transition. <a href="chapter_language-models/index.html">Language Models</a> (Chapters @@chapters:chapter_language-models@@) holds the first edition&rsquo;s two natural language processing chapters, on pretraining text representations and on applications, while its new chapters are being written. <a href="chapter_image-models/index.html">Image Models</a> (Chapter @@chapters:chapter_image-models@@, carried over from the first edition&rsquo;s computer vision chapter) is slated for a full rewrite and expansion. Meanwhile, the <a href="chapter_attic/index.html">Attic</a> (Chapters @@chapters:chapter_attic@@: Gaussian processes, hyperparameter optimization, and recommender systems) preserves first-edition chapters that have not yet been updated for the second edition.</p>
+<!-- @profile end -->
+<!-- @profile staging -->
+  <p class="d2l-also">Two additional sections are still in transition. <a href="chapter_image-models/index.html">Image Models</a> (Chapter @@chapters:chapter_image-models@@, carried over from the first edition&rsquo;s computer vision chapter) is slated for a full rewrite and expansion. Meanwhile, the <a href="chapter_attic/index.html">Attic</a> (Chapters @@chapters:chapter_attic@@: Gaussian processes, hyperparameter optimization, and recommender systems) preserves first-edition chapters that have not yet been updated for the second edition.</p>
+<!-- @profile end -->
 </section>
 
 <section>
@@ -519,7 +526,12 @@ trainer.fit(model, data)</code></pre></div>
     <div>
       <h3>Still in progress</h3>
       <ul>
+<!-- @profile release -->
+        <li><strong><em>Language Models</em>:</strong> Planned, with full chapters still to be written. Until they are ready, the part holds the first edition&rsquo;s natural language processing chapters.</li>
+<!-- @profile end -->
+<!-- @profile staging -->
         <li><strong><em>Language Models</em>:</strong> Planned and outlined, with full chapters still to be written. You can read the outline today&mdash;feedback is warmly welcome.</li>
+<!-- @profile end -->
         <li><strong><em>Image Models</em>:</strong> Currently retains the first edition&rsquo;s computer vision chapter; like <em>Language Models</em>, it awaits a full rewrite expanding into modern vision and graphics.</li>
         <li><strong>Topics outside our current scope:</strong> We do not yet cover other modalities such as audio and speech. A thorough treatment of agents likely warrants a part of its own (though some material will appear in <em>Language Models</em>), and rich areas such as graph and geometric deep learning, semi-supervised learning, and interpretability remain uncovered. Inevitably, the field moves faster than any single book can fully keep pace with.</li>
       </ul>

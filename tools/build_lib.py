@@ -20,7 +20,7 @@ from collections import OrderedDict
 
 sys.path.insert(0, str(Path(__file__).parent))
 from d2l_preprocess import (
-    CHAPTER_NUMBERING, FRAMEWORKS,
+    ALL_CHAPTER_FILES, FRAMEWORKS,
     parse_blocks, extract_tab, is_boilerplate, is_python_block,
     clean_save_markers, CodeBlock, MarkdownBlock, CodeTabSet, TocBlock,
 )
@@ -61,10 +61,13 @@ LIB_ONLY_FILES = [
     # cache, and 19.5's question-set reader: explained in a sentence each.
     'chapter_lm-encoders/retrieval-lib.md',
     'chapter_lm-encoders/rag-lib.md',
-    'chapter_lm-encoders/legacy-datahub-lib.md',
     # Two BPETokenizer methods of the retired seq2seq translator, kept so
     # the tokenizer's library block (and every notebook using it) is unchanged.
     'chapter_recurrent-modern/legacy-tokenizer-lib.md',
+    # The frozen Transformer encoder (and its TensorFlow/MXNet attention
+    # primitives) and a plotting helper that the first-edition NLP chapters
+    # of the release book need from sections since rewritten or retired.
+    'chapter_natural-language-processing-pretraining/legacy-transformer-lib.md',
     # The CUDA-graph replay behind the 25-Gaussians training step of the GAN
     # convergence section, explained there in one sentence.
     'chapter_generative-adversarial-networks/convergence-lib.md',
@@ -759,7 +762,7 @@ def registry_entries(code, containers=KEYED_REGISTRIES):
 def reorder_blocks_by_dependency(blocks):
     """Defer a block until the classes it subclasses are defined.
 
-    Blocks are collected in CHAPTER_NUMBERING dict order, and book order can
+    Blocks are collected in ALL_CHAPTER_FILES order, and book order can
     put a subclass's chapter before its base's (after the 2026-07 part
     restructure, AttentionDecoder in ch. 10 subclasses Decoder from ch. 13).
     The emitted module resolves `class X(d2l.Y)` at import time via the
@@ -1012,7 +1015,7 @@ def main():
              if f in LIB_ONLY_EARLY_FILES and (args.source / f).exists()]
     late = [f for f in LIB_ONLY_FILES
             if f not in LIB_ONLY_EARLY_FILES and (args.source / f).exists()]
-    files = early + list(CHAPTER_NUMBERING.keys()) + late
+    files = early + ALL_CHAPTER_FILES + late
 
     # Copy __init__.py
     init_src = args.source / 'd2l' / '__init__.py'

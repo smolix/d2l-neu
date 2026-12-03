@@ -3,7 +3,7 @@
 
 import unittest
 
-from d2l_preprocess import CHAPTER_NUMBERING, PDF_CHAPTER_FILES
+from d2l_preprocess import CHAPTER_NUMBERING, PDF_CHAPTER_FILES, PROFILE
 from pathlib import Path
 
 import re
@@ -69,9 +69,12 @@ class ChapterNumberingTest(unittest.TestCase):
                 self.result, rel)
 
     def test_math_tools_and_attic_are_numbered(self):
-        for rel, n in [('chapter_mdl-linear-algebra/index.md', 33),
-                       ('chapter_appendix-tools-for-deep-learning/index.md', 39),
-                       ('chapter_gaussian-processes/index.md', 40)]:
+        # Release book (the PDFs' profile, tools/book_profile.py): 21, 27, 28;
+        # the staging book numbers them 33, 39, 40.
+        want = {'release': (21, 27, 28), 'staging': (33, 39, 40)}[PROFILE]
+        for rel, n in zip(['chapter_mdl-linear-algebra/index.md',
+                           'chapter_appendix-tools-for-deep-learning/index.md',
+                           'chapter_gaussian-processes/index.md'], want):
             self.assertEqual(CHAPTER_NUMBERING[rel], [n])
             self.assertIn(f'{SRC_MARKER}{rel}\n\\setcounter{{chapter}}'
                           f'{{{n - 1}}}\n', self.result)

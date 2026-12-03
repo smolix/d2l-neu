@@ -131,6 +131,7 @@ def stamp_build():
         f'commit={head()}\n'
         f'clean={"no" if tracked or inputs else "yes"}\n'
         f'lang={lang}\nlocale_file={locale}\n'
+        f'profile={os.environ.get("D2L_PROFILE") or "release"}\n'
         f'date={datetime.now(timezone.utc).isoformat(timespec="seconds")}\n')
     print(f'release: recorded all-quick for {head()[:12]} in {STAMP.name}')
 
@@ -190,6 +191,9 @@ def check(tag=None) -> list:
     elif st.get('lang') != 'en' or st.get('locale_file'):
         problems.append('`make all-quick` last ran localized '
                         f'(D2L_LANG={st.get("lang")}); rerun it in English')
+    elif st.get('profile', 'release') != 'release':
+        problems.append(f'`make all-quick` last ran in the {st.get("profile")} '
+                        'profile; rerun it for the release book (no PROFILE)')
     return problems
 
 

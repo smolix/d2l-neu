@@ -150,6 +150,28 @@ if [[ ! -d "$BOOK_DIR" ]]; then
     exit 1
 fi
 
+# ── Book profile ↔ bucket (tools/book_profile.py) ─────────────
+# `make html` records the profile it rendered in $BOOK_DIR/.d2l-profile (not
+# uploaded). The staging site shows the staging book, the production buckets
+# (d2l-<code>) the release book; uploading the other one would hide or expose
+# the Language Models part. Other buckets (temporary-d2l) take either.
+# D2L_ALLOW_PROFILE_MISMATCH=1 overrides.
+BOOK_PROFILE="$(cat "$BOOK_DIR/.d2l-profile" 2>/dev/null || true)"
+case "$BUCKET" in
+    staging-d2l)       WANT_PROFILE=staging ;;
+    d2l-[a-z][a-z])    WANT_PROFILE=release ;;
+    *)                 WANT_PROFILE="" ;;
+esac
+if [[ -n "$WANT_PROFILE" && "$BOOK_PROFILE" != "$WANT_PROFILE" \
+      && "${D2L_ALLOW_PROFILE_MISMATCH:-}" != 1 ]]; then
+    echo "Error: bucket '$BUCKET' serves the $WANT_PROFILE book, but $BOOK_DIR/ holds" >&2
+    echo "       the ${BOOK_PROFILE:-unknown (no $BOOK_DIR/.d2l-profile)} book." >&2
+    echo "       Rebuild with 'make html PROFILE=$WANT_PROFILE' (docs/build-guide.md §4.11)," >&2
+    echo "       or set D2L_ALLOW_PROFILE_MISMATCH=1 if you really mean it." >&2
+    exit 1
+fi
+echo "Book profile: ${BOOK_PROFILE:-unknown} -> s3://${BUCKET}/"
+
 if ! [[ "$UPLOAD_JOBS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: UPLOAD_JOBS must be a positive integer." >&2
     exit 1
@@ -248,7 +270,7 @@ trap 'rm -f "$NEW_MANIFEST"; rm -rf "$WORK_DIR"' EXIT
 # resolves to its content (matches what `aws s3 sync` would upload).
 # Full-line lex sort (not `-k2`) keeps both manifests in the byte-wise
 # order that `comm` expects.
-(cd "$BOOK_DIR" && find -L . -path '*/.quarto/*' -prune -o -type f -print0 \
+(cd "$BOOK_DIR" && find -L . \( -path '*/.quarto/*' -o -path ./.d2l-profile \) -prune -o -type f -print0 \
   | xargs -0 -P "$UPLOAD_JOBS" sha256sum) | LC_ALL=C sort > "$NEW_MANIFEST"
 
 TOTAL=$(wc -l < "$NEW_MANIFEST")

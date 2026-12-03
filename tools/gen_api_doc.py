@@ -11,7 +11,9 @@ Usage:
 
 import ast
 import re
+import sys
 import argparse
+from functools import lru_cache
 from pathlib import Path
 
 FRAMEWORKS = [
@@ -112,8 +114,36 @@ def _format_docstring(docstring):
     return first_line, defined_in
 
 
+@lru_cache(maxsize=None)
+def _other_profile_labels():
+    """Page labels of chapters the active book profile does not render.
+
+    The library holds the symbols of both books (tools/book_profile.py): a
+    symbol defined only in the other book's pages gets no "Defined in"
+    reference, which would not resolve here."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from d2l_preprocess import ALL_CHAPTER_FILES, CHAPTER_NUMBERING
+    from section_refs import h1_label
+    root = Path(__file__).resolve().parent.parent
+
+    def labels(files):
+        out = set()
+        for rel in files:
+            path = root / rel
+            if path.exists():
+                label = h1_label(path.read_text(encoding='utf-8'))
+                if label:
+                    out.add(label)
+        return out
+    return frozenset(labels(set(ALL_CHAPTER_FILES) - set(CHAPTER_NUMBERING))
+                     - labels(CHAPTER_NUMBERING))
+
+
 def _numref_to_link(label):
-    """Convert a :numref: label to a Quarto @-reference."""
+    """Convert a :numref: label to a Quarto @-reference ('' for a label of
+    the other book profile)."""
+    if label in _other_profile_labels():
+        return ''
     return f'@{label.replace("_", "-")}'
 
 
@@ -213,8 +243,10 @@ def _emit_classes(classes):
                 parts = [f'`{method["name"]}({method["signature"]})`']
                 if method['description']:
                     parts.append(f' — {method["description"]}')
-                if method['defined_in']:
-                    parts.append(f' {_numref_to_link(method["defined_in"])}')
+                ref = (_numref_to_link(method['defined_in'])
+                       if method['defined_in'] else '')
+                if ref:
+                    parts.append(f' {ref}')
                 lines.append(f'- {"".join(parts)}')
             lines.append('')
     return lines

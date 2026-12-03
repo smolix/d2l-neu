@@ -7,7 +7,7 @@ While you can read the pre-computed outputs in the notebooks without installing 
 
 ## Choosing a Framework
 
-If you do not already have a strong preference, we recommend starting with **PyTorch**, which is the one framework that covers every chapter of the book. The Basics (:numref:`chap_preliminaries` through :numref:`chap_rnn`), Image Models (:numref:`chap_cv`), Mathematics for Deep Learning (:numref:`chap_mdl-linear-algebra` through :numref:`chap_mdl-dynamics`), and Tools for Deep Learning (:numref:`chap_appendix_tools`) parts are implemented in all four frameworks (PyTorch, JAX, TensorFlow, and MXNet). The Advanced part (:numref:`chap_optimization` through :numref:`chap_diffusion`) is implemented in PyTorch and JAX, and the Language Models part (beginning with :numref:`chap_lm_pretrained`) is implemented in PyTorch.
+If you do not already have a strong preference, we recommend starting with **PyTorch**, which is the one framework that covers every chapter of the book. The Basics (:numref:`chap_preliminaries` through :numref:`chap_rnn`), Image Models (:numref:`chap_cv`), Mathematics for Deep Learning (:numref:`chap_mdl-linear-algebra` through :numref:`chap_mdl-dynamics`), and Tools for Deep Learning (:numref:`chap_appendix_tools`) parts are implemented in all four frameworks (PyTorch, JAX, TensorFlow, and MXNet). The Advanced part (:numref:`chap_optimization` through :numref:`chap_diffusion`) is implemented in PyTorch and JAX[, and the Language Models part (beginning with :numref:`chap_lm_pretrained`) is implemented in PyTorch]{.content-visible when-profile="staging"}.
 
 You do not need specialized hardware to begin: the first several chapters run comfortably on any modern laptop CPU. A GPU becomes valuable later on when we train larger convolutional networks, transformers, and generative models.
 
@@ -78,6 +78,7 @@ uv run --no-sync jupyter lab
 
 JupyterLab will normally open a tab in your default web browser automatically; if it does not, copy and paste the local `http://localhost:...` URL printed in your terminal. Passing `--no-sync` tells `uv` to run directly inside the exact CPU or GPU environment you just synchronized with `uv pip sync`.
 
+::: {.content-visible when-profile="staging"}
 For the Language Models part (:numref:`chap_lm_pretrained` onward), the PyTorch bundle (`d2l-pytorch.zip`) also includes `pylock.lm-cpu.toml` and `pylock.lm-gpu.toml`, which add Hugging Face `transformers`, `accelerate`, the OpenAI client, and retrieval and data-curation libraries on top of PyTorch. Keep those extra dependencies in a separate `.venv-lm` virtual environment so the main `.venv` stays lightweight:
 
 ```bash
@@ -85,6 +86,7 @@ uv venv --python 3.12 .venv-lm
 VIRTUAL_ENV=.venv-lm uv pip sync pylock.lm-cpu.toml
 VIRTUAL_ENV=.venv-lm uv run --no-sync jupyter lab
 ```
+:::
 
 ## Setting Up a GPU Environment
 

@@ -540,8 +540,8 @@ labelled like `def` blocks.
 
 ### 3.4a Build-only library sources (`LIB_ONLY_FILES`)
 
-`build_lib.py` scans exactly the files in `CHAPTER_NUMBERING` — not a
-directory glob — plus an explicit `LIB_ONLY_FILES` list (defined next to the
+`build_lib.py` scans exactly the files in `ALL_CHAPTER_FILES` (both book
+profiles' chapters, §4.1a) — not a directory glob — plus an explicit `LIB_ONLY_FILES` list (defined next to the
 file-list construction in `tools/build_lib.py`). A build-only source is a
 `chapter_*/…​.md` file that carries `#@save` blocks for the library but is not
 part of the rendered book: no `_quarto.yml` entry, no `CHAPTER_NUMBERING`
@@ -557,12 +557,18 @@ uses one of their symbols at import time). Members:
   into the tokenizer's class block, on which about 50 PyTorch/JAX notebooks
   depend, so dropping them would stale those notebooks with no code change.
   Delete the file at the next full re-execution.
-- `chapter_lm-encoders/legacy-datahub-lib.md` keeps the `DATA_HUB` entries of
-  the two retired NLP chapters (SNLI, IMDb, GloVe, fastText `wiki.en`),
-  byte-for-byte. Dropping them would change the `DATA_HUB` shard and mark
-  every downloading notebook stale (147 notebooks over the four frameworks
-  in 2026-11); a chapter-19 section that registers one of them moves the
-  block there verbatim. The rest go at the next full re-execution.
+- `chapter_natural-language-processing-pretraining/legacy-transformer-lib.md`
+  carries what the first-edition NLP chapters of the release book (§4.1a)
+  need from sections rewritten or retired since: the frozen 2017-era
+  Transformer encoder (`TransformerEncoderBlock`, `AddNorm`,
+  `PositionWiseFFN`, all four frameworks) under `BERTEncoder`, the
+  TensorFlow/MXNet attention primitives it calls, and
+  `show_list_len_pair_hist`. Restored 2026-12-02 from
+  `legacy-attention-lib.md` and `seq2seq.md` at 283347adc; no other source
+  defines these names. Delete it with those chapters. (The DATA_HUB entries
+  that `chapter_lm-encoders/legacy-datahub-lib.md` kept for them went back to
+  their original cells and that file was deleted; every existing shard stayed
+  byte-identical.)
 - `chapter_computational-performance/legacy-multigpu-lib.md` (early) carries
   the tensorflow/mxnet `split_batch`, `resnet18` and `evaluate_accuracy_gpus`
   that the Image Models part still calls.
@@ -1071,15 +1077,19 @@ Two consequences worth knowing:
   Preface uses this form and remains `None` in `CHAPTER_NUMBERING` for source
   preprocessing.
 
-Current tail of the map (2026-11-11 layout): **Language Models** = chapters
-**18–31** (`chapter_lm-*`), **Image Models** = **32**; the **Mathematics for
+Current tail of the map (2026-11-11 layout; this is the **staging** profile,
+§4.1a, whose release counterpart puts the first-edition NLP chapters at 18–19
+and numbers Image Models 20, math 21–26, Tools 27, Attic 28–30):
+**Language Models** = chapters **18–31** (`chapter_lm-*`), **Image Models** =
+**32**; the **Mathematics for
 Deep Learning** part is chapters **33–38** (Linear Algebra 33, Calculus 34,
 Optimization 35, Probability & Statistical Learning 36, Information Theory 37,
 Dynamics 38) — each group's `index.md` is the chapter, its siblings the `N.k`
 sections — the **Tools for Deep Learning** appendix is chapter **39**, and the
 **Attic** closes the book: GP **40**, HPO **41**, RecSys **42** (it moved
 behind Tools on 2026-11-11; the two NLP chapters that were **43** and **44**
-were retired on 2026-11-14, their `seq2seq.md` moving to §12.2). The PDFs
+were retired on 2026-11-14, their `seq2seq.md` moving to §12.2, and came
+back on 2026-12-02 as the release profile's Language Models slot). The PDFs
 number these chapters exactly as the HTML does: since
 2026-11-11 `fix_latex.py` emits no `\appendix` and letters nothing (the math
 part used to print as appendices A–F, Tools as G); each part keeps its
@@ -1106,6 +1116,90 @@ there is a matching guard in `gen_pdf.py`. `fix_latex.py` Phase 2 writes
 `\setcounter{chapter}{N-1}` from the map before every chapter, so the PDF's
 chapter numbers are the map's; `tools/test_fix_latex.py` checks this on a
 synthetic book (no `\appendix`, 33/39/40 for math, Tools and GP).
+
+### 4.1a Book profiles: release (d2l.ai) and staging (d2l.smola.org)
+
+One source tree builds two books (author ruling 2026-12-02). They differ only
+in the Language Models slot:
+
+| Profile | Site | Language Models slot | Image Models | Math | Tools | Attic |
+|---|---|---|---|---|---|---|
+| `release` (default) | d2l.ai (`d2l-en`), PDFs, `make deploy`, translations, `en-*` tags | part page + first-edition *NLP: Pretraining* (18) and *NLP: Applications* (19) | 20 | 21–26 | 27 | 28–30 |
+| `staging` | d2l.smola.org (`staging-d2l`) | the new part, `chapter_lm-*` (18–31) | 32 | 33–38 | 39 | 40–42 |
+
+**Selecting one.** `make <target> PROFILE=staging` (default `release`). The
+Makefile exports `D2L_PROFILE` (read by the tools) and `QUARTO_PROFILE` (read
+by Quarto), and at parse time runs `tools/book_profile.py apply $(PROFILE)`.
+
+**Table of contents.** Quarto's own profile files cannot hold the variant:
+Quarto *concatenates* a profile's `book.chapters` list with the base list
+(tested with Quarto 1.9), and d2l-localization reads the book structure from
+`_quarto.yml`. So `_quarto.yml` carries both variants of the Language Models
+part between `# @profile release` / `# @profile staging` / `# @profile end`
+marker lines, the inactive variant commented out; `book_profile.py apply`
+toggles the comments in place and rewrites the file only when it changes (so
+a profile switch re-triggers `.preprocess.stamp`, PDF sources and slides,
+which depend on `_quarto.yml`). The committed file is always in the release
+state: a plain `make` restores it, `tools/book_profile.py check` verifies it,
+and `release.py` refuses a dirty tree. Edit both variants' lines when the
+part changes; tools that read `_quarto.yml` as text skip comment lines.
+
+**Numbering.** `tools/d2l_preprocess.py` keeps the staging map as the literal
+`STAGING_NUMBERING` and derives `RELEASE_NUMBERING` from it: the
+`LEGACY_LM_NUMBERING` entries replace the `chapter_lm-*` entries and every
+later chapter moves up by the difference in chapter count.
+`CHAPTER_NUMBERING` is the active profile's map
+(`CHAPTER_NUMBERING_BY_PROFILE[PROFILE]`), so the HTML numbering,
+`fix_crossref_numbers.py`, `gen_pdf.py`/`fix_latex.py` (PDF order and
+numbers), `gen_slides.py` (decks and kickers), `build_slides_index.py`,
+`build_part_pdfs.py` and `check_book_artifacts.py` all follow the profile.
+The §4.1 invariant holds per profile and `tools/test_book_profile.py` checks
+it for both. The active profile is `$D2L_PROFILE`, else the state
+`_quarto.yml` is in, so a tool run by hand agrees with the TOC on disk.
+
+**Profile-independent on purpose.** The library (`build_lib.py`), notebook
+generation, execution, the store and the freshness audit cover the union of
+both profiles (`ALL_CHAPTER_FILES`: the staging order with the legacy
+chapters just before `chapter_lm-*`), so `make audit-outputs` and the gate
+are the same in both. A name both parts `#@save` resolves to the Language
+Models copy (last writer); today only PyTorch `TokenEmbedding`, whose two
+copies are identical. A label both parts define (`subsec_negative-sampling`)
+is fine because they never render together; `lint_source.py --corpus`
+allows exactly that case. The slide-card diagrams (`diagrams/*.mjs`,
+`diagrams/section-numbers.json`) and their committed SVGs carry the release
+numbers in both profiles (`section_refs.py` `DIAGRAM_PROFILE`).
+
+**Profile-specific prose.** Chapter sources use Quarto's conditional
+content, which also removes the cross-references inside it before Quarto
+resolves them (no unresolved-reference warning in the other profile):
+
+```markdown
+[(:numref:`sec_lm_bert`)]{.content-visible when-profile="staging"}
+[:numref:`sec_word2vec`]{.content-hidden when-profile="staging"}[:numref:`sec_lm_word_embeddings`]{.content-visible when-profile="staging"}
+```
+
+Do not let such a span follow a citation directly (`:cite:`X`[...]{...}`):
+the citation becomes `[@X]` and pandoc reads `[@X][...]` as a reference link,
+so the span is never hidden; put the span before the citation. Pandoc also
+drops a span's leading space or line break (`word[ (…)]{…}` renders
+"word(…)"): start the span with an escaped, non-breaking space,
+`word[\ (…)]{…}`, or break the line before the `[` when the text after the
+span starts with a space anyway. The API page
+(`gen_api_doc.py`) drops the "Defined in" reference of a symbol whose page
+the active profile does not render. A reference from a page of both profiles
+into the Language Models part must be wrapped this way (pointing at a first-edition section in release where one
+covers the topic). PDFs render without a profile, i.e. as release. The
+landing page `index.md` uses `<!-- @profile staging -->` … `<!-- @profile
+end -->` blocks (the Language Models card is staging-only) and
+`@@chapters:<part dir>@@`, which `convert_index` replaces with the part's
+chapter range in the active numbering. The preface's book-structure figure
+exists twice (`img/front-book-org.svg`, `img/front-book-org-staging.svg`,
+`tools/gen_mdl_front_figures.py`).
+
+**Uploads.** `make html` writes `_book/.d2l-profile` (not uploaded);
+`tools/upload_r2.sh` refuses to put a release build on `staging-d2l` or a
+staging build on a `d2l-<code>` bucket (`D2L_ALLOW_PROFILE_MISMATCH=1`
+overrides).
 
 ### 4.2 The one index that matters: cell-id → output
 

@@ -1230,9 +1230,9 @@ their teachers add a critic to distribution matching, and give up the map
 from noise to sample (:numref:`sec_diffusion-few-step`). No single weighting is known to give both the best likelihood
 and the best samples. Whether the compute gap between masked diffusion
 and autoregression on text persists at the largest scales is being
-decided by experiments far larger than any in this book; the Language
+decided by experiments far larger than any in this book[; the Language
 Models part returns to diffusion language models among the architectures
-it surveys (:numref:`sec_lm_architectures_fr`).
+it surveys (:numref:`sec_lm_architectures_fr`)]{.content-visible when-profile="staging"}.
 
 ## Summary
 

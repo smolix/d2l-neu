@@ -67,7 +67,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from d2l_preprocess import (CHAPTER_NUMBERING, FRAMEWORKS,
+from d2l_preprocess import (ALL_CHAPTER_FILES, FRAMEWORKS,
                              extract_tab, is_python_block, is_boilerplate)
 from add_cell_ids import (slugify, file_slug, collect_fences,
                            HEADING_RE)
@@ -132,6 +132,21 @@ _SLIDE_OPEN_RE = re.compile(r'^:{3,}\s*\{\.slide(?:\s|\})')
 _SUBSLIDE_OPEN_RE = re.compile(r'^:{3,}\s*\{\.subslide(?:\s|\})')
 _DIV_OPEN_RE = re.compile(r'^:{3,}\s*\{')
 _DIV_CLOSE_RE = re.compile(r'^:{3,}\s*$')
+
+
+def _share_profile(a, b):
+    """True unless `a` and `b` render only in different book profiles.
+
+    The release book's first-edition NLP chapters and the staging book's
+    Language Models part never render together (tools/book_profile.py), so
+    a label both define is not ambiguous in any build.
+    """
+    from d2l_preprocess import CHAPTER_NUMBERING_BY_PROFILE
+    def profiles(rel):
+        rel = str(Path(rel)).lstrip('./')
+        found = {p for p, m in CHAPTER_NUMBERING_BY_PROFILE.items() if rel in m}
+        return found or set(CHAPTER_NUMBERING_BY_PROFILE)
+    return bool(profiles(a) & profiles(b))
 
 
 def lint_file(path: Path, corpus_labels=None, check_preamble=False):
@@ -264,7 +279,8 @@ def lint_file(path: Path, corpus_labels=None, check_preamble=False):
         for i, line in enumerate(lines, start=1):
             for m in re.finditer(r':(?:label|eqlabel):`([^`]+)`', line):
                 label = m.group(1)
-                if label in corpus_labels and corpus_labels[label] != str(path):
+                if (label in corpus_labels and corpus_labels[label] != str(path)
+                        and _share_profile(corpus_labels[label], str(path))):
                     col = line.index(label) + 1
                     issues.append(Issue(path, i, col, 'error',
                         f'label `{label}` already defined in '
@@ -789,7 +805,7 @@ def main():
     if args.files:
         files = list(args.files)
     else:
-        files = [args.source / rel for rel in CHAPTER_NUMBERING.keys()]
+        files = [args.source / rel for rel in ALL_CHAPTER_FILES]
         files = [f for f in files if f.exists()]
 
     corpus_labels = {} if args.corpus else None

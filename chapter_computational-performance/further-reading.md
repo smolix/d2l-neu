@@ -213,12 +213,13 @@ PyTorch exposes each parallelism strategy through a composable API
 `torch.distributed.pipelining`) on a device mesh, whereas JAX expresses all of
 them declaratively via array placements on a named mesh compiled with GSPMD
 / Shardy :cite:`Xu.Lee.Chen.ea.2021`. Multi-node tensor, pipeline, and expert
-parallelism :cite:`shoeybi2019megatron,Narayanan.Shoeybi.Casper.ea.2021,Lepikhin.Lee.Xu.ea.2021`
-(:numref:`chap_lm_parallelism`), fp8 training
-:cite:`Micikevicius.Stosic.Burgess.ea.2022,Liu.Feng.Xue.ea.2024`
-(:numref:`sec_lm_low_precision`), continuous batching and PagedAttention
-:cite:`Yu.Jeong.Kim.ea.2022,Kwon.Li.Zhuang.ea.2023`
-(:numref:`chap_lm_serving`), and weight quantization
-(:numref:`chap_lm_compression`) are developed in the Language Models part.
+parallelism
+[(:numref:`chap_lm_parallelism`)]{.content-visible when-profile="staging"} :cite:`shoeybi2019megatron,Narayanan.Shoeybi.Casper.ea.2021,Lepikhin.Lee.Xu.ea.2021`, fp8 training
+[(:numref:`sec_lm_low_precision`)]{.content-visible when-profile="staging"}
+:cite:`Micikevicius.Stosic.Burgess.ea.2022,Liu.Feng.Xue.ea.2024`, continuous batching and PagedAttention
+[(:numref:`chap_lm_serving`)]{.content-visible when-profile="staging"}
+:cite:`Yu.Jeong.Kim.ea.2022,Kwon.Li.Zhuang.ea.2023`, and weight quantization
+[(:numref:`chap_lm_compression`)]{.content-visible when-profile="staging"} are [the subject of the Language Models
+part, now in preparation]{.content-hidden when-profile="staging"}[developed in the Language Models part]{.content-visible when-profile="staging"}.
 
 [Discussions](https://d2l.discourse.group/t/36854)

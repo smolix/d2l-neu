@@ -569,8 +569,8 @@ $D_{\textrm{KL}}(Q_{\boldsymbol{\theta}}\|P)$ over tractable approximations
 $Q_{\boldsymbol{\theta}}$.
 
 When samples and densities are available on both sides, however, the direction
-becomes a genuine design choice. A student network distilled from a teacher[
-(:numref:`sec_lm_distillation`)]{.content-visible when-profile="staging"} spreads out to cover everything the teacher
+becomes a genuine design choice. A student network distilled from a teacher
+[(:numref:`sec_lm_distillation`)]{.content-visible when-profile="staging"} spreads out to cover everything the teacher
 might say when the teacher comes first, and concentrates on the teacher's
 likeliest outputs when the student comes first. Similarly, the KL penalty in
 :numref:`sec_regularized` places the learned policy first, keeping it away from

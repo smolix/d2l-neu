@@ -1180,7 +1180,11 @@ resolves them (no unresolved-reference warning in the other profile):
 
 Do not let such a span follow a citation directly (`:cite:`X`[...]{...}`):
 the citation becomes `[@X]` and pandoc reads `[@X][...]` as a reference link,
-so the span is never hidden; put the span before the citation. The API page
+so the span is never hidden; put the span before the citation. Pandoc also
+drops a span's leading space or line break (`word[ (…)]{…}` renders
+"word(…)"): start the span with an escaped, non-breaking space,
+`word[\ (…)]{…}`, or break the line before the `[` when the text after the
+span starts with a space anyway. The API page
 (`gen_api_doc.py`) drops the "Defined in" reference of a symbol whose page
 the active profile does not render. A reference from a page of both profiles
 into the Language Models part must be wrapped this way (pointing at a first-edition section in release where one

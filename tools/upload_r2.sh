@@ -352,7 +352,7 @@ delete_orphans() {
     fi
     if [[ -n "${DRY_RUN:-}" ]]; then
         echo "  (dry run) would delete $n orphaned object(s):"
-        sed 's/^/    /' "$WORK_DIR/orphans.txt" | head -40
+        head -40 "$WORK_DIR/orphans.txt" | sed 's/^/    /'   # head reads the file: no SIGPIPE under pipefail
         [[ $n -gt 40 ]] && echo "    ... ($((n - 40)) more)"
         return
     fi

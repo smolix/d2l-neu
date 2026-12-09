@@ -1,42 +1,36 @@
 # The Pretraining Data Path
 :label:`sec_lm_data_path`
 
-<!-- Author brief, copied verbatim from the Language Models part plan
-(docs/llm/language_models_part_plan.md, "4.1 The Pretraining Data Path · T1").
-Blueprint: docs/llm/blueprints/ch04_pretraining.md section 4.1.
-The plan is a specification, not book text; this comment is replaced
-when the section is written.
+The GPT of :numref:`sec_gpt` took its data from one file. We read the file
+into a long array, drew random offsets, and cut a window of 128 bytes at
+each. Nobody recorded which windows the run had seen, and nobody needed to:
+the run lasted an afternoon on one GPU, and had it died we would simply have
+started it again.
 
-**Idea:** A data path is exact and resumable, so that the batch at step $s$ is a pure function of the manifest, the seed and $s$, or the run is not reproducible.
-**Opening:** The reader's afternoon run in `sec_gpt` read a text file into a tensor and sliced it. A run that dies at step 4,000 and is restarted with a re-seeded shuffle sees a batch the dead run never would have, and a pair of short documents packed into one window attend to each other unless something stops them. A first cell packs two documents into a 32-token window, prints the attention mask, and shows that without it the second document's logits change. What remains is to ask what the run itself, in 4.2, is made of once its input is exact.
-**Teaches:**
-- Pre-tokenized sharded streams with a manifest: the flat token shards of 3.6, their document index, the layout hash that `load_state_dict` checks, and why dataset reproducibility (the same tokens in the same order) is not run reproducibility (deterministic arithmetic, `sec_repro`).
-- Packing with per-document positions and a block-diagonal causal mask (`doc_ids`, `pos_ids` derived from the EOS that ends each document; the mask restated from `sec_attention-scoring-functions` and FlexAttention's `create_block_mask` from `sec_windowed-linear-attention`, with the SDPA boolean mask as the CPU path); the fraction of tokens that a window boundary cuts, predicted from the document-length histogram.
-- Token-weighted loss across unequal documents and micro-batches, with the chunked logit computation that keeps the vocabulary projection out of peak memory (`d2l.chunked_lm_loss`), and the DDP form where the valid-token count is all-reduced before the backward pass.
-- Resumable cursors that name the next batch: stateless addressing of the global batch at step $s$ as a seeded permutation sliced per rank, `state_dict` as the consumed count, elasticity across world sizes, and a `skip` set that removes a bad batch without changing the others.
-- The book's `d2l.DataModule` and `d2l.BPETokenizer` stack as the main flow; Hugging Face `datasets` streaming and `torchdata` named once as the production equivalents; input starvation measured as data-wait time per step.
-**Derivation:** The token-weighted reduction. For micro-batches with valid counts $n_k$ and mean losses $\bar\ell_k$, the mean of micro-batch means differs from the token-weighted loss by $\tilde L - L = -\textrm{Cov}_k(n_k / \bar n, \bar\ell_k)$; two micro-batches with counts 1,024 and 300 and mean losses 3.0 and 4.0 give a token-weighted loss of 3.23 and a mean of means of 3.50. The notebook checks accumulation over eight micro-batches with counts [1024, 900, 512, 1024, 300, 1000, 700, 1024] against a single pass to `1e-6` and shows the naive mean differing by the predicted covariance. A second small result, in the exercises: the cut fraction $f_{\textrm{cut}}(T) = \mathbb{E}[\ell \min(1, (\ell - 1)/T)] / \bar\ell$ over document lengths $\ell$, checked on the validation shard within 2% of measured packing at $T \in \{256, \ldots, 8192\}$.
-**Notebook:**
-1. Question: do packed batches with document masks give the same per-document logits as unpacked batches, and does an interrupted run resume on the same batches?
-2. Model and data: `d2l.PackedGPT` at the `t1` preset (width 384, 8 blocks, 6 query and 2 key-value heads, 25.2M parameters) on the 100M-token FineWeb-Edu shards and the validation shard, tokenizer `d2l.r2_tokenizer()`; CPU fp32 for the exactness tests, one 16 GB GPU for the throughput and training cells.
-3. Check: for documents of 5 and 9 tokens in one window (seed 0, width 64, two blocks), the masked per-document logits equal the alone logits to `1e-5` with RoPE, with and without position resets; the unmasked difference is at least `1e-3`; a learned position table needs the reset to pass; the `flex` backend matches `sdpa` within `2e-2` in bf16; the fixture `[5, 6, EOS, 7, EOS, EOS, 8]` gives `doc_ids = [0,0,0,1,1,2,3]` and `pos_ids = [0,1,2,0,1,0,0]`; a stream resumed at step 37 reproduces 50 batches bit-exactly, world sizes 1, 2 and 4 give the same multiset, and `skip=(3,)` makes logical step 3 equal physical step 4.
-4. Claim that survives noise: the exactness checks are exact. The one training comparison (masked against unmasked, 25M tokens at $T = 1024$, three paired seeds) reports the paired loss difference with a $t$ interval on two degrees of freedom and says "no conclusion" if it contains zero; the measured leak (attention mass on foreign documents per layer) is positive in every layer. Throughput of four pipelines (padded unpacked, packed unmasked, SDPA mask, FlexAttention mask) at $T \in \{1024, 4096\}$ as a committed table `lm-pdp-throughput`.
-5. Reused: `d2l.Qwen3Attention` and `d2l.Qwen3GPT` (1.2) as the parents; `d2l.TokenShards` (3.6); `d2l.repro` seeds. The reduced configuration is the section itself (T1 with a `--tokens` flag).
-**Figures:** `fig_lm_packing_mask` (a 32-token window holding documents of 12, 8 and 12 tokens with its block-diagonal causal mask); `fig_lm_data_cursor` (the manifest, the seeded permutation, the per-rank slice and the consumed-count cursor); `fig_lm_pdp_throughput` (plot: tokens per second of the four pipelines at two context lengths).
-**Restate / forward:** `sec_attention-scoring-functions` (a packed sequence's mask is the conjunction of the same-document test and the causal test); `sec_windowed-linear-attention` (FlexAttention compiles a Python mask predicate into a block-sparse kernel, so packed documents run at fused speed); `sec_repro` (seeds fix the data order; kernel nondeterminism remains). Forward: none.
-**Exercises:** 5 to 7. Derive: token-weighted against sequence-weighted gradients ($(\textrm{softmax} - \textrm{onehot})/N$ per token, and what per-sequence averaging does to long documents); the cut fraction under best-fit packing. Measure: the mask's cost against document length at $T = 256$ and $4096$; the leak at those lengths. Open: a Feistel-permutation shuffle with $O(1)$ state; a five-source mixture that stays exact (answered in 4.4 by `d2l.mix_streams`).
-**Writer notes:**
-- Silent breakages: a re-seeded shuffle at restart replays data; `DataLoader` workers duplicate RNG state; a literal `<|endoftext|>` in text becomes a real EOS unless the tokenizer encodes with specials disallowed; masking attention but not the loss at document boundaries (the target at the first token of a document is masked with `-100`); per-document position resets matter only for learned tables, not RoPE (say so, it is the A4 written question); DDP without a global valid-token count; `uint16` wraps above 65,535; FlexAttention retraces the block mask when $B$ or $T$ change (fix them).
-- Tolerances: packed-versus-alone `1e-5` in fp32 on CPU; `flex` against `sdpa` `2e-2` in bf16 (to be tightened after measurement); `chunked_lm_loss` equals `token_weighted_loss` to `1e-6` in value and gradient.
-- Do not re-teach: document masks (`sec_attention-scoring-functions`, attention-scoring.md "packed sequences"), FlexAttention's `mask_mod` and `create_block_mask` (`sec_windowed-linear-attention`), seeds and determinism (`sec_repro`), the BPE tokenizer (`sec_text-sequence`). New here: shards and manifests, token-weighted loss, resumable cursors, position reset.
-- Hardware fallback: if FlexAttention fails to compile on the build box, `sdpa` is the test default and the throughput table prints "flex unavailable".
-- Blueprint: ch04 §4.1 holds the exact signatures, the three derivations (D1 packed equals unpacked with the induction over layers, D2 cut fraction, D3 token weighting), the headline protocol and `tab_lm_pdp_exactness` (three exactness levels across schemes). This section keeps all of it and adds the one-sentence restatements above.
-- Open before writing: whether 3.6's `.idx` includes the EOS in each document (the boundary derivation changes if not); FineWeb-Edu's ODC-By attribution text on the derived shards (Chapter 3 decided it ships with attribution, 2026-10-29).
-**Sources:**
-- Papers: [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783) (document masks and packing in a production pretraining recipe); [The FineWeb Datasets](https://arxiv.org/abs/2406.17557) (the corpus the shards are cut from, with its licence).
-- Code and documentation: [FlexAttention API](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html) (block masks for packed documents); [PyTorch data loading](https://docs.pytorch.org/docs/stable/data.html) (worker behaviour and iterable datasets); [Hugging Face `datasets` streaming](https://huggingface.co/docs/datasets/stream) and [torchdata](https://github.com/pytorch/data) (the production streaming and stateful-loader equivalents); [datatrove](https://github.com/huggingface/datatrove) (pipeline metadata and manifests at scale); [TorchTitan](https://github.com/pytorch/torchtitan) (a production data path and checkpoint contract to compare with).
-- Courses, tutorials and blogs: [FlexAttention blog](https://pytorch.org/blog/flexattention/) (why a Python mask can run at fused speed); [CS336 assignment 1](https://github.com/stanford-cs336/assignment1-basics) (the test discipline for the data path); [build-nanogpt](https://github.com/karpathy/build-nanogpt) (the incremental data-loader construction).
--->
+A pretraining run cannot be so casual. Its corpus is a collection of
+documents, about a hundred thousand of them even in the small corpus of this
+chapter, and they range from a paragraph to the length of a short book. The
+run lasts hours or days, so sooner or later it is interrupted and has to
+continue where it stopped. And several GPUs share every batch. What can go
+wrong between the tokens on disk and the batch that a training step sees?
+
+Rather a lot, it turns out, and almost none of it raises an error. Documents
+that share a window read each other's text, and a restarted run repeats some
+of its data and skips the batches it was meant to see. Each of these runs
+trains all the same, and each reports a loss.
+
+The remedy is a single requirement, which this section turns into code and
+into tests: *the batch at step $t$ is a function of the files, the seed and
+$t$, and of nothing else.* It must not depend on how often the run was
+restarted or on how many GPUs share the work, and what the model computes for
+a document must not depend on the strangers in its window. A run with this
+property can be repeated and resumed, two runs can be compared on the same
+batches, and a batch that does harm can be named by its step and removed.
+
+We begin with two of the failures, in cases small enough to print. Then we
+follow a token along its path, from the files of :numref:`chap_lm_data` into
+a window, through attention, into the loss, and out of a stream that can be
+stopped at any step. Measurements of what all this costs come last.
 
 ```{.python .input #data-path-imports}
 %%tab pytorch
@@ -47,11 +41,33 @@ from torch import nn
 from torch.nn import functional as F
 from d2l import torch as d2l
 ```
+
 ```{.python .input #data-path-the-pretraining-data-path-1}
 %%tab pytorch
 import collections
 ```
-<!-- Placeholder (prose): opening: the afternoon run of sec_gpt sliced one text file; two silent failures of a real data path, one number each. -->
+
+## Two Silent Failures
+
+Documents of unequal length can be put into rows of equal length in two ways.
+*Padding* gives every document a row of its own and fills the rest of the row
+with a pad token. *Packing* writes the documents one after another, each
+closed by an end-of-text token (EOS), and cuts the resulting stream into
+windows of $T$ tokens. Packing wastes no position, and pretraining pipelines
+usually pack. It also puts unrelated documents into one window, where causal
+attention lets each token read everything to its left. A page on beekeeping
+gets to consult the end of a page on tax law.
+
+At inference a document stands alone, so packing makes training differ from
+use. We know the remedy from :numref:`subsec_composing-masks`: a *document
+mask*, which lets a query see a key only if the key is not later than the
+query (the causal rule) and belongs to the same document. The next cell packs
+three documents of 5, 4 and 3 tokens into a window of 12 for a small,
+untrained model, the `PackedGPT` that we build below. It prints the mask,
+with queries as rows, keys as columns and a `1` for every allowed pair, and
+compares the logits of the second document in the window with its logits
+when it is the model's only input. If the mask works, the two agree up to
+rounding.
 
 ```{.python .input #data-path-opening-leak}
 %%tab pytorch
@@ -78,7 +94,23 @@ for name, logits in (('masked:  ', masked), ('unmasked:', unmasked)):
           f'{(logits - alone).abs().max():.1e}')
 ```
 
-<!-- Placeholder (prose): the second failure: a restart that re-seeds its shuffle. -->
+The mask consists of three triangles, one per document. With it, the logits
+of the second document agree with its logits alone to about $10^{-7}$, the
+rounding error of fp32. Without it they move by about 0.3, in a model that
+has not learned anything yet. The document mask is therefore a matter of
+correctness, and we will test it the way correctness is tested, with an
+equality.
+
+The second failure needs no model. A run shuffles its windows with a seeded
+permutation and consumes the permutation batch by batch. At step 40 the
+process dies. The restart script, like many of its kind, draws a new shuffle
+with a new seed and carries on at step 40 of *that* permutation. The cell
+plays this through for 10,000 windows in batches of 64 and looks at the ten
+steps after the crash. How many of the batches are those that the
+uninterrupted run would have used, and how many of their 640 windows had the
+run already seen? The second number we can predict. By step 40 the run has
+consumed 2,560 of the 10,000 windows, so a fresh shuffle returns to about a
+quarter of them, some 160 of the 640.
 
 ```{.python .input #data-path-opening-restart}
 %%tab pytorch
@@ -90,11 +122,58 @@ print(f'stateless cursor: {r.stateless_match} of {r.steps} later batches as '
       f'planned, {r.stateless_seen} repeated')
 ```
 
-<!-- Placeholder (prose): the contract: batch(step) is a pure function of (manifest, seed, epoch, step, skip); exactness levels L1-L3 (tab_lm_pdp_exactness); dataset reproducibility is not run reproducibility (sec_repro). -->
+Not one of the ten batches is the batch that was planned, and 177 of the 640
+windows are repeats, close to the predicted quarter. The second line of the
+output belongs to the remedy, a stream that computes each batch from the step
+number: all ten batches are as planned, and nothing is repeated. Neither
+failure raised an error. Both runs would have trained on.
 
-## The Corpus as Shards
+We can now say what we ask of a data path. :numref:`tab_lm_pdp_exactness`
+distinguishes three levels.
 
-<!-- Placeholder (prose): the d2l-corpus/1 layout of 20.6 (flat uint16 tokens, uint32 document offsets, meta.parquet, manifest with SHA-256 per file); uint16 wraps above 65,535; HF datasets streaming and torchdata named once. -->
+:Three levels of exactness for a training run.
+:label:`tab_lm_pdp_exactness`
+
+| Level | Guarantee | Provided by |
+|---|---|---|
+| Same data | the same tokens in the same order on disk | token files with a hash per file (:numref:`subsec_lm_tok_reference`) |
+| Same batches | the batch at step $t$ depends on the files, the seed and $t$ only, and its loss does not depend on how the batch is packed or divided | this section |
+| Same arithmetic | the same bits in every weight after every step | deterministic kernels (:numref:`subsec_deterministic_arithmetic`), at a cost in speed |
+
+The first level was reached in :numref:`chap_lm_data`, and the second is the
+work of this section. The third is more than a data path can give. Seeds fix
+which numbers a run draws, not the order in which a GPU kernel adds them
+(:numref:`sec_repro`), so two runs on identical batches still differ in their
+last bits. A reproducible dataset does not make a reproducible run.
+
+## Packing with Document Masks
+
+Packing takes three decisions: what is read from disk, how a token learns
+which document it belongs to, and how attention is told. We take them in
+this order and then count what packing does to the documents.
+
+### The Corpus as Shards
+
+The stream reads the token files that :numref:`subsec_lm_tok_reference`
+wrote. Every document was tokenized once, with the reference tokenizer of
+32,768 pieces, and stored as its token ids followed by one EOS, which has
+id 0. A *shard* is a file of consecutive documents: a flat array of `uint16`
+ids, with an index of document offsets beside it and a manifest that records
+a SHA-256 hash of every file. Sixteen bits per token suffice for this
+vocabulary. A vocabulary of more than 65,536 pieces would wrap around in
+`uint16` without complaint, which is why the format switches to `uint32`
+there.
+
+Training reads these files through a memory map and never touches text.
+Extraction, filtering and tokenization were done once, and what remains at
+training time is the copying of integers, which is why the data path will
+turn out to be cheap. Production pipelines often leave this part to a library
+such as Hugging Face `datasets` in streaming mode or `torchdata`. We write
+the stream ourselves, because it is short and because every decision in it
+matters below.
+
+The cell loads the training shard and the validation shard and prints their
+sizes.
 
 ```{.python .input #data-path-shards}
 %%tab pytorch
@@ -107,11 +186,36 @@ print(f'mean document length: {ell.mean():.0f} tokens '
       f'(median {np.median(ell):.0f})')
 ```
 
-## Packing with Document Masks
+The training set is one shard of 100 million tokens in 95,793 documents. The
+validation set holds 8.4 million tokens of documents that do not occur in
+training. The mean document has 1,044 tokens and the median only 628, so a
+minority of long documents holds a large part of the tokens. We will meet
+this long tail again when we count the documents that a window cuts.
 
 ### Document Ids and Positions
 
-<!-- Placeholder (prose): conventions (tab_lm_pdp_conventions): the EOS ends and belongs to its document and is a predicted target; doc_ids count the EOS strictly before t; pos_ids restart at each document start and at a fragment start; a literal <|endoftext|> in text is encoded as text by the R2 tokenizer (20.6). -->
+The mask must know, for every token of a window, which document the token
+belongs to. The position encoding must know how far into its document the
+token is. Both can be read off the EOS tokens, once the conventions of
+:numref:`tab_lm_pdp_conventions` are settled. They look pedantic. Each of
+them prevents a mistake that would never announce itself.
+
+:Conventions for packed windows.
+:label:`tab_lm_pdp_conventions`
+
+| Question | Convention | Reason |
+|---|---|---|
+| Which document owns an EOS? | the document that it ends | the model must learn where documents end, so the EOS is a target like any other token |
+| What is predicted from an EOS? | nothing: the target at that position is ignored | the next token begins an unrelated document, and nothing in view predicts it |
+| Where do positions start? | at 0 at every document start and at the start of every window | a document that a window boundary cut continues as a fragment with positions of its own |
+| What if a page contains the name of the EOS token as text? | it is encoded as ordinary text (:numref:`subsec_lm_tok_reference`) | id 0 occurs only where a document ends |
+
+`doc_ids_from_eos` computes both quantities in a few vectorized lines. The
+document index of a token is the number of EOS tokens strictly before it: a
+cumulative sum of the EOS indicator, from which the token's own indicator is
+subtracted. The position of a token is its index in the window minus the
+index at which its document starts, and a running maximum over the start
+indices carries the latest start forward.
 
 ```{.python .input #data-path-doc-ids}
 %%tab pytorch
@@ -126,7 +230,8 @@ def doc_ids_from_eos(tokens, eos_id=0):
     first = torch.cummax(starts, -1).values       # where t's document starts
     return doc_ids.to(tokens.dtype), (t - first).to(tokens.dtype)
 ```
-<!-- Placeholder (prose): the fixture of the plan. -->
+
+A fixture of seven tokens covers the cases that go wrong.
 
 ```{.python .input #data-path-doc-ids-fixture}
 %%tab pytorch
@@ -135,9 +240,39 @@ print('doc_ids:', doc_ids.tolist())
 print('pos_ids:', pos_ids.tolist())
 ```
 
+The window holds four documents: `5 6 EOS`, then `7 EOS`, then a document
+that consists of its EOS alone, then the beginning of a fourth. Two adjacent
+EOS tokens are the case that off-by-one errors get wrong. Here the empty
+document receives an index of its own and position 0, as it should.
+
 ### Packed Attention
 
-<!-- Placeholder (prose): restate in one sentence each: the mask as the conjunction of same-document and causal (sec_attention-scoring-functions); FlexAttention's mask_mod and create_block_mask (sec_windowed-linear-attention), with the SDPA boolean mask as the CPU path; fig_lm_packing_mask. FlexAttention retraces the block mask when B or T change (the library caches it per (B, T, device)). -->
+With `doc_ids` in hand the mask is one line: query $i$ may see key $j$ if
+both carry the same document index and $j \leq i$.
+:numref:`subsec_composing-masks` built this mask for six tokens. What is new
+is that we need it for every window of a run that lasts hours, so the form
+in which the mask reaches the attention kernel matters. `PackedAttention`
+offers three forms and calls them backends.
+
+- `'sdpa'` builds the boolean mask in full, $T \times T$ entries per window,
+  and passes it to scaled dot-product attention. It runs on any device, and
+  the checks on the CPU below use it.
+- `'flex'` passes the rule itself, the function `doc_mask_mod`, to
+  FlexAttention :cite:`Dong.Feng.Guessous.ea.2025`. As
+  :numref:`sec_windowed-linear-attention` showed, FlexAttention evaluates
+  such a rule into a *block mask*, which records which $128 \times 128$
+  tiles of the score matrix contain an allowed pair, and its kernel skips
+  the other tiles.
+- `'math'` computes the scores explicitly. It exists for a later experiment
+  that changes the scores before the softmax, and it can be forgotten until
+  then.
+
+Everything else is inherited from the `Qwen3Attention` of
+:numref:`sec_lm_d2l_checkpoint`, its rotary position encoding (RoPE)
+included, and without a `ctx`, the pair of `doc_ids` and `pos_ids`, the class
+behaves like its parent. FlexAttention is compiled for the shapes that it is
+given. A pretraining stream delivers the same shapes at every step, so this
+happens once.
 
 ```{.python .input #data-path-packed-attention}
 %%tab pytorch
@@ -179,7 +314,15 @@ class PackedAttention(d2l.Qwen3Attention):
             Y = d2l._math_attention(q, k, v, mask, self.softcap)
         return self.W_o(Y.transpose(1, 2).flatten(2))
 ```
-<!-- Placeholder (prose): the packed model: RoPE angles from per-document positions, a learned table indexed by pos_ids for the reset check, the mask built once per forward; adopt/from_arch/set_rope/forward_cached named in a sentence each. -->
+
+The model is `Qwen3GPT` with two additions. The positions that enter RoPE are
+the per-document positions `pos_ids`, and the mask is built once per forward
+pass and shared by all blocks. For one check below, the model can replace
+RoPE by a learned table of absolute positions, indexed by `pos_ids`. With
+`return_hidden=True` it returns the final hidden states and the output matrix
+in place of the logits, which the loss of this section needs. The library
+adds constructors and a cached decoding step that later sections call. They
+do not change the forward pass shown here.
 
 ```{.python .input #data-path-packed-gpt}
 %%tab pytorch
@@ -223,7 +366,31 @@ class PackedGPT(d2l.Qwen3GPT):
             self.token_emb.weight
         return (H, W) if return_hidden else F.linear(H, W)
 ```
-<!-- Placeholder (prose): predict before running: with RoPE, does resetting positions change the logits within a document? Derivation D1 (induction over layers) follows the check. -->
+
+Now we can test the claim of the first cell properly. Two documents of 5 and
+9 tokens share a window, and we compare each document's logits in the window
+with its logits alone, in five settings: RoPE or a learned table, positions
+that restart at each document or run through the window, mask on or off.
+Before running the cell, try to predict one entry. With RoPE and the mask,
+does it matter whether the positions restart?
+
+A short induction over the layers settles it. We claim that, with the mask,
+every token has the same state at every layer in the window as it has when
+its document is alone. At the input this holds because the embedding depends
+on the token only, and RoPE adds nothing to the embeddings. Suppose that it
+holds below some block. The block's attention gives token $i$ a weighted sum
+over the keys that the mask allows. These are the earlier tokens of its own
+document, the same keys as when the document is alone. The scores depend on
+the states of $i$ and $j$, which agree by assumption, and through RoPE on the
+difference of the two positions (:numref:`subsec_pos-rope`). A difference
+does not change when both positions are shifted by the same amount, so it
+does not care whether positions restart. The normalizations and the
+feed-forward layer act on each token separately. Hence the states agree
+above the block as well, and by induction at the output.
+
+The argument also shows where a learned table differs. It adds a vector for
+the absolute position to the embedding, so the first step of the induction
+fails unless the positions restart.
 
 ```{.python .input #data-path-packed-equals-alone}
 %%tab pytorch
@@ -259,9 +426,42 @@ assert max(delta[k] for k in exact) <= 1e-5
 assert min(delta['RoPE, unmasked'], delta['learned, no reset']) >= 1e-3
 ```
 
-### How Many Documents a Window Cuts
+The output agrees with the argument row by row. With RoPE and the mask, the
+logits equal the alone logits to rounding, with and without the restart.
+Without the mask they move by about 0.3. The learned table passes with the
+restart and fails by about 0.5 without it. The stream delivers per-document
+positions in every case: they cost nothing to compute, and they make one and
+the same batch correct for both kinds of model.
 
-<!-- Placeholder (prose): derivation D2: a document of length l is cut with probability min(1, (l-1)/T), so f_cut(T) = E[l min(1, (l-1)/T)] / E[l]; predicted from the histogram alone, measured from the real offsets of the training shard (the stream the run packs; on the 8.4M-token validation shard one layout at T = 8,192 misses by about 2%, which is sampling noise over window origins, not a flaw of the formula); best-fit packing as the alternative (an exercise). -->
+### Documents Cut by a Window Boundary
+
+One cost of packing is beyond the reach of the mask. The grid of windows
+knows nothing about documents, so a window boundary falls into the middle of
+most of them. The part of a document after the boundary opens the next window
+as a fragment, and its first tokens are predicted from almost no context,
+although the document had plenty to offer. How many tokens live in documents
+that are cut?
+
+Consider a document of $m$ tokens, its EOS included. It is cut if a boundary
+falls into one of the $m - 1$ gaps between its consecutive tokens, and
+boundaries are $T$ tokens apart. Assume that the place where the document
+starts is uniformly distributed relative to the grid. This looks bold, and we
+will test it. A boundary then falls into one of the gaps with probability
+$(m - 1)/T$, or with certainty once $m - 1 \geq T$. Counting every document
+by its tokens, the share of tokens in cut documents is
+
+$$
+f_{\textrm{cut}}(T) = \frac{\mathbb{E}\left[m \min\left(1, \frac{m - 1}{T}\right)\right]}{\mathbb{E}[m]},
+$$
+:eqlabel:`eq_lm_pdp_cut`
+
+where the expectations run over the documents of the corpus. Long documents
+enter twice, once because they are more likely to be cut and once because
+they hold more tokens. A document of 513 tokens in a window of 1,024 is cut
+half of the time, and a document of 2,000 tokens always. Note that the
+formula needs the histogram of the lengths and nothing else. The cell
+evaluates it for six window lengths, counts the cut documents on the actual
+grid of the training shard, and plots the histogram on a logarithmic axis.
 
 ```{.python .input #data-path-window-cuts}
 %%tab pytorch
@@ -278,9 +478,75 @@ d2l.plot(np.sqrt(edges[:-1] * edges[1:]), [counts],
          'document length (tokens)', 'documents', xscale='log')
 ```
 
+Prediction and count agree to the third decimal at every length, so the
+uniform start was a safe assumption. At a window of 1,024 tokens, 86% of all
+tokens belong to a document that some boundary cuts. At 4,096 it is still
+half and at 8,192 a third, which is the work of the long tail to the right of
+the histogram's peak near 600 tokens.
+
+A cut is not an error. Every prediction in a fragment is a valid prediction
+from a shorter context, and a model with a window of $T$ tokens could not
+have used more than $T$ tokens of context anyway. What the number measures is
+how much of the corpus the model never sees in one piece, and at the window
+lengths of small models this is most of it. The alternative is to fit whole
+documents into windows as parcels are fitted into boxes and to cut only the
+documents that are longer than a window, at the cost of some padding
+:cite:`Ding.Wang.Paolini.ea.2024` (Exercise :exref:`ex_lm_data_path-cuts`).
+We keep the plain grid. It is the common practice, and it makes a window a
+function of its index alone, which the stream below depends on.
+
 ## The Token-Weighted Loss
 
-<!-- Placeholder (prose): the loss is a sum over valid targets divided by the global count; masking attention but not the loss predicts the first token of a document from the previous one's EOS (the -100 rule); chunked_lm_loss keeps the [tokens, vocabulary] logits out of memory. -->
+The loss in :numref:`sec_gpt` was the mean cross-entropy over all positions
+of a batch. Two things have changed since. Some targets are now ignored, so
+the number of valid targets differs from window to window. And an optimizer
+step no longer sees its batch in one piece: gradient accumulation divides it
+into micro-batches that are processed one after another
+(:numref:`subsec_mp-accumulation`), and several GPUs divide it among
+themselves.
+
+What the loss of a step should be is not in doubt. It is the sum of the
+losses of all valid targets of the step, divided by their number $n$, so that
+every target has the weight $1/n$ however the step was divided. Suppose that
+micro-batch $k$ has $n_k$ valid targets with mean loss $\bar\ell_k$, and
+write $\mathbb{E}_k$ for an average over the micro-batches of one step. The
+*token-weighted loss* is
+
+$$
+\ell = \frac{\mathbb{E}_k[n_k \bar\ell_k]}{\bar n}
+\quad \textrm{with} \quad \bar n = \mathbb{E}_k[n_k].
+$$
+
+The convenient alternative lets each micro-batch report its own mean and
+averages the reports, $\tilde\ell = \mathbb{E}_k[\bar\ell_k]$. This is the
+recipe of :numref:`subsec_mp-accumulation`, and it is correct when all
+$n_k$ are equal. How far apart are the two otherwise? The weights
+$w_k = n_k/\bar n$ average to one, and $\ell = \mathbb{E}_k[w_k \bar\ell_k]$.
+The mean of a product is the product of the means plus the covariance, so
+
+$$
+\tilde\ell - \ell = -\textrm{Cov}_k\left(\frac{n_k}{\bar n}, \bar\ell_k\right).
+$$
+:eqlabel:`eq_lm_pdp_cov`
+
+The two losses differ by the covariance between the size of a micro-batch and
+its mean loss. They agree when all micro-batches have the same size and when
+size and loss are unrelated. A small case shows what happens otherwise. One
+micro-batch has 1,024 targets at a mean loss of 3.0 and another has 300
+targets at 4.0. The token-weighted loss is
+$(1{,}024 \cdot 3.0 + 300 \cdot 4.0)/1{,}324 = 3.23$, and the mean of means
+is 3.50. The mean of means has given each of the 300 tokens 3.4 times the
+weight of each of the 1,024, in the loss and equally in the gradient.
+
+In code, `token_weighted_loss` returns the summed negative log-likelihood and
+the number of valid targets separately and leaves the division to the caller,
+who alone knows the count of the whole step. Targets with the value $-100$
+are ignored, which is how the stream marks the position of every EOS
+(:numref:`tab_lm_pdp_conventions`). A data path that masks attention and
+forgets this target asks the model to guess the first word of one web page
+from the last position of another. The other two functions compute the same
+loss in pieces, with the optional $z$-loss of :numref:`sec_practice`, and we
+come to them after the check of the weighting.
 
 ```{.python .input #data-path-losses}
 %%tab pytorch
@@ -317,7 +583,12 @@ def chunked_lm_loss(hidden, weight, labels, chunk=8192, z_loss=0.0,
         use_reentrant=False) for i in range(0, len(y), chunk))
     return nll + z_loss * z, (y != ignore_index).sum()
 ```
-<!-- Placeholder (prose): derivation D3: mean of micro-batch means minus the token-weighted loss is -Cov(n_k / n-bar, l-bar_k); the two-micro-batch example, then the eight micro-batches of the plan. -->
+
+The next cell first evaluates the small case. It then checks the general
+statement on eight micro-batches of unequal size with random logits, in fp64
+so that rounding does not blur the comparison. Sums accumulated over the
+micro-batches are compared with a single pass over all tokens, and the mean
+of means with the prediction of :eqref:`eq_lm_pdp_cov`.
 
 ```{.python .input #data-path-token-weighting}
 %%tab pytorch
@@ -344,7 +615,33 @@ assert abs(accumulated - single) <= 1e-6
 assert abs(ell_k.mean() - single + cov) <= 1e-6
 ```
 
-<!-- Placeholder (prose): what chunking saves, at the t1 widths (the t1 preset of the next section): one window of 8 x 1,024 positions against a 32,768-token vocabulary. -->
+Accumulating the sums and dividing once by the global count reproduces the
+single pass to the last bits of fp64. The mean of means is off by 0.006 nats,
+and the covariance predicts this gap in every printed digit. The gap is small
+here because the logits are random, so that size and loss are related by
+chance only. In the small case, where the short micro-batch was the hard one,
+it was 0.27.
+
+In our packed stream the counts are nearly equal: a window loses one target
+for every EOS in it, and the mean document has about a thousand tokens. We
+insist on the rule all the same. It costs nothing, and the same function will
+meet batches whose counts differ by large factors, such as padded rows, or
+rows in which a prompt is ignored and only the answer is a target.
+
+The second concern is memory. The logits of a micro-batch form a matrix with
+one row per position and one column per piece of the vocabulary. For 8
+windows of 1,024 tokens and 32,768 pieces this is
+$8 \cdot 1{,}024 \cdot 32{,}768 \cdot 4$ bytes, or 1 GiB in fp32. That is
+about 85 times the hidden states of a layer of width 384, the width of the
+small model that we train below, and backpropagation holds several such
+matrices at once. `chunked_lm_loss` applies the remedy of
+:numref:`subsec_mp-checkpointing`, to store little in the forward pass and to
+recompute in the backward pass, to the output layer alone. It computes the
+logits of `chunk` positions at a time from the final hidden states, keeps two
+sums per chunk (`lm_loss_terms`) and discards the logits, which the backward
+pass computes a second time. The cell measures the peak memory of both ways
+at these sizes, counted above the memory of the inputs, and compares the
+losses and the gradients.
 
 ```{.python .input #data-path-chunked-memory}
 %%tab pytorch
@@ -376,9 +673,57 @@ else:
           f'{B * T * vocab * 4 / 2**30:.1f} GiB (B·T·V·4 bytes)')
 ```
 
-## A Stream That Names Its Batches
+The full logits need about 3 GiB at the peak and the chunked loss about
+0.7 GiB, for the same loss and the same gradient up to the rounding of fp32.
+The cost is one more pass through the output layer per step. At a window of
+4,096 tokens, every row of a batch adds half a gibibyte per copy of the
+logits, and the chunked loss is what keeps the output layer from setting the
+limit on the batch.
 
-<!-- Placeholder (prose): stateless addressing: perm = default_rng([seed, epoch]).permutation(n_seq), step s takes perm[sG:(s+1)G], rank r takes every world-th window; state_dict is the consumed count plus the layout hash; fig_lm_data_cursor. DataLoader workers that fork one RNG duplicate batches; the book's d2l.DataModule is the stack this replaces for pretraining. -->
+## A Resumable Stream
+
+We return to the run that died at step 40. Its restart failed because the
+position of the run was kept in the wrong place: in the state of a random
+number generator, inside the process that died. The repair is to keep the
+position nowhere and to compute every batch from the step number.
+
+The construction is simple, almost embarrassingly so. Number the windows of
+the corpus from 0. Window $i$ consists of the tokens from $iT$ to
+$(i + 1)T$, one more than $T$ because the targets are the inputs shifted by
+one. Draw one permutation of the window indices from a generator that is
+seeded with the pair of seed and epoch. The *global batch* of step $t$, the
+$G$ windows that all GPUs together process in this step, consists of entries
+$tG$ to $(t + 1)G - 1$ of the permutation. With several processes, the
+process of *rank* $r$ takes every entry whose place in this slice is $r$
+modulo the number of ranks. For $G = 4$ and two ranks, step 0 uses the first
+four entries of the permutation: rank 0 receives the first and the third,
+rank 1 the second and the fourth. When the permutation is used up, the epoch
+advances and a new permutation is drawn.
+
+Nothing in this recipe remembers anything. The state of the stream is one
+integer, the number of batches consumed, and `state_dict` saves it together
+with the seed, the epoch and the list of skipped steps. It also saves three
+values that must not change between saving and loading: the window length,
+the global batch and a *layout hash*, computed from the file hashes of the
+manifest. With another tokenization or another window the same step number
+would name other tokens, and `load_state_dict` refuses to continue.
+
+Such a stream can do three things that the restart script could not. It
+*resumes*: a new process loads the count and produces the batches that the
+old process would have produced. It is *elastic*: the global batch of a step
+does not depend on the number of ranks, only its division among them does, so
+a run may continue on one, two or four GPUs and still train on the same
+windows at every step. And it can *skip*. A batch that turns out to do harm,
+the case that :numref:`sec_practice` treats by rewinding to a checkpoint and
+leaving out the offending batches, is removed by its step number. The later
+steps move up by one and nothing else changes.
+
+The `d2l.DataModule` classes of earlier chapters wrap PyTorch's `DataLoader`,
+which was built for worker processes that decode and augment examples in
+parallel. Its position sits in iterators and generators, one per worker, and
+:numref:`sec_repro` showed how easily workers end up with copies of one
+generator. Token files need no decoding, so `PackedStream` does without
+workers and takes the place of the `DataModule` for pretraining.
 
 ```{.python .input #data-path-packed-stream}
 %%tab pytorch
@@ -426,7 +771,14 @@ class PackedStream:
                                             state['step'])
         self.skipped = tuple(state['skip'])
 ```
-<!-- Placeholder (prose): resume, elasticity, skip and the layout check, on the training shard at the t1 window and batch. -->
+
+The method `batch` is the whole data path in seven lines: the slice of the
+permutation, the windows read from the shard, the targets shifted by one with
+$-100$ at every EOS, and the document indices and positions. The next cell
+checks the three promises and the layout hash on the training shard, with
+windows of 1,024 tokens and a global batch of 64. The stream that resumes at
+step 37 was created with the wrong seed, on purpose, and the last check
+offers `load_state_dict` a state that was saved for another window length.
 
 ```{.python .input #data-path-resume}
 %%tab pytorch
@@ -459,9 +811,30 @@ except ValueError as e:
 assert identical == 50 and one == two == four and physical == 4
 ```
 
+All of it holds, and holds as an equality. Fifty of fifty batches are
+identical after the resume, where the saved state overrode the wrong seed.
+One, two and four ranks (the code calls their number the world size) process
+the same 640 windows in ten steps. Step 3 of the stream that skips is step 4
+of the stream that does not, and the wrong layout raises a `ValueError`. On
+no machine should these four lines read otherwise.
+
 ### Data Parallelism
 
-<!-- Placeholder (prose): the DDP form: the step's valid-target count is all-reduced before the backward pass, and each rank scales its summed loss by world / N; two simulated ranks with unequal counts. -->
+With several ranks the question of the loss returns. Under DDP
+(:numref:`sec_multi_gpu_concise`) every rank computes the gradient of its own
+loss, and an allreduce, the operation that sums a tensor over all ranks and
+hands every rank the result, averages the gradients. If each rank divides its
+summed loss by its own count of valid targets, the averaged gradient belongs
+to a mean of means over the ranks, and :eqref:`eq_lm_pdp_cov` says by how
+much that is wrong. The repair takes one more allreduce, of a single integer
+per rank. Before the backward pass the ranks add up their counts to the
+global count $n$, and each rank's loss is its summed loss times the number of
+ranks, divided by $n$. The factor cancels against the averaging of DDP, and
+what remains is the gradient of the token-weighted loss of the whole step.
+
+The cell simulates two ranks with 1,000 and 300 valid targets inside one
+process. It compares both ways of dividing with the gradient of a single
+process that holds all the data.
 
 ```{.python .input #data-path-ddp}
 %%tab pytorch
@@ -493,11 +866,39 @@ assert (glob - single).abs().max() <= 1e-6
 assert (local - single).abs().max() >= 1e-3
 ```
 
+With the global count the averaged gradient equals the single-process
+gradient to rounding. With local counts its largest entry is off by about
+0.07. No GPU exchanged anything in this cell. The training loop of the next
+section performs the same allreduce between real processes.
+
 ## Measurements
 
-### Four Pipelines
+So far every result was an equality, true on any machine. Three questions
+remain that need a stopwatch or a training run: what packing gains over
+padding, what the mask and the stream cost, and whether the mask changes the
+model.
 
-<!-- Placeholder (prose): useful tokens per second of the t1 training step under four input pipelines (padded documents, packed without mask, SDPA mask, FlexAttention mask) at T = 1,024 and 4,096, the same tokens per step; a difference is stated only where the IQRs do not overlap; flash_attn_varlen_func with cu_seqlens named as the other production route. -->
+### Throughput of Four Pipelines
+
+We time training steps of one model under four ways of preparing its input.
+The model is the small preset of :numref:`sec_lm_reference_model`, a decoder
+of width 384 with 25 million parameters that the code calls `t1`, compiled
+and run on one RTX 4090. Every step processes 65,536 positions, either as 64
+windows of 1,024 tokens or as 16 windows of 4,096.
+
+- `padded`: one document per row, cut after $T$ tokens, the rest of the row
+  padded;
+- `packed`: packed windows under plain causal attention, the leaking variant
+  of the first cell;
+- `sdpa-mask`: packed windows with the dense boolean mask;
+- `flex-mask`: packed windows with the block mask of FlexAttention.
+
+What we count is *useful* tokens per second, that is, valid targets only. A
+padded position costs as much compute as any other and teaches nothing. The
+table gives the median over 50 steps and the interquartile range (IQR), the
+range that holds the middle half of the steps, together with the share of
+padding and the peak memory. We call two pipelines different only if their
+ranges do not overlap.
 
 ```{.python .input #data-path-throughput}
 %%tab pytorch
@@ -519,9 +920,36 @@ for r in tp.itertuples():  # tokens/s in thousands: median, quartiles
     print(f'{r.pipeline:<10} {r.T:>5} {row}')
 ```
 
+Consider padding first. At a window of 1,024 tokens, 38% of the padded
+positions are padding, and at 4,096 it is 78%, since a median document of
+some 600 tokens fills little of such a row. Packing therefore delivers about
+1.6 times the useful tokens per second at the short window and more than 4
+times at the long one.
+
+Now the mask. The dense boolean mask costs a quarter of the throughput at
+1,024 tokens and more than half at 4,096, and it raises the peak memory from
+about 7 GiB to about 10 and 19 GiB. The memory tells us what kind of work was
+added. For the same number of positions the extra memory is four times
+larger at the long window, which is how a table over all $T^2$ pairs of a
+window grows, and the fused kernels never hold such a table. The block mask
+costs about 2% at 1,024 tokens. At 4,096 its range overlaps that of the
+pipeline without a mask, and at both lengths it needs no more memory than no
+mask at all. The mask is nearly free with the right kernel and expensive
+with the wrong one.
+
+The advice is short: pack, mask with the block mask on a GPU, and keep the
+dense mask for the CPU and for tests, where its simplicity is what we want.
+Production code also takes a third route and passes the cumulative document
+lengths to an attention kernel for sequences of variable length, such as
+`flash_attn_varlen_func` of the FlashAttention package, which treats the
+documents of a row as separate sequences.
+
 ### Data Wait
 
-<!-- Placeholder (prose): input starvation measured as the time to build one batch against the step it feeds (flex-mask, T = 1,024, from the table above); the cost, if any, is reading and the doc-id cumsum, not packing. -->
+A GPU that waits for its input is idle at full cost. The time that a step
+spends waiting for its batch is called *data wait*. The cell times the stream
+for batches of 64 windows of 1,024 tokens and sets the result against the
+duration of the `flex-mask` training step from the table above.
 
 ```{.python .input #data-path-data-wait}
 %%tab pytorch
@@ -533,9 +961,24 @@ print(f't1 training step ({tp.gpu.iloc[0]}): {1e3 * t_step:.0f} ms; '
       f'data wait {t_batch / t_step:.1%} of a step')
 ```
 
-### Does the Mask Change the Model?
+The stream needs well under 1% of a step. The digits of this line change from
+run to run, because it is timed live, and the order of magnitude does not.
+Reading integers through a memory map is cheap next to a training step, even
+for a small model, and the stream does it inside the training process,
+without workers. Had the share been large, the place to look would have been
+the reading, since packing itself adds only a few comparisons and two
+cumulative operations per batch.
 
-<!-- Placeholder (prose): six runs of the t1 preset for 25M tokens: masked and unmasked, seeds 0-2, a pair sharing its batches; both validated document by document (with the mask), as at inference; paired differences with a t interval on two degrees of freedom, and how weak that is. -->
+### Training with and without the Mask
+
+Does the mask change the model that training produces? We train the small
+preset six times for 25 million tokens: with and without the mask, for seeds
+0, 1 and 2. The two runs of a seed share their initial weights and, thanks to
+the stream, their batches, so they differ only in what attention may see.
+Both models are validated as a model is used, on one document at a time. For
+the three pairs the cell reports the mean of the paired differences with a
+95% $t$ interval. Its multiplier for two degrees of freedom is 4.3, where a
+large sample would have 1.96.
 
 ```{.python .input #data-path-mask-runs}
 %%tab pytorch
@@ -551,7 +994,20 @@ print('no conclusion' if abs(mean) <= half else
       f'unmasked {"higher" if mean > 0 else "lower"}: the interval excludes 0')
 ```
 
-<!-- Placeholder (prose): the leak: attention mass a query of the unmasked model puts on earlier keys of other documents, per block, on 64 validation windows (seed 0); the dashed line is the share uniform attention would give. A softmax gives every visible key some mass, so the leak is positive in any model; what training changes is whether a block puts less than the uniform share there (it learns to look away from other documents) or not. -->
+All six losses lie near 5.2 nats after so short a run. The three differences
+have both signs, and their interval of about $\pm 0.1$ nats is several times
+as wide as their mean, so three seeds at 25 million tokens cannot tell
+whether the mask changes the validation loss. What the unmasked model does
+with the strangers in its window can be measured more directly.
+
+For a query of an unmasked model, call the attention weight that it places
+on earlier tokens of *other* documents its *leak*. A softmax gives every
+visible key some weight, so the leak is positive in any model whatsoever. The
+useful comparison is with the share that uniform attention over all visible
+keys would put there, which is 0.67 in these windows. The cell plots the leak
+of every block of the unmasked model with seed 0, averaged over the heads and
+over 64 validation windows, with 95% intervals over the windows. The dashed
+line is the uniform share.
 
 ```{.python .input #data-path-leak}
 %%tab pytorch
@@ -571,10 +1027,544 @@ print('leak / uniform share, block 1 to {}: {}'.format(
     len(leak), ' '.join(f'{x:.2f}' for x in leak.leak / uniform)))
 ```
 
+The first block attends almost as blindly as uniform attention would and
+puts about nine tenths of the uniform share on other documents. From the
+second block on the leak lies clearly below the line. It falls to about a
+seventh of the uniform share in block 7 and rises somewhat in the last block.
+This model was never told to keep to one document, and yet it learned to
+look away from its neighbors. But a softmax cannot close its eyes, and the
+first block hardly tries. The mask states in one line a rule that the unmasked model has
+to learn from data and learns only in part. We have one model and one seed
+here, so the numbers give a direction and no more.
+
+The data path now does what we asked of it, at under one percent of a step.
+The other ninety-nine belong to the model and its optimizer, which so far we
+have taken on trust.
+
 ## Summary
 
-<!-- Placeholder (prose): 3-6 sentences (W1). -->
+A pretraining run should be able to say which tokens it trained on at every
+step. We obtained this by making the batch at step $t$ a function of the
+token files, the seed and $t$: windows on a fixed grid, a seeded permutation
+of their indices, and a cursor that is a single count, so that the stream
+resumes after an interruption, does not depend on the number of GPUs, and
+can skip a batch by its step. Documents that are packed into one window are
+kept apart by a mask that allows attention within a document only, and with
+it a document's logits equal its logits alone; rotary positions need no
+restart per document for this, and a learned table does. The loss of a step
+is the sum over all valid targets divided by their global count, across
+micro-batches and ranks, and the mean of means differs from it by a
+covariance between size and loss. Packing delivered from 1.6 to more than 4
+times the useful tokens per second of padding, the document mask was nearly
+free as a block mask and expensive as a dense one, and the stream took under
+1% of a step. Whether training without the mask harms the loss, three seeds
+could not decide, although the unmasked model gave other documents less
+attention than uniform attention would in every block but the first.
 
 ## Exercises
 
-<!-- Placeholder (prose): 5-7 exercises per S/spec/21.1.md part H. -->
+1. **Token weights and sequence weights.**
+    1. Show that the gradient of the token-weighted loss with respect to the
+       logits of one valid target is
+       $(\textrm{softmax}(\mathbf{z}) - \mathbf{e}_y)/n$, where
+       $\mathbf{e}_y$ is the one-hot vector of the target and $n$ the number
+       of valid targets of the step.
+    1. A batch holds two rows, one with 1,000 valid targets and one with 10.
+       A loss function averages within each row first and then over the two
+       rows. By what factor does a token of the short row outweigh a token of
+       the long row in the gradient? Which documents of a corpus does a model
+       trained in this way fit at the expense of which others?
+    1. Show that under DDP the average over the ranks of the gradients of
+       `ddp_loss` is the gradient of the token-weighted loss of the step.
+       What goes wrong if the counts are allreduced after the backward pass?
+   :exlabel:`ex_lm_data_path-weights`
+
+1. **Position restarts.** The induction in this section showed that RoPE
+   needs no restart of the positions and that a learned table does.
+    1. Where does the argument fail for the sinusoidal encoding of
+       :numref:`subsec_pos-sinusoidal`, which is added to the embeddings but
+       whose inner products depend on position differences?
+    1. A model with a learned table is trained on packed windows of 1,024
+       tokens without restarts and with the document mask. Which rows of the
+       table has a document of 50 tokens at the end of a window used? What
+       do you expect when this model is given a prompt of 50 tokens at
+       inference?
+   :exlabel:`ex_lm_data_path-restart`
+
+1. **Cut documents.**
+    1. Evaluate :eqref:`eq_lm_pdp_cut` at $T = 1{,}024$ for a corpus in which
+       half of the documents have 100 tokens and half have 10,000. Why is the
+       share of tokens in cut documents so much larger than the share of cut
+       documents?
+    1. Suppose that documents are fitted whole into windows and only
+       documents longer than a window are cut. Derive the share of tokens in
+       cut documents under this scheme.
+    1. [code] Evaluate your formula on the lengths `ell` of the training
+       shard for the six window lengths of the table and compare. Then
+       implement first-fit decreasing on the lengths, with every document
+       longer than $T$ divided into full windows and a remainder, and report
+       the share of padding at $T = 1{,}024$ and $4{,}096$. Is a window still
+       a function of its index?
+   :exlabel:`ex_lm_data_path-cuts`
+
+1. **The restart, counted.** A run over $n$ windows with batches of $G$
+   crashes at step $c$ and restarts with a fresh permutation.
+    1. Derive the expected number of windows among the next $u$ batches that
+       the run has already seen, and its standard deviation under a binomial
+       approximation. Is the 177 of the cell within two standard deviations
+       of the expectation?
+    1. A second restart script keeps the seed and starts again at step 0.
+       For a run of 50 steps that crashed at step 40, which windows are
+       repeated and which are never seen?
+    1. A third script keeps the seed, draws 40 batches and discards them.
+       Under which conditions does it reproduce the planned batches, and
+       why is it still a fragile design once several ranks or a skipped
+       batch are involved?
+   :exlabel:`ex_lm_data_path-restart-count`
+
+1. **The tiles of a block mask.** FlexAttention skips every
+   $128 \times 128$ tile of the score matrix in which the mask allows no
+   pair.
+    1. For a window of $T$ tokens that holds documents of equal length $m$,
+       with $128 \ll m \ll T$, estimate the share of the tiles of the causal
+       triangle that contain an allowed pair.
+    1. [code] Build the boolean document mask of the first 64 training
+       windows at $T = 4{,}096$ with `doc_ids_from_eos`, cut it into tiles
+       and measure this share. Compare it with your estimate for the mean
+       document length.
+    1. Does your count help to explain why the `flex-mask` pipeline was as
+       fast as the `packed` pipeline at this window length? What would you
+       measure to make sure?
+   :exlabel:`ex_lm_data_path-tiles`
+
+1. **The uniform share.** The leak was compared with the share of attention
+   that uniform attention puts on other documents, averaged over the queries
+   that have at least one such key in view.
+    1. A window holds two documents of equal length. Show that the uniform
+       share tends to $\ln 2 \approx 0.69$ as the documents grow.
+    1. Show that for $D$ documents of equal length it tends to the average of
+       $d \ln(1 + 1/d)$ over $d = 1, \ldots, D - 1$, and evaluate it for
+       $D = 4$.
+    1. The measured share was 0.67 for windows of 1,024 tokens of a corpus
+       whose mean document has about a thousand tokens. Why do windows that
+       hold a single document not lower this number, and what do the windows
+       that hold many short documents do to it?
+   :exlabel:`ex_lm_data_path-uniform`
+
+1. [code] **A permutation without an array.** `PackedStream` stores a
+   permutation of all window indices, 8 bytes per window. For a corpus of
+   four trillion tokens at $T = 4{,}096$ this is about 8 GB in every
+   process.
+    1. Build a keyed bijection on $\{0, \ldots, n - 1\}$ from a Feistel
+       network on the next power of four, with a keyed hash as its round
+       function, and return to the domain by cycle walking: apply the network
+       again until the result is below $n$. Check that it is a bijection for
+       $n = 10{,}000$ and that two separate processes compute the same order.
+       Why may the round function not be Python's built-in `hash`?
+    1. Replace the permutation in a copy of `PackedStream` by your bijection
+       and repeat the four checks of this section. What is the state of the
+       stream now?
+   :exlabel:`ex_lm_data_path-feistel`
+
+1. **A mixture that stays exact.** A stream is to draw every window from one
+   of five sources with fixed probabilities, and the batch at step $t$ is
+   still to be a function of the files, the seed and $t$. Where do you keep
+   the position within each source, and how do you find it at step $t$
+   without replaying the steps before it? Which of the three properties
+   (resume, elasticity, skip) is the hardest to keep?
+   :numref:`sec_lm_continued_pretraining` builds such a stream.
+   :exlabel:`ex_lm_data_path-mixture`
+
+<!-- slides -->
+
+::: {.slide}
+::: {.cover}
+[Dive into Deep Learning · §21.1]{.kicker}
+
+Every batch a function of the files, the seed and the step<br>**packing · document masks · token-weighted loss · resumable streams · throughput**
+:::
+:::
+
+::: {.slide title="From an Afternoon Run to a Pretraining Run"}
+[The question]{.kicker}
+
+A small GPT can cut random windows from one file and never record which. A
+pretraining run cannot be so casual.
+
+::: {.d2l-note .rule}
+The batch at step $t$ is a function of the files, the seed and $t$, and of
+nothing else.
+:::
+
+| | afternoon run | pretraining run |
+|---|---|---|
+| corpus | one file, random offsets | 95,793 documents and 100M tokens; mean length 1,044 tokens, median 628 |
+| interruption | start again | resume at the step where the run stopped |
+| devices | one GPU | several processes divide each batch |
+| failures | visible | silent: every broken variant trains and reports a loss |
+:::
+
+::: {.slide title="Failure 1: Packed Documents Read Each Other" layout="tall-output"}
+[Silent failures]{.kicker}
+
+::: {.cols}
+::: {.col}
+- **Packing** writes documents end to end, each closed by an EOS, and cuts
+  windows of $T$ tokens, so no position is spent on padding.
+- Causal attention then lets a token read every earlier document in its
+  window.
+- The **document mask** allows a pair only if the key is not later and lies
+  in the same document: three triangles for documents of 5, 4 and 3 tokens.
+- Second document of an untrained model: equal to its logits alone with the
+  mask, changed by 0.3 without it.
+:::
+
+::: {.col .fig .big}
+@!data-path-opening-leak
+:::
+:::
+:::
+
+::: {.slide title="Failure 2: A Restart That Re-Seeds Its Shuffle"}
+[Silent failures]{.kicker}
+
+A run over 10,000 windows in batches of 64 dies at step 40. The restart draws
+a new permutation and continues at step 40 of it. By then 2,560 windows are
+used, so about a quarter of the next 640 should be repeats.
+
+@data-path-opening-restart
+
+::: {.d2l-note .warn}
+Neither failure raises an error. The remedy for this one is a stream that
+computes each batch from the step number.
+:::
+:::
+
+::: {.slide title="Three Levels of Exactness"}
+[The requirement]{.kicker}
+
+A reproducible dataset does not make a reproducible run: seeds fix which
+numbers are drawn, not the order in which a GPU kernel adds them. A data path
+can deliver the middle level.
+
+| level | guarantee | provided by |
+|---|---|---|
+| same data | the same tokens in the same order on disk | token files with a hash per file |
+| same batches | the batch at step $t$ after any restart and on any number of GPUs; a loss that does not depend on how the batch is packed or divided | the stream, the mask and the loss of this deck |
+| same arithmetic | the same bits in every weight after every step | deterministic kernels, at a cost in speed |
+:::
+
+::: {.slide title="Token Shards: Integers on Disk, No Text in Training"}
+[The corpus]{.kicker}
+
+Every document was tokenized once (32,768 pieces) and stored as its ids plus
+one EOS (id 0): a flat `uint16` array, an index of document offsets and a
+manifest with a SHA-256 hash per file.
+
+@data-path-shards
+
+::: {.d2l-note}
+A minority of long documents holds a large part of the tokens. A vocabulary
+above 65,536 pieces would wrap around in `uint16`, so the format switches to
+`uint32` there.
+:::
+:::
+
+::: {.slide title="Document Ids and Positions from the EOS Tokens"}
+[Packing]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- **An EOS belongs to the document it ends** and is a target: the model must
+  learn where documents end.
+- **Nothing is predicted from an EOS:** the next token begins an unrelated
+  document, so that target is ignored ($-100$).
+- **Positions restart** at every document start and at the start of a window,
+  where a cut document continues as a fragment.
+:::
+
+::: {.col .fig}
+The window `5 6 EOS 7 EOS EOS 8` (EOS has id 0) holds four documents, the
+third of which is its EOS alone:
+
+@!data-path-doc-ids-fixture
+
+`doc_ids` counts the EOS tokens strictly before a token, and `pos_ids`
+subtracts the index at which its document starts.
+:::
+:::
+:::
+
+::: {.slide title="Three Ways to Hand the Mask to the Kernel"}
+[Packed attention]{.kicker}
+
+The rule is one line. At $T = 4{,}096$ what matters is the form in which the
+attention kernel receives it.
+
+@-data-path-packed-attention[5-7]
+
+| backend | what the kernel receives | use |
+|---|---|---|
+| `sdpa` | a dense boolean mask, $T \times T$ entries per window | any device; the reference in tests |
+| `flex` | the rule, compiled into a block mask of $128 \times 128$ tiles; tiles without an allowed pair are skipped | training on a GPU |
+| `math` | explicit scores | experiments that change the scores |
+:::
+
+::: {.slide title="Why Rotary Positions Need No Restart"}
+[Packed equals alone]{.kicker}
+
+**Claim.** With the document mask, every token has the same state at every
+layer in the window as when its document is the only input.
+
+- **Input:** the embedding depends on the token only; RoPE adds nothing to
+  it.
+- **One block up:** the mask allows the earlier keys of the token's own
+  document, the same keys as alone. The scores depend on the two states,
+  equal by induction, and on the position difference $p_i - p_j$.
+- **A shift cancels:** the same offset on $p_i$ and $p_j$ leaves $p_i - p_j$
+  unchanged. Normalization and the feed-forward layer act on each token
+  separately.
+
+::: {.d2l-note .rule}
+A learned table adds a vector for the absolute position at the input, so the
+first step fails unless positions restart.
+:::
+:::
+
+::: {.slide title="Packed Equals Alone, in Five Settings"}
+[Packed equals alone]{.kicker}
+
+Documents of 5 and 9 tokens share a window. Each document's logits are
+compared with its logits alone; the table gives the largest absolute
+difference.
+
+@!data-path-packed-equals-alone
+
+::: {.d2l-note}
+Equality to fp32 rounding wherever the induction predicts it, 0.3 without the
+mask, and 0.5 for a learned table without the restart. The stream always
+delivers per-document positions, so one batch is correct for both kinds of
+model.
+:::
+:::
+
+::: {.slide title="Documents Cut by a Window Boundary"}
+[The cost of packing]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- The grid of windows ignores documents. After a boundary a document
+  continues as a fragment whose first tokens have almost no context.
+- A document of $m$ tokens has $m - 1$ gaps. With a uniformly distributed
+  start, a boundary falls into one with probability $\min(1, (m-1)/T)$.
+- Weighting documents by their tokens gives the share of tokens in cut
+  documents:
+
+$$f_{\textrm{cut}}(T) = \frac{\mathbb{E}[m \min(1, (m-1)/T)]}{\mathbb{E}[m]}$$
+:::
+
+::: {.col .fig}
+@!data-path-window-cuts[out=2]
+:::
+:::
+:::
+
+::: {.slide title="The Length Histogram Predicts the Cut Share"}
+[The cost of packing]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- The prediction uses the lengths only; the count uses the true grid of the
+  training shard. They agree to the third decimal.
+- **86%** of all tokens lie in a cut document at $T = 1{,}024$, **half** at
+  4,096 and **a third** at 8,192: the long tail of the histogram.
+- A cut is not an error, since every prediction is valid from less context.
+  Best-fit packing cuts only documents longer than a window, at the cost of
+  some padding.
+:::
+
+::: {.col .fig}
+@!data-path-window-cuts[out=1]
+:::
+:::
+:::
+
+::: {.slide title="Token-Weighted Loss and the Mean of Means"}
+[The loss]{.kicker}
+
+Micro-batch $k$ has $n_k$ valid targets with mean loss $\bar\ell_k$;
+$\mathbb{E}_k$ averages over the micro-batches of a step, and
+$\bar n = \mathbb{E}_k[n_k]$.
+
+$$\ell = \frac{\mathbb{E}_k[n_k \bar\ell_k]}{\bar n}, \qquad \tilde\ell = \mathbb{E}_k[\bar\ell_k], \qquad \tilde\ell - \ell = -\textrm{Cov}_k\Bigl(\frac{n_k}{\bar n}, \bar\ell_k\Bigr)$$
+
+- $\ell$ gives every valid target of the step the same weight, however the
+  step is divided; $\tilde\ell$ lets each micro-batch report its own mean.
+- They differ by the covariance of size and loss: zero for equal sizes,
+  systematic when the small micro-batches are the hard ones.
+- 1,024 targets at 3.0 and 300 at 4.0: $\ell = 3.23$ and $\tilde\ell = 3.50$.
+  Each of the 300 tokens received 3.4 times the weight.
+:::
+
+::: {.slide title="Accumulate Sums, Divide Once by the Global Count"}
+[The loss]{.kicker}
+
+Eight micro-batches of 300 to 1,024 targets with random logits in fp64:
+accumulated sums against one pass over all tokens, and the mean of means
+against the covariance.
+
+@!data-path-token-weighting
+
+::: {.d2l-note .warn}
+Mask the loss as well as attention. The target at an EOS is the first token
+of an unrelated document and is set to $-100$; otherwise the model must guess
+the first word of one page from the last position of another.
+:::
+:::
+
+::: {.slide title="Chunking Keeps the Logits out of Peak Memory"}
+[The loss]{.kicker}
+
+Logits for 8 windows of 1,024 tokens over 32,768 pieces take
+$8 \cdot 1{,}024 \cdot 32{,}768 \cdot 4$ bytes, or 1 GiB in fp32: about 85
+times the hidden states of a layer of width 384, and backpropagation holds
+several copies.
+
+@!data-path-chunked-memory
+
+::: {.d2l-note}
+`chunked_lm_loss` computes the logits of one chunk of positions at a time,
+keeps two sums and recomputes each chunk in the backward pass. This is
+activation checkpointing for the output layer alone, at the cost of one more
+pass through it.
+:::
+:::
+
+::: {.slide title="A Stream Whose State Is One Integer"}
+[The resumable stream]{.kicker}
+
+The batch is computed from the step number, and nothing is remembered between
+steps.
+
+@-data-path-packed-stream[17-23]
+
+::: {.d2l-note .rule}
+A permutation of the window indices is seeded by (seed, epoch). Step $t$
+takes entries $tG$ to $(t+1)G - 1$, and rank $r$ every entry whose place in
+that slice is $r$ modulo the number of ranks. The state is one count, saved
+with the seed, the skipped steps and a hash of the file layout.
+:::
+:::
+
+::: {.slide title="Resume, Elasticity, Skip and the Layout Check"}
+[The resumable stream]{.kicker}
+
+- **Resume:** a stream stopped at step 37 is restored into one that was
+  created with the wrong seed, and the state overrides it.
+- **Elasticity:** the global batch of a step does not depend on the number of
+  ranks; only its division among them does.
+- **Skip:** a harmful batch is removed by its step number, and later steps
+  move up by one.
+- **Layout:** a state saved for another window length is refused.
+
+@!data-path-resume
+:::
+
+::: {.slide title="Several Ranks: Allreduce the Count before Backward"}
+[Data parallelism]{.kicker}
+
+DDP averages the gradients of the ranks. A rank that divides by its own count
+of valid targets contributes to a mean of means. With $s_r$ the summed loss
+of rank $r$ and $n$ the global count, each rank backpropagates
+
+$$\frac{(\textrm{number of ranks}) \cdot s_r}{n}, \qquad n = \sum_r n_r.$$
+
+The factor cancels the averaging of DDP; the cost is one allreduce of an
+integer per rank. Two simulated ranks with 1,000 and 300 targets:
+
+@!data-path-ddp
+:::
+
+::: {.slide title="Useful Tokens per Second under Four Pipelines"}
+[Measurements]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- A decoder of 25M parameters on one RTX 4090, 65,536 positions per step;
+  medians and quartiles over 50 steps.
+- **Padding** wastes 38% of the positions at $T = 1{,}024$ and 78% at 4,096,
+  so packing gives 1.6 and more than 4 times the useful tokens per second.
+- **Dense mask:** a quarter slower at 1,024 and more than half at 4,096.
+- **Block mask:** about 2% slower at 1,024, no measurable cost at 4,096.
+:::
+
+::: {.col .fig}
+@!data-path-throughput[out=2]
+:::
+:::
+:::
+
+::: {.slide title="The Mask Is Nearly Free with the Right Kernel"}
+[Measurements]{.kicker}
+
+@!data-path-throughput[out=1]
+
+::: {.d2l-note}
+The dense mask raises the peak memory from about 7 GiB to 10 and 19 GiB, as a
+table over all $T^2$ pairs of a window would. Pack, use the block mask on a
+GPU, and keep the dense mask for tests. The stream itself takes under 1% of a
+step.
+:::
+:::
+
+::: {.slide title="An Unmasked Model Learns to Look Away"}
+[Training with and without the mask]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- Three paired seeds of 25M tokens: the loss differences have both signs and
+  an interval of about $\pm 0.1$ nats. **No conclusion** about the loss.
+- **Leak:** the attention weight on earlier tokens of other documents.
+  Uniform attention would put 0.67 there (dashed line).
+- Block 1 leaks about nine tenths of the uniform share, block 7 about a
+  seventh.
+- A softmax cannot give zero weight: the unmasked model learns the rule only
+  in part, and the mask states it in one line.
+:::
+
+::: {.col .fig}
+@!data-path-leak[out=2]
+:::
+:::
+:::
+
+::: {.slide title="Check: Three Quick Calculations"}
+[Check]{.kicker}
+
+1. A document of 513 tokens is packed into windows of 1,024. How likely is it
+   to be cut? And a document of 3,000 tokens?
+2. Two ranks hold 1,000 and 300 valid targets with summed losses $s_0$ and
+   $s_1$. Which loss does each rank backpropagate?
+3. A run on two GPUs dies at step 100 and resumes on four. Which windows does
+   step 100 train on?
+
+::: {.d2l-note .fragment .fade-up}
+**Answers.** (1) $512/1{,}024 = 1/2$; with certainty, since $m - 1 \ge T$.
+(2) $2 s_r / 1{,}300$: the summed loss times the number of ranks, over the
+global count. (3) The same $G$ windows as planned; only their division among
+the ranks changes.
+:::
+:::
+
+::: {.slide title="Summary: Each Part of the Path and Its Test"}
+[Takeaways]{.kicker}
+
+| part | rule | check | measured |
+|---|---|---|---|
+| document mask | same document and not later | packed logits equal alone logits | about 2% or less as a block mask, up to half the throughput as a dense mask |
+| positions | restart at every document | required by a learned table, not by RoPE | 0.5 logit change without it for a learned table |
+| loss | sum over valid targets, divided by the global count | accumulated equals single pass; mean of means is off by $-\textrm{Cov}$ | 3.23 against 3.50 in the two-batch case |
+| chunked loss | logits of one chunk at a time | same loss and gradient | 0.7 GiB in place of 3 GiB |
+| stream | batch computed from files, seed and step | resume, any number of ranks, skip | under 1% of a step |
+| packing | windows on a fixed grid | cut share predicted from the lengths | 1.6 to over 4 times the useful tokens of padding |
+:::

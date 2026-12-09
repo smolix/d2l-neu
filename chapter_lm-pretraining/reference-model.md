@@ -2227,10 +2227,10 @@ a value that can be computed before the run starts: the parameter count,
 the FLOPs per token and with them the MFU, the loss at initialization, the
 size of an AdamW update when the gradient is noise. Our reference run, a
 decoder with 138M parameters trained on 3.15B tokens, matched each
-prediction and did nothing else of note. The seed spread of a small preset
-was the yardstick against which its checkpoints, weight averaging and the
-decay were read. Runs fail when they are pushed. Without a bound on the
-attention logit the usable range of learning rates is narrow, the collapse
+prediction and did nothing else of note, and the seed spread of a small
+preset was the yardstick against which its checkpoints, weight averaging
+and the decay were read. Runs fail when they are pushed: without a bound on
+the attention logit the usable range of learning rates is narrow, the collapse
 beyond it is silent in the loss, and the columns that show it are the
 attention entropy and the largest logit. QK-norm and QK-clip remove the
 failure where gradient clipping and a longer warmup do not, and since the

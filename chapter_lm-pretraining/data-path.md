@@ -442,9 +442,10 @@ as a fragment, and its first tokens are predicted from almost no context,
 although the document had plenty to offer. How many tokens live in documents
 that are cut?
 
-Consider a document of $m$ tokens, its EOS included. It is cut if a boundary
-falls into one of the $m - 1$ gaps between its consecutive tokens, and
-boundaries are $T$ tokens apart. Assume that the place where the document
+Consider a document of $m$ tokens, its EOS included (the code keeps these
+lengths in the array `ell`). It is cut if a boundary falls into one of the
+$m - 1$ gaps between its consecutive tokens, and boundaries are $T$ tokens
+apart. Assume that the place where the document
 starts is uniformly distributed relative to the grid. This looks bold, and we
 will test it. A boundary then falls into one of the gaps with probability
 $(m - 1)/T$, or with certainty once $m - 1 \geq T$. Counting every document

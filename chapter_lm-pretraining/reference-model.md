@@ -1,47 +1,34 @@
 # The Reference Pretraining Run
 :label:`sec_lm_reference_model`
 
-<!-- Author brief, copied verbatim from the Language Models part plan
-(docs/llm/language_models_part_plan.md, "4.2 The Reference Pretraining Run · T2").
-Blueprint: docs/llm/blueprints/ch04_pretraining.md section 4.2; docs/llm/blueprints/ch04_pretraining.md section 4.3.
-The plan is a specification, not book text; this comment is replaced
-when the section is written.
+While the small GPT of :numref:`sec_gpt` trained, we watched one curve. The
+run took an afternoon at most, the loss fell on the screen, and had it risen
+we would have stopped the run and tried again. A pretraining run of several
+hours on several GPUs is not watched in this way. It is read afterwards, from
+its log, and often by somebody who did not launch it. This raises three
+questions that the afternoon never asked. What should the log contain? What
+should each of its columns read while the run is healthy? And what does the
+log show when the run is not?
 
-**Idea:** A run is read through its logs, and the instabilities that appear in them have a mechanism, attention-logit growth, with cures that bound it.
-**Opening:** Last week's logs of the reference run show a gradient-norm spike at hour six that the loss curve shows a hundred steps later. The reader knows the recipe (AdamW, WSD, clipping, z-loss) from Advanced; what is new is the run as an object: the quantities to log, the order in which they move, the branch point from which a decay can be rerun, and the ladder of smaller runs that makes the big one's loss predictable. The closing question is how to size a model that will be served, which 4.6 answers.
-**Teaches:**
-- What to log and why each quantity moves first: per-domain loss and bits per byte, update-to-weight RMS by module (noise-dominated at $\sqrt{(1-\beta_1)/(1+\beta_1)} = 0.229$, signal-dominated near 1), gradient norm, the largest attention logit per layer, MFU from first principles ($6N_{\textrm{mm}} + 12LdT$ FLOPs per token, within 5% of a profiler count), downstream accuracy against tokens; the branch point and checkpoint averaging; selection bias when the best of eleven checkpoints is chosen on the evaluation set.
-- Instabilities as one `##` subsection: attention-logit growth from the growth of the query and key weight norms, the output-logit divergence that z-loss damps, and the cures restated with their one difference each (QK-norm bounds the logit by construction, QK-clip rescales the product after the fact, softcapping bounds by a `tanh`, z-loss pulls $\log Z$ to zero, rewind-and-skip removes a bad batch); why QK-norm and QK-clip do not combine.
-- Optimizers as a stated fact with its bound: against a tuned AdamW, matrix optimizers (Muon, Soap, Kron) gain at most about 1.4x at small scale and about 1.1x at larger scale, and the gain shrinks with scale under standard weight decay; no optimizer race is run here.
-- The reference model and its ladder as the chapter's committed artifact: one T3 job per release that trains the 138M model and three smaller sizes at two token budgets, with the decay branched from each plateau checkpoint so the ladder has intermediate-token points for 4.6's fit.
-- Reading a fully open run's logs the same way (SmolLM3-3B's published training logs, read in 4.4 alongside its stage checkpoints).
-**Derivation:** Attention-logit growth and its bound. With unit-norm inputs after RMSNorm scaled by a gain $g$, a score satisfies $|s_{ij}| \le g^2 d\, \sigma_{\max}(W_Q)\, \sigma_{\max}(W_K) / \sqrt{d_h}$; gradient flow conserves $W_Q^\top W_Q - W_K^\top W_K$ and the product $M = W_Q W_K^\top$ obeys $dM/dt = -G W_K W_K^\top - W_Q W_Q^\top G$, a positive feedback through the Gram matrices, so the largest logit grows for thousands of steps before the loss shows it. QK-clip multiplies the head's query and key projections by $\sqrt{\tau / S}$ each when the batch maximum $S$ exceeds $\tau$, which scales the head's logits by $\tau / S$ (`sec_muon`); QK-norm gives $|s| \le \sqrt{d_h}\, \|g_q\|_\infty \|g_k\|_\infty$. Smallest case: width 256, gain 20 and head dimension 8 give the bound 640. Checks: the bound holds over $10^5$ samples; the conservation law drifts by less than $10^{-2}$ relative over $2 \cdot 10^4$ gradient-descent steps; after a clip the batch maximum equals $\tau$ to relative `1e-5`, a second clip is a no-op, and heads below $\tau$ are untouched bit for bit.
-**Notebook:**
-1. Question: what do the reference run's logs say about when each quantity moved, and does a high learning rate spike where QK-clip does not?
-2. Model and data: `d2l.r2_config('r2_short')`, the reference architecture at the T2 schedule (2,000 steps, 1.05B tokens, about 3.1 to 4.0 h on one A100 40 GB); its log is committed and read. Live at T2: two arms of the same code for 500 steps, one at ten times the peak learning rate (6e-3) with no cure, one at the same rate with `d2l.qk_clip_` ($\tau$ set after the baseline's logit scale is seen; Kimi K2 uses 100); at the `t1` preset all three arms rerun in minutes. The committed T3 job (`r2`, 6,000 steps, 3.15B tokens, plus the ladder) is launched once per release with `d2l.launch` and its eleven checkpoints are scored with the full item sets.
-3. Check: the exact parameter count $P = L(2d^2 + 2dH_{kv}d_h + 3df + 2d + 2d_h) + Vd + d = 138{,}442{,}752$ equals `sum(p.numel())`; FLOPs per token $1{,}509{,}949{,}440$ at $T = 4096$ within 3% of `FlopCounterMode`; the initial loss $\ln V + d\sigma^2/2 = 10.55$ within 0.1; accumulation 1 against 4 on a two-layer toy equal to `1e-5`; resume after a checkpoint reproduces batches exactly and losses within `1e-3` in bf16; `d2l.attn_logit_stats` equals an explicit softmax-input maximum.
-4. Claim that survives noise: the unclipped high-learning-rate arm's largest attention logit grows for hundreds of steps and the loss then becomes non-finite or exceeds the baseline's final loss by more than $\delta = 0.3$ (the stability criterion, with $\delta$ checked to exceed three times the two-seed difference); the clipped arm trains at that rate. On the reference run's log, the gradient norm and the largest logit move before the loss at each phase; adjacent checkpoints are compared with a paired item bootstrap and differences inside the T1 three-seed spread are marked "not resolved".
-5. Reused: `d2l.EvalSuite(['hellaswag', 'arc_easy', 'piqa', 'sciq', 'winogrande'], n=..., seed=0)` and `d2l.paired_bootstrap` (1.5); `d2l.bits_per_byte` (1.4); `d2l.PackedStream` and `d2l.chunked_lm_loss` (4.1); `d2l.launch` (6.1).
-**Figures:** `fig_lm_run_dashboard` (plot: loss, gradient norm, update-to-weight RMS by module, largest attention logit and MFU against steps for the reference run, with the phase boundaries marked); `fig_lm_stable_lr_range` (plot: final loss against learning rate for the baseline and the clipped arm at the `t1` preset, with the $\ell_{\textrm{ref}} + \delta$ band); `fig_lm_ladder_curves` (plot: validation loss against tokens for the four ladder sizes with the branched decays).
-**Restate / forward:** `sec_practice` (z-loss adds $\lambda (\log Z)^2$ and pulls the partition function to one; a spike is handled by rewinding about 100 steps and skipping the batches); `sec_muon` (QK-clip rescales a head's projections so its largest logit returns to $\tau$); `subsec_scheduler-branching` (the decay can be branched from any plateau checkpoint, which is how the ladder gets two points per run); `sec_scaling-laws` (the parameter count and the 6ND FLOP count). Forward: 4.6 (the ladder fitted).
-**Exercises:** 6 to 8. Derive: the logit bound under QK-clip and the Gram-matrix change one clip makes; why $Vd$ is counted once in parameters and $6Vd$ in FLOPs; the fraction of the learning-rate integral the WSD decay holds ($\delta/(2 - \delta)$, about 8% at $\delta = 0.15$). Measure: update-to-weight ratios by module against the noise floor 0.229; a learning-rate sweep at the `t1` preset; four ways to finish the T1 run from its plateau checkpoint (short decay, long decay, EMA, average of four). Open: the Muon variant of the `t1` preset against the stated bound.
-**Writer notes:**
-- One experiment per notebook: the live T2 cells run only the two 500-step instability arms; the baseline `r2_short` log and the T3 artifacts are committed and read. If the editor rules against a T3 job (blueprint ch04 §4.2 Risks), `r2_short` alone becomes the reference model (about 6.9 tokens per parameter) and the ladder shrinks to two sizes.
-- The ladder: three sizes below 138M on the same depth-width recipe (the `t1` preset at 25.2M, and two intermediate presets to be fixed by the author, about 50M and 85M), each at two token budgets chosen so the ladder adds about 40% to the reference run's $4.75 \cdot 10^{18}$ FLOP (budgets near 10 and 20 tokens per parameter satisfy this; the decay is branched from the plateau at both budgets so every run yields two finished points, and the plateau checkpoints supply the intermediate-token points). Commit the configs, logs and per-item evaluation scores; 4.6 and A5 depend on them. Settle the exact sizes and budgets before writing 4.6.
-- `d2l.qk_clip_(model, stats, tau, alpha=0.5)` is a `sec_muon` export that does not exist yet (muon.md:1215 states the rule in prose); carry a local copy with the contract (in place after an optimizer step; per head with batch maximum above $\tau$, scale $W_q$ rows by $(\tau/S)^\alpha$ and $W_k$ rows by $(\tau/S)^{1-\alpha}$; returns per-layer factors; no-op with a warning when `qk_norm=True`) and delete it when the book-side edit lands.
-- The fused attention kernel does not return scores, so the explicit `math` backend probe of `d2l.attn_logit_stats` is mandatory for the logit monitor; gradient clipping can mask pre-spike growth, so log the norm before clipping; a spike that disappears on same-checkpoint replay is not fixed (replay from an earlier checkpoint too); a resumed run whose scheduler step restarted at zero is the classic silent failure; the skip set changes the data order and the stream state must record it.
-- MFU depends on the FLOP convention by 10 to 30%: state the PaLM convention once and use `d2l.flops_per_token` everywhere (6.2 and 7.6 import it). Near-chance accuracies carry no information at 138M (ARC-Challenge, MMLU); print chance levels and plot loss only for those.
-- Fallback ladder if no instability appears at the high rate: extend the rate grid, set $\beta_2 = 0.999$ with no warmup, run 800 steps, widen to 512; run once during authoring and commit the setting. Replay nondeterminism on Ada is measured and reported as the floor.
-- Reference implementations: TorchTitan re-expresses the configuration and the first 200 steps are compared within the spread of three short runs; `lm-evaluation-harness` cross-checks HellaSwag on the final checkpoint.
-- Do not re-teach: AdamW and what not to decay (`sec_adamw`, `subsec_adamw-what-not-to-decay`), WSD (`sec_scheduler`), clipping and EMA (`sec_practice`), z-loss and rewind (`subsec_practice-nan`, practice.md:322-340), QK-norm (`subsec_qk-norm` and its exercise, which already trains with and without QK-norm across learning rates), QK-clip (`sec_muon`), the 6ND count (`sec_scaling-laws`), muP (`sec_scaling`). New here: the logit-growth derivation, the combined stability map, the ladder, the optimizer bound as a fact.
-- Blueprint: ch04 §4.2 (R2 spec and its rationale: 18 layers, GQA 3:1, embedding share 18.2%, 22.7 tokens per parameter; `tab_lm_r2_logs`; the OLMo 2 trajectory, which 4.4 replaces by SmolLM3-3B's stage checkpoints) and §4.3 (the instability testbed, variants V0 to V5, the stability criterion, the spike protocol with `tab_lm_inst_diagnosis`, D1 and D2 with their checks). This section merges them around one run, and the open-trajectory reading is in 4.4.
-**Sources:**
-- Papers: [Small-scale proxies for large-scale Transformer training instabilities](https://arxiv.org/abs/2309.14322) (logit growth reproduced at small scale; the learning-rate sensitivity measure); [Kimi K2: Open Agentic Intelligence](https://arxiv.org/abs/2507.20534) (QK-clip in a trillion-parameter run without a spike); [Fantastic Pretraining Optimizers and Where to Find Them](https://arxiv.org/abs/2509.02046) (the 1.1x to 1.4x bound on matrix optimizers); [Fantastic Pretraining Optimizers and Where to Find Them II: Hyperball Optimization](https://arxiv.org/abs/2606.16899) (the advantage shrinking with scale under weight decay); [Muon is Scalable for LLM Training](https://arxiv.org/abs/2502.16982) (the production Muon recipe); [PaLM](https://arxiv.org/abs/2204.02311) (z-loss, restated); [Understanding Warmup-Stable-Decay Learning Rates](https://arxiv.org/abs/2410.05192) (the river-valley picture of WSD branching); [Olmo 3](https://arxiv.org/abs/2512.13961), [2 OLMo 2 Furious](https://arxiv.org/abs/2501.00656) and [Dolma](https://arxiv.org/abs/2402.00159) (open runs with published logs and data); [OLMES](https://arxiv.org/abs/2406.08446) (evaluation conventions for small models during training); [SmolLM2](https://arxiv.org/abs/2502.02737) (a documented small-model run).
-- Code and documentation: [OLMo](https://github.com/allenai/OLMo) and [OLMo-core](https://github.com/allenai/OLMo-core) (instrumentation and checkpoint state); [TorchTitan](https://github.com/pytorch/torchtitan) (the cross-check system); [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) (the HellaSwag cross-check); [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt) (small-model records).
-- Courses, tutorials and blogs: [Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook) (the monitoring checklist); [build-nanogpt](https://github.com/karpathy/build-nanogpt) and [nanochat](https://github.com/karpathy/nanochat) (the incremental loop and a current small pipeline); [CS336 assignment 1](https://github.com/stanford-cs336/assignment1-basics) (the trainer-state checkpoint contract).
--->
+The idea of this section is that the first two questions can be answered
+before the run starts. The number of parameters, the arithmetic per token,
+the loss at the first step, the size of an AdamW update, the largest score
+that an attention head can produce: each has a value that we can work out on
+paper, and each can then be checked against the run. A column that departs
+from its prediction is the part of a log worth reading, and a departure has a
+mechanism. The recipe itself is not new. AdamW, a learning rate that warms
+up, stays constant and decays, gradient clipping and the other ingredients
+come from the chapters on optimization and on transformers, and we restate
+each in a clause where it is used. What is new is the run as an object of
+study.
 
-<!-- Placeholder (prose): opening. A run is read through its logs; the reader knows the recipe (AdamW, WSD, clipping, z-loss) from the Advanced part; what is new is the run as an object. The opening question: what do the reference run's logs say about when each quantity moved, and does a high learning rate spike where QK-clip does not? -->
+The run in question trains the *reference model* of this chapter, a decoder
+with 138 million parameters, on the token stream that
+:numref:`sec_lm_data_path` made exact. We proceed in three steps. First we
+build the model and count what it costs. Then we train it and read its log,
+its checkpoints, and a set of smaller runs that the end of the chapter will
+need. Finally we raise the learning rate until training fails, because the
+reference run, as we are about to see, gives us no failure to study.
 
 ```{.python .input #reference-model-imports}
 %%tab pytorch
@@ -64,7 +51,12 @@ import warnings
 from torch.utils.flop_counter import FlopCounterMode
 ```
 
-<!-- Placeholder (prose): the log's largest gradient event, read before anything is explained; the section returns to it in "Who Moves First". -->
+Before we explain anything, let us ask the finished log for the worst moment
+of the run. The cell below looks for the step whose gradient norm is largest
+in relation to the median of the hundred steps before it. Should that event
+be mild, less than three times the median, the cell turns to a second run
+that we will meet near the end of the section: the same model, trained for
+500 steps at ten times the learning rate.
 
 ```{.python .input #reference-model-opening}
 %%tab pytorch
@@ -81,11 +73,45 @@ change = (f'loss non-finite at step {event.nonfinite}' if event.nonfinite
 print(f'{event.source}: {change}')
 ```
 
-## The Reference Model and What It Costs
+The worst event in 6,000 steps is a gradient norm 2.9 times its recent
+median, six minutes after the start, while the learning rate was still
+warming up. Nothing else happened. A healthy run is boring, and its log
+should be too.
+
+So the cell went to the run at ten times the learning rate, and there the
+log has something to show. By step 111 the largest attention logit, that is,
+the largest score that enters an attention softmax anywhere in the model, has
+reached 131. This is about three times the largest value that the reference
+run ever logs. Now look at the third line. Over the following 200 steps the
+loss *fell* by 1.8 nats. A reader of the loss curve alone would have seen a
+run that trains well. We therefore need a log with more columns than the
+loss, and we need to know what each column should read. The rest of the
+section provides both.
+
+## The Reference Model and Its Cost
 
 ### The Configuration
 
-<!-- Placeholder (prose): the reference configuration r2 and its presets: shapes, schedules, why 18 layers and GQA 3:1, the T1 preset readers can rerun, the ladder sizes (restate subsec_scheduler-branching in one sentence for the branches). -->
+The reference model is a decoder of the kind that
+:numref:`sec_lm_d2l_checkpoint` ported from a released checkpoint: pre-norm
+blocks with RMSNorm, rotary positions, SwiGLU feed-forward layers, and
+grouped-query attention, in which several query heads share one key head and
+one value head. It has $L = 18$ blocks of width $d = 768$. Each block has
+$H = 12$ query heads of width $d_h = 64$, which share $H_{kv} = 4$ key-value
+heads, and a feed-forward layer of width $f = 2{,}048$. The vocabulary is
+that of the reference tokenizer of :numref:`subsec_lm_tok_reference`,
+$V = 32{,}768$ tokens, and the input embedding and the output layer share one
+matrix. A training window holds $T = 4{,}096$ tokens, which we abbreviate as
+4K. The size is a compromise: large enough that a window of 4K tokens and
+shared key-value heads make sense, and small enough that four GPUs with
+24 GB each can train it in one evening.
+
+A run is more than an architecture, and so its description has two parts in
+the code. `Arch` holds the numbers above. `PretrainConfig` adds everything
+else that determines a run: the batch, the schedule of the learning rate,
+the settings of AdamW, and what the run logs and saves. Most of its fields
+are options of the log and of the checkpoints. They can be skimmed now and
+looked up when a later cell uses one.
 
 ```{.python .input #reference-model-config}
 %%tab pytorch
@@ -136,7 +162,10 @@ class PretrainConfig:
         return self.global_batch // (self.micro_batch * world)
 ```
 
-<!-- Placeholder (prose): the presets as two tables (shapes; schedules) and r2_config, which builds a preset's PretrainConfig. -->
+The models and runs of this chapter are *presets*, rows in two tables, one
+of shapes and one of schedules. The function `r2_config` builds the
+configuration of a preset, and keyword arguments replace single fields,
+which is how later cells change a learning rate or a seed.
 
 ```{.python .input #reference-model-preset-tables}
 %%tab pytorch
@@ -185,9 +214,38 @@ for preset in R2_ARCHS:
           f'{a.T:>5} {B:>12,} {c.steps:>5} {B * c.steps:>13,}')
 ```
 
+Three kinds of rows matter in this section. The first row, `r2`, is the
+reference run: 6,000 steps of 128 windows each, about 3.15 billion (3.15B)
+tokens in all. Wherever a table below prints `r2`, it means the reference
+model. The row `t1` is the *small preset*: a model of 8 blocks and width 384
+on windows of 1,024 tokens, trained on 100 million tokens. It trains in
+minutes on one GPU, so we can afford to train it many times, with several
+seeds and at learning rates that ruin it. The three `ladder` rows are smaller
+models on the reference window; they wait until we have read the reference
+run. The rows `r2_short` and `fp8` are not used in this section.
+
 ### Parameters
 
-<!-- Placeholder (prose): the exact parameter count, term by term (attention projections with H d_h, SwiGLU's three matrices, RMSNorm gains, the tied embedding counted once); restate the 6ND count of sec_scaling-laws in one sentence. -->
+How many parameters is that? Counting them term by term is the first
+prediction of the section, and the easiest to check. In each block, the
+query projection and the output projection of attention are matrices of
+size $d \times Hd_h$, and the key and value projections are
+$d \times H_{kv}d_h$. SwiGLU has three matrices of size $d \times f$, and
+each of the two RMSNorms of a block has a gain vector with $d$ entries. No
+layer has a bias. The tied embedding is counted once, and the final RMSNorm
+adds another $d$:
+
+$$
+N = L\left(2dHd_h + 2dH_{kv}d_h + 3df + 2d\right) + Vd + d.
+$$
+:eqlabel:`eq_lm_ref_params`
+
+With the numbers of the reference model each block holds 6,292,992
+parameters and the embedding 25,165,824. The cell evaluates the formula,
+builds the model on PyTorch's `meta` device, which keeps shapes and
+allocates no memory, and counts. The code calls the count `P`. We write $N$
+and keep $P$ for the peak throughput of a GPU, as
+:numref:`sec_perf_model` does.
 
 ```{.python .input #reference-model-param-count}
 %%tab pytorch
@@ -206,9 +264,57 @@ print(f'embedding share: {V * d / P:.1%}')
 print(f'tokens per parameter: {D / P:.1f}')
 ```
 
+The formula and the count agree to the last parameter. The embedding holds
+18.2% of them; with the 50,257 tokens of GPT-2's vocabulary it would hold a
+quarter, which is one reason why a small model is better served by a small
+vocabulary. The run reads 22.7 tokens for every parameter.
+
 ### FLOPs per Token and MFU
 
-<!-- Placeholder (prose): 6 N_mm + 12 L H d_h T per token, the PaLM convention stated once (full score matrix; causal_half halves the attention term; MFU moves 10-30% with the convention); why V d counts once in parameters and 6 V d in FLOPs. -->
+The second prediction is the arithmetic. :numref:`sec_scaling-laws` counted
+$6N$ floating-point operations (FLOPs) per token of training: a matrix with
+$n$ weights costs $2n$ operations per token in the forward pass and $4n$ in
+the backward pass. Two refinements make the count exact enough to compare
+with a machine. Only matrices that multiply cost anything, so we replace $N$
+by $N_{\textrm{mm}}$, the parameters of the block matrices and of the output
+layer, which leaves out the gains. And attention computes scores. For each
+token and block, $H$ heads form $T$ inner products of width $d_h$ with the
+keys and then a weighted sum of $T$ values. That is $4Hd_hT$ operations in
+the forward pass and three times as many in training, so the training FLOPs
+per token are
+
+$$
+F = 6N_{\textrm{mm}} + 12LHd_hT.
+$$
+:eqlabel:`eq_lm_ref_flops`
+
+The embedding matrix shows that parameters and FLOPs are different things.
+It enters $N$ once and $N_{\textrm{mm}}$ once, but for different reasons. As
+the input embedding it is a table lookup and costs no arithmetic. As the
+output layer it is a matrix product with all $V$ rows, the single largest
+product of the model.
+
+The second term follows a convention, that of
+:citet:`chowdhery2022palm`: it charges for the full $T \times T$ matrix of
+scores, although a causal model needs only the half below the diagonal. An
+implementation that skips the masked half does less work, and
+`causal_half=True` counts it that way. The choice is not a detail. It
+changes $F$ by more than a fifth for the reference model and by a tenth for
+the small preset, and every utilization figure changes with it. We state our
+convention once, the full matrix, and use the function below everywhere.
+
+Dividing the FLOPs that a run performs per second by the most that the
+hardware could perform gives the *model FLOPs utilization* (MFU):
+
+$$
+\textrm{MFU} = \frac{(\textrm{tokens per second}) \cdot F}{(\textrm{number of GPUs}) \cdot P}.
+$$
+
+Here $P$ is the peak arithmetic throughput of one GPU in the number format
+of the run, the compute roof of :numref:`sec_perf_model`. For an RTX 4090
+that multiplies in bf16 it is 165 TFLOP/s. An MFU of one half says that half
+of the arithmetic that the GPUs could have done went into the products that
+$F$ counts.
 
 ```{.python .input #reference-model-flops}
 %%tab pytorch
@@ -236,7 +342,9 @@ def mfu(tokens_per_s, arch, peak_flops, n_gpus=1, *, T=None,
     return tokens_per_s * F_tok / (peak_flops * n_gpus)
 ```
 
-<!-- Placeholder (prose): the formula against PyTorch's FLOP counter on one forward and backward pass. On the meta device the counter counts only matrix products, and it counts attention as the full square score matrix (the PaLM convention), so the two agree by construction (ratio 1.000): the check catches a wrong term in the formula, not a cost the formula leaves out; norms, softmax and the elementwise work are not counted by either. -->
+Is the formula right? PyTorch can count the FLOPs of the operations it
+executes. We run one forward and one backward pass under its counter, again
+on the `meta` device, where nothing is computed.
 
 ```{.python .input #reference-model-flops-check}
 %%tab pytorch
@@ -254,9 +362,38 @@ print(f'counted: {F_counted:,.0f}')
 print(f'ratio: {F_counted / F_formula:.3f}')
 ```
 
+The two numbers are identical, 1.51 GFLOP per token, and this is less
+impressive than it looks. On the `meta` device the counter sees only matrix
+products, and it charges attention for the full square, which is our
+convention. The agreement therefore says that no term of the formula is
+wrong or missing among the products. It does not say that a step costs
+nothing else: normalizations, the softmax and every elementwise operation
+are counted by neither side. We will meet their cost shortly, as the
+distance between the MFU we measure and 1. Note also how the two terms
+compare. At a window of 4K tokens the attention scores are 45% of the
+arithmetic, so the second term is no small correction to $6N$ here.
+
 ### The Loss at Initialization
 
-<!-- Placeholder (prose): ln V + d sigma^2 / 2 from tied N(0, sigma^2) embeddings and unit-RMS final hidden states; a measured initial loss outside 0.1 of it is a bug in the initialization. -->
+The third prediction is the first number that the log will print. At
+initialization the entries of the embedding matrix are independent draws
+from a normal distribution with standard deviation $\sigma = 0.02$. The
+final RMSNorm hands the output layer a vector $\mathbf{h}$ of unit RMS,
+that is, of squared length $d$. The output logit of token $w$ is the inner
+product of $\mathbf{h}$ with row $w$ of the matrix, so the logits are
+independent normal variables with variance $d\sigma^2$. The loss is the
+logarithm of the sum of their exponentials minus the logit of the target.
+The logit of the target is zero on average, and a sum of $V$ exponentials
+of normal variables is close to $V$ times their mean,
+$e^{d\sigma^2/2}$. Hence
+
+$$
+\ell_0 \approx \ln V + \frac{d\sigma^2}{2} = 10.40 + 0.15 = 10.55.
+$$
+
+The first term is the loss of a uniform guess over the vocabulary. The
+second says that the model starts slightly worse than uniform, because
+random logits prefer some wrong tokens.
 
 ```{.python .input #reference-model-init-loss}
 %%tab pytorch
@@ -270,11 +407,23 @@ print(f'predicted: {predicted:.2f}')
 print(f'measured: {measured:.2f}')
 ```
 
-## The Loop and What It Logs
+The loss measured on four windows is 10.53. This is the cheapest test in the
+section. A new model whose first loss is more than a tenth of a nat away
+from its prediction has a fault in its initialization or in its loss, and
+one forward pass finds it.
+
+## The Training Loop and Its Log
 
 ### The Schedule and the Parameter Groups
 
-<!-- Placeholder (prose): restate WSD (sec_scheduler) and AdamW's groups (subsec_adamw-what-not-to-decay) in one sentence each; the fraction of the learning-rate integral the decay holds is an exercise. -->
+The learning rate follows the warmup-stable-decay schedule of
+:numref:`sec_scheduler`. It rises linearly over the first 300 steps, stays
+at its peak of $6 \times 10^{-4}$, and falls linearly to zero over the last
+900. We call the three parts *warmup*, the *stable phase* and the *decay*.
+Nothing in the stable phase depends on how long the run will be, a property
+that we use later to finish one run at several lengths. AdamW applies weight
+decay to the matrices only; the embedding and the gains are exempt
+(:numref:`subsec_adamw-what-not-to-decay`).
 
 ```{.python .input #reference-model-wsd}
 %%tab pytorch
@@ -315,9 +464,41 @@ print(f'lr at steps {", ".join(map(str, steps))}: '
       + ', '.join(f'{lr:.2e}' for lr in lrs))
 ```
 
+The 126 matrices of the blocks, with 113 million parameters, are decayed.
+The 38 other tensors, the embedding and 37 gain vectors, are not. The
+learning rate reads as planned at the first step, at the end of warmup, at
+the start and the middle of the decay, and at the last step.
+
+We do not race optimizers in this section, and the reason is a result that
+others have established with more care than a section could. Against a
+carefully tuned AdamW, optimizers that precondition whole matrices, such as
+Muon (:numref:`sec_muon`), reach the same loss about 1.4 times faster for
+models of 0.1 billion parameters, and the advantage shrinks to about 1.1
+times at 1.2 billion :cite:`Wen.Hall.Ma.ea.2025`. A factor of this size is
+welcome, and it changes nothing in what a log should read. The reference run
+uses AdamW, and an exercise tries Muon on the small preset.
+
 ### One Step
 
-<!-- Placeholder (prose): token-weighted accumulation (each micro-batch's summed loss over the step's global count n_valid), z-loss (restate subsec_practice-nan in one sentence), the pre-clip norm logged because clipping hides the growth that precedes a spike; clip_from turns clipping on mid-run, counted like state_steps (clip_from=250: log steps 251 on are clipped, so a bad batch at log step 300 is; the spike arms switch it on at their branch step); log_z, the mean log-partition of the output softmax over the step's targets, comes from the logits the loss already has (what z-loss pulls to zero). -->
+A step of the reference run does not fit on one GPU at once. Its 128 windows
+are spread over four GPUs, and each GPU processes its 32 windows as eight
+*micro-batches* of four, accumulating the gradients.
+:numref:`sec_lm_data_path` showed what the accumulated loss must be divided
+by: the number of valid targets of the whole step, over all micro-batches
+and all GPUs. The gradient is then the token-weighted mean and equals that
+of one large batch. The function below receives this count as `n_valid`.
+
+Three details of the step exist for the sake of the log. The loss includes
+the z-loss of :citet:`chowdhery2022palm`, a penalty of
+$10^{-4}(\ln Z)^2$ on the logarithm of the normalizer
+$Z = \sum_w e^{o_w}$ of the output softmax over the logits $o_w$, which
+keeps the output logits from drifting as a whole
+(:numref:`subsec_practice-spikes`). The step returns the mean of $\ln Z$,
+so that the drift can be watched. The gradient norm is recorded *before*
+clipping: clipping at 1.0 rescales every gradient whose norm exceeds 1, and
+the clipped norm would hide the growth that a reader of the log is looking
+for. And `clip_from` can switch clipping on in the middle of a run, which
+an experiment at the end of the section needs.
 
 ```{.python .input #reference-model-step}
 %%tab pytorch
@@ -352,7 +533,34 @@ def pretrain_step(model, optimizer, micro_batches, cfg, n_valid, step=None):
 
 ### The Loop
 
-<!-- Placeholder (prose): what the loop logs and when (every step: loss, pre-clip norm, clipped, tokens/s, MFU; every probe_every steps: update RMS per module; every stats_every steps: the largest attention logit and the mean attention entropy per layer from an explicit-score probe, since the fused kernel returns no scores (the entropy is the mean over the queries and heads of one packed training sequence, rank 0's first row, so it carries some packing noise: a document's first query has entropy 0), and log_z; every val_every steps: validation), checkpoints, full states (state_steps: the resumable states a later replay or branch starts from), branches; the DDP and state plumbing lives in the library. -->
+The loop sets the learning rate, takes the batch of the step from the
+stream of :numref:`sec_lm_data_path`, calls `pretrain_step` and records a
+row. What it records, and how often, is the answer to the first question of
+the section.
+
+- Every step: the loss, the gradient norm before clipping, whether the step
+  was clipped, tokens per second and the MFU.
+- Every 50 steps: for each kind of module, the RMS of the update that it
+  has just received.
+- Every 50 steps, and every 10 in the reference run: for each block, the
+  largest attention logit and the mean entropy of the attention weights,
+  which is low when queries attend to few keys, together with the mean
+  $\ln Z$ of the output softmax.
+- Every 250 steps: the validation loss on about two million held-out
+  tokens.
+
+The attention statistics need a remark. Fast attention kernels return the
+output of attention and never its scores, so the loop computes the scores
+explicitly, on one training sequence per GPU. The monitor therefore sees a
+sample of the batch and can miss the largest logit in it.
+
+The loop also writes two kinds of files. A *checkpoint* holds the weights.
+A full *state* holds the weights, the moments of the optimizer, the step and
+the position in the data, which is everything needed to continue as if
+nothing had happened. From a state, a run can be resumed, replayed, or given
+a different ending. The `hooks` are functions called after every step; later
+cells use them to record batches and to rescale weights. The handling of
+several GPUs and of the files is in the library class `_PretrainRun`.
 
 ```{.python .input #reference-model-pretrain}
 %%tab pytorch
@@ -384,7 +592,10 @@ def pretrain(model, stream, cfg, val_fn=None, hooks=(), resume=None):
     return run.finish()
 ```
 
-<!-- Placeholder (prose): two checks of the loop on a two-layer toy on the CPU: accumulation does not change the step, and a job killed after its step-20 state resumes onto the same batches and losses (a resumed run whose scheduler restarted at zero is the classic silent failure; the job asserts it). -->
+Two properties of the loop can be checked in seconds on a toy model with
+two blocks on the CPU. First, accumulation must not change the step: one
+micro-batch of eight windows and four micro-batches of two should give the
+same losses.
 
 ```{.python .input #reference-model-loop-checks}
 %%tab pytorch
@@ -407,6 +618,14 @@ assert (full['loss'] - micro4['loss']).abs().max() < 1e-4
 print(f'accumulation 1 vs 4: max |Δ loss| = '
       f'{(full["loss"] - micro4["loss"]).abs().max():.1e}')
 ```
+
+The losses of the two runs differ by $2 \times 10^{-6}$, which is rounding.
+Second, a job that is killed must resume onto the same batches. The classic
+silent failure here is a resumed run whose schedule starts again at step
+zero. Such a run trains, its loss looks plausible, and its learning rate is
+wrong until the end. The cell kills a job right after it has written its
+state at step 20, starts it again, and compares it with a job that was
+never interrupted.
 
 ```{.python .input #reference-model-loop-resume}
 %%tab pytorch
@@ -435,9 +654,18 @@ print(f'resume at step 20: batches {"identical" if same else "differ"}, '
       f'max |Δ loss| = {(full["loss"] - resumed["loss"]).abs().max():.1e}')
 ```
 
-### Three Seeds at the T1 Preset
+The resumed job sees the same 20 batches and, on the CPU in fp32, reports
+the same losses to the last bit.
 
-<!-- Placeholder (prose): the t1 preset (25M parameters, 100M tokens) as the reader's own run on one 16 GB GPU, three seeds; their spread is the noise floor every later comparison is read against. -->
+### Three Seeds of the Small Preset
+:label:`subsec_lm_ref_noise`
+
+Before we read the reference run we need a yardstick. When two runs end
+with losses that differ by 0.02 nats, is that a difference? The answer
+depends on how much two runs differ that are meant to be the same, and the
+only way to find out is to train one configuration several times. We cannot
+afford this for the reference model, so we do it for the small preset: three
+seeds, each with its own initialization and its own order of the data.
 
 ```{.python .input #reference-model-t1-runs}
 %%tab pytorch
@@ -459,9 +687,26 @@ t1_spread = max(finals) - min(finals)
 print(f'spread (max − min): {t1_spread:.3f}')
 ```
 
+The three runs end within 0.012 nats of each other. This *seed spread*, the
+largest final loss minus the smallest, is the yardstick for the rest of the
+chapter. We call a difference between two runs *resolved* when its 95%
+interval excludes zero (:numref:`subsec_lm_eval_paired`), and where we have
+no interval, a difference that is not several times the seed spread counts
+as noise. The third column expresses the loss in bits per byte of text,
+which does not depend on the tokenizer (:numref:`sec_lm_scoring`).
+
+The last two columns say how fast the small model trains: about 170,000
+tokens per second, at an MFU of 0.19. Four fifths of the arithmetic that
+the GPU offers goes unused. We return to this number as soon as we have its
+counterpart for the reference run.
+
 ### The Reference Run's Log
 
-<!-- Placeholder (prose): the reference run on four RTX 4090s (DDP over shared memory, no peer-to-peer): what it cost, its MFU from first principles, where it ended. A sentence that needs the four-card run carries the campaign marker for lm-r2-train-log-v1 while that run is pending. -->
+Now the run itself. It trained on four RTX 4090 GPUs, with the gradients of
+the four averaged at every step as in :numref:`sec_multi_gpu_concise`. Its
+log ships with the book. The function `launch_pretrain` returns the
+committed log of a run with the given configuration, as it did for the
+three seeds above, and trains only on request.
 
 ```{.python .input #reference-model-reference-run}
 %%tab pytorch
@@ -488,7 +733,20 @@ print(f'largest attention logit at the end: {last.max():.0f} '
 print(f'steps clipped: {main["clipped"].mean():.0%}')
 ```
 
-<!-- Placeholder (prose): the dashboard: loss, pre-clip gradient norm, update RMS per module, the largest attention logit and MFU against steps, the warmup end and the decay start marked. -->
+The run took 3.8 hours and was never restarted. It ends at a validation
+loss of 3.03 nats per token, a little under one bit per byte. Its MFU is
+0.55: a little more than half of the peak arithmetic of four GPUs went into
+the matrix products and attention scores that $F$ counts. Compare this
+with the 0.19 of the small preset. The hardware is the same and so is the
+code. The model differs. A step of the small model consists of small
+matrix products on short windows, which run far below the peak of the GPU
+(:numref:`sec_perf_model`), and a larger part of its time goes to the
+operations that the FLOP count leaves out. MFU is a property of a model and
+a machine together. Quoted for one model, it says little about another.
+
+Only 2% of the steps were clipped, and the largest attention logit at the
+end is 28. The next cell plots the main columns of the log against the
+step. The dashed lines mark the end of warmup and the start of the decay.
 
 ```{.python .input #reference-model-dashboard}
 %%tab pytorch
@@ -497,11 +755,44 @@ d2l.plot_run_log(log, ['loss', 'grad_norm', 'rms', 'max_logit', 'mfu'],
                  marks=boundaries)
 ```
 
+Read the panels from the top. The loss falls from the predicted 10.5 and
+bends down once more when the decay begins. The gradient norm starts near
+10, falls below 1 during warmup, stays flat through the stable phase and
+falls with the learning rate in the decay. It exceeds the clipping
+threshold only in the first few hundred steps, which is where the clipped
+2% lie. The largest attention logit rises during warmup to a little over
+40 and then settles near 30. It does not grow, and we will see later what
+growth looks like. The MFU is a flat line with dips in the second half of
+the stable phase that have no counterpart in any other panel: whatever
+slowed those steps, it was not the model. The middle panel, the size of the
+updates, deserves a subsection of its own.
+
 ### Update Size by Module
 
-<!-- Placeholder (prose): Adam's update in units of the learning rate has RMS sqrt((1 - beta_1)/(1 + beta_1)) = 0.229 when the gradient is noise; near 1 when it is signal. Stable phase (from a sixth of the run, step 1,000 of r2, past warmup's transient) against decay phase, per module type. One sentence on token_emb: its RMS averages over every row, including the rows of tokens absent from the step's batch (no gradient, an update from the moments alone), so its ratio to 0.229 is not the noise-floor reading the matrices give. -->
+How large should an update be? For Adam there is a clean answer in one
+extreme case. Adam divides a running mean of the gradient by the square
+root of a running mean of its square. Suppose that the gradient of a
+coordinate is pure noise: independent from step to step, with mean zero and
+a fixed variance. The denominator is then close to the standard deviation
+of the gradient. The numerator averages past gradients with weights
+$(1-\beta_1)\beta_1^k$, and the variance of such an average is the variance
+of the gradient times
+$(1-\beta_1)^2\sum_k \beta_1^{2k} = (1-\beta_1)/(1+\beta_1)$. Measured in
+units of the learning rate, the update of a coordinate whose gradient is
+noise therefore has the RMS
 
-<!-- Placeholder (prose): claim 5 as measured (F12, from the committed log): per unit learning rate every module but W_v sits near the floor in the stable phase (ratios 0.83-0.94; W_v 0.73, named: its per-lr RMS climbs toward the floor through the stable phase, from about 0.60 of it near step 1,000 to 0.79 near 5,000, so 0.73 is the median of a rising series and part of its decay ÷ stable 1.19 is that trend); in the decay the per-unit-lr RMS rises slightly (decay ÷ stable 1.02-1.19, W_v the most) while the update itself falls with the learning rate (absolute decay ÷ stable 0.48-0.56, the decay's median lr being 0.47 of the peak). Never write that the per-lr value falls in the decay. Two units, two columns: say which one each sentence reads. -->
+$$
+\sqrt{\frac{1-\beta_1}{1+\beta_1}} = 0.229 \quad \textrm{for } \beta_1 = 0.9.
+$$
+
+We call 0.229 the *noise value*. At the other extreme, a gradient that
+keeps its sign from step to step gives an update of one learning rate
+(:numref:`sec_adam`). The update RMS per unit learning rate thus says how
+much of a module's gradient is consistent from step to step. The loop logs
+it for every kind of module, as the median over the blocks and with the
+weight decay taken out. The cell below compares the stable phase with the
+decay in two units: per unit learning rate, and *absolute*, which means
+multiplied by the learning rate of the phase.
 
 ```{.python .input #reference-model-update-size-by-module-1}
 %%tab pytorch
@@ -545,9 +836,53 @@ for m in MODULES:
           f'{absolute[m]:9.2f}')
 ```
 
+Take the stable phase first, the third column of numbers. Every module sits
+a little below the noise value, between 0.83 and 0.94 of it, with one
+exception: the value projection `W_v` at 0.73, whose line is still rising
+in the plot above. A ratio slightly below one means that the idealization
+of independent gradients of equal size is not exact. It does not mean that
+there is less than no signal. The reading is firm all the same. At a batch
+of half a million tokens, the gradient that AdamW sees in each coordinate
+is almost entirely noise, and the model trains anyway, on the small
+consistent part accumulated over thousands of steps. A log that shows an
+update size near 0.23 shows a healthy run.
+
+The decay needs both units, and they say different things. Per unit
+learning rate the update rises slightly in the decay, by 2 to 19%, and
+stays close to the noise value. The update itself is this number times the
+learning rate. Since the learning rate of the decay is about half the peak
+on average, the absolute update halves, as the last column shows. The run
+slows down in the decay because we slow it down. Its gradients do not
+become more consistent.
+
+One row must not be read like the others. The RMS of the embedding
+averages over all rows of the matrix, including the rows of tokens that do
+not occur in the batch of the step. Those rows receive no gradient and move
+only by what is left in the running means, so the ratio of the embedding
+does not compare noise with signal.
+
 ### Epsilon Headroom
 
-<!-- Placeholder (prose): Adam divides by sqrt(v) + eps. eps = 1e-8 is correct at this scale and wrong at large scale without a visible error: once sqrt(v) of many coordinates falls toward eps, eps silently shrinks their updates (OLMo 2 moved from 1e-5 to 1e-8; Molybog et al. see it at 7B-546B). The readout: per parameter group (embedding, attention, MLP, gains) the median of sqrt(v), the bias-corrected second moment's root that eps is added to, and the shares of coordinates below 1e-5 and 1e-7, from two committed full states: t1 at step 1,297 (end of its plateau) and the reference run at 5,100. Then one pair at t1: the T1 grid's clip cell at lr 1e-3 (eps 1e-8, seeds 0 and 1; the same run, not re-run) against one new run, seed 0, whose eps is the t1 median of sqrt(v) over the matrices to one significant digit, fixed before it ran; the two runs differ in eps only. "update RMS ÷ lr" is the median over the constant phase (steps 76 to 1,297) of the matrices' update RMS in units of the learning rate (the measure of "Update Size by Module"). -->
+Adam's denominator is not quite the root of the second moment. It is
+$\sqrt{\hat v} + \epsilon$, with $\hat v$ the running mean of the squared
+gradient and $\epsilon = 10^{-8}$, a constant that prevents a division by
+zero and that nobody thinks about. Should we? If $\sqrt{\hat v}$ came down
+to the size of $\epsilon$ in many coordinates, their updates would shrink,
+and nothing in the loss curve would announce it. At scale this has
+happened. :citet:`Molybog.Albert.Chen.ea.2023` link loss spikes in models
+of 7 to 546 billion parameters to layers whose gradients have fallen to the
+size of $\epsilon$. :citet:`Wortsman.Liu.Xiao.ea.2024` find the gradient RMS
+of their largest models near $10^{-8}$ and the updates shrinking with it.
+OLMo 2 lowered an $\epsilon$ of $10^{-5}$, the default of some code bases,
+to $10^{-8}$ and saw its gradient norm settle sooner :cite:`OLMo.2025`.
+
+The check costs one pass over a saved state of the optimizer: read
+$\sqrt{\hat v}$ of every coordinate and ask how far above $\epsilon$ it
+lies. We do this for two states, the small preset at the end of its stable
+phase and the reference run at the start of its decay. Then we test the
+mechanism with one more run of the small preset, whose $\epsilon$ is set to
+the median $\sqrt{\hat v}$ of its matrices, $5 \times 10^{-5}$, a value
+fixed before the run.
 
 ```{.python .input #reference-model-epsilon-headroom}
 %%tab pytorch
@@ -572,11 +907,39 @@ if len(headroom.pair):  # the new eps: the t1 matrices' median, 1 digit
           f'update RMS ÷ lr {new["update_rms"]:.3f}')
 ```
 
-<!-- Placeholder (prose): claim 25 as measured: whether sqrt(v) sits far above 1e-8 in every group of both models (medians, and how small the shares below 1e-5 and 1e-7 are; the embedding has the most small coordinates, rows of rare tokens), how much eps at the median shrank the update RMS (the ratio of the two lines), and the change in the val loss against the two seeds' difference at eps 1e-8 ("eps at the median changed the val loss by x, within the seed spread" is a result). The pair is paired (the new run shares seed 0's initialization and data order with the grid cell), so the seed-0/seed-1 difference, which also carries initialization and data-order noise, is an upper yardstick for noise, not a tolerance on the paired difference; if the effect is large, say the run tests the mechanism at an exaggerated eps, not a tuning result. Then the scale argument: the r2 medians sit below t1's, so the margin to eps shrinks; but the r2 state is at step 5,100 (lr 6e-4, start of the decay) and t1's at 1,297 (end of the plateau), so the gap mixes size, training length and phase and is not a pure size effect; never present the t1 pair as a measurement at scale. As measured (F17, lm-r2-eps-v1): medians 1.9e-5 to 9.5e-5 (t1) and 4.6e-6 to 1.9e-5 (r2), 460× to 9,500× above 1e-8; below 1e-7 only embedding coordinates (0.74% t1, 0.42% r2); below 1e-5 most of r2's matrices (62-85%) against under 1% of t1's matrices. eps 5e-5 (the t1 matrix median) halved the update RMS ÷ lr (0.189 → 0.099) and raised the val loss by 0.149 against a seed-0/seed-1 difference of 0.001: a large effect, the mechanism at an exaggerated eps. -->
+Start with the medians. They lie between $2 \times 10^{-5}$ and $10^{-4}$
+in the small model (`t1`) and between $5 \times 10^{-6}$ and
+$2 \times 10^{-5}$ in the reference model (`r2`), hundreds to thousands of
+times above $10^{-8}$. Only the embedding has coordinates below $10^{-7}$,
+fewer than 1% of them, which are rows of rare tokens. The default is safe
+for both models. An $\epsilon$ of $10^{-5}$ would not have been: most
+coordinates of the reference model's matrices lie below it.
 
-### Who Moves First
+The last two lines are the test. With $\epsilon$ at the median, the update
+per unit learning rate halves, from 0.19 to 0.10, and the validation loss
+rises by 0.15 nats, where two seeds at the default differ by 0.001. This is
+a large effect produced on purpose, with an $\epsilon$ five thousand times
+the default. It shows the mechanism and is not a tuning result: $\epsilon$
+is a brake on the coordinates whose gradients are small. The medians of the
+reference model are several times lower than those of the small model, so
+its margin is smaller. We cannot read a law of model size from two states
+that also differ in the length of training and in the phase of the
+schedule. What we can take away is the readout. For a model or a batch much
+larger than anything in this chapter, look at $\sqrt{\hat v}$ before
+trusting $10^{-8}$.
 
-<!-- Placeholder (prose): a change point per series: each series goes on one grid of 10-step blocks (the block median; the largest logit is probed every 10 steps, so every series meets the same detector, and a dense series is not judged by a stricter test than a sparse one), a line is fitted to the 20 blocks of the 200 steps before the event, and the series has moved at the first 20-step mean of the residual, within 200 steps, that leaves 3 standard errors of that line's prediction (the residual scatter plus the line's own extrapolation error; on white noise this fires in about 6-9% of windows, dense or sparse). Detrended, so that a curve that keeps falling at the same rate does not count as moving; and the line needs a stationary reference: an event whose 200 steps before fall inside warmup's ramp (the end of warmup itself; the reference run's gradient event at step 223) is not read, because the line extrapolates a convex, flattening curve and fires on its own misfit. The last row is the null: how often each series moves at 20 evenly spaced stable-phase steps (every reference window from step 1,000, horizons nearly disjoint) where nothing happens. Resolution: 10 steps (50 in the t1 stand-in, whose largest logit is probed every 50). -->
+### Order of the Monitors
+
+The log has several columns that could warn of trouble: the gradient norm,
+the largest attention logit, the loss itself. If one of them reliably moved
+before the others, it would be the column to watch. Let us test this on the
+reference log. We need a definition of "moves" that treats every series
+alike. Each series is reduced to medians over blocks of 10 steps. A
+straight line is fitted to the 200 steps before an event, and the series
+has *moved* when its mean over 20 steps leaves the prediction of that line
+by more than three standard errors, at some point in the 200 steps after
+the event. Because the reference is a line, a curve that keeps falling at
+its old rate does not count as moving.
 
 ```{.python .input #reference-model-lead-lag}
 %%tab pytorch
@@ -600,6 +963,10 @@ def moved(x, at, before=200, window=20, horizon=200, k=3, grid=10):
     out = resid[resid.abs() > k * se]
     return int(grid * (out.index[0] + 1)) if len(out) else None
 ```
+
+For events we take the two boundaries of the schedule and the gradient
+event of the opening. As a control, the same test is applied at 20 evenly
+spaced steps of the stable phase at which nothing happens.
 
 ```{.python .input #reference-model-lead-lag-table}
 %%tab pytorch
@@ -632,13 +999,32 @@ print(f'{"20 stable steps (null)":>23} '
       + ' '.join(f'{c:>13}' for c in cells))
 ```
 
-<!-- Placeholder (prose): claim 6 as measured (F12 review, from the committed log): no monitor resolves a lead over the loss at this recipe. Only the start of the decay has a stable reference, and there no series moves within 200 steps (the learning rate falls gradually); the end of warmup and the reference run's gradient event (step 223, mild, inside warmup) are not read, and the section's gradient-event story is the ten-times arm's. The null row checks the detector: each series fires at 1 of 20 stable-phase steps (grad norm +60, largest logit +60, loss +80), about the rate white noise gives, so no series is more specific than another. Never write that the loss "moved first" at warmup's end or at the event, or that a series "never moves". -->
+The table is nearly empty, and its emptiness is the result. Two of the
+three events lie in or next to warmup, where every series is bending and a
+straight line is no reference, so the cell declines to read them. At the
+start of the decay no series moves within 200 steps: the learning rate
+falls gradually, and so does everything else. In the control row each
+series fires once in 20 tries, about as often as the test fires on noise.
+No column leads another, because there is nothing to lead to. A tuned run
+offers no early warning, since nothing happens in it. To learn which
+monitor reacts to trouble we shall have to make trouble, and the last part
+of this section does.
 
-## Reading Checkpoints and the Ladder
+## Checkpoints and the Ladder
 
-### Checkpoints Scored
+### Checkpoint Scores
 
-<!-- Placeholder (prose): eleven checkpoints scored on validation loss and bits per byte and on five suite tasks at their full item sets (reused: EvalSuite and paired_bootstrap of sec_lm_eval_suites, bits_per_byte of sec_lm_scoring); near-chance tasks (ARC-Challenge, MMLU) carry no information at 138M and are named, not tabled. -->
+The loss is what we can optimize, not what we want from a language model.
+Eleven checkpoints of the run were therefore scored twice: on the
+validation loss, also expressed in bits per byte, and on five
+multiple-choice tasks with all their items, using the evaluation suite of
+:numref:`sec_lm_eval_suites`. The tasks ask for the plausible continuation
+of a short scene (HellaSwag), answers to school science questions (ARC-Easy
+and SciQ), everyday physical reasoning (PIQA) and the referent of a pronoun
+(Winogrande). They were chosen because a model of this size can be above
+chance on them. On harder tasks such as ARC-Challenge or MMLU a model with
+138 million parameters sits at chance from the first checkpoint to the
+last, and a column of 25% teaches nothing.
 
 ```{.python .input #reference-model-checkpoint-evals}
 %%tab pytorch
@@ -656,9 +1042,28 @@ print(f'{"chance":>6} {"":>8} {"":>6} '
       + ' '.join(f'{ev.chance[t]:10.3f}' for t in SUITE))
 ```
 
+Every column but the last improves with training. HellaSwag rises from 26%
+to 31% against a chance level of 25%, ARC-Easy from 34% to 46%, SciQ from
+40% to 69%. Winogrande never moves more than four points from 50%, its
+chance level, so its column is noise, and we say so instead of reading it.
+The plot sets the mean accuracy against the bits per byte. The eleven
+points lie along one curve: on this suite and at this size, a lower
+validation loss is a better model. This is convenient and it is not
+guaranteed, which is why the plot is worth making for every new run.
+
+The last rows show what the decay does. Between step 5,100, where the
+decay begins, and step 6,000 the validation loss falls by 0.11 nats, as
+much as in the 2,100 steps before. This is nine times the seed spread of
+the small preset.
+
 ### Adjacent Checkpoints
 
-<!-- Placeholder (prose): a paired bootstrap over items for three pairs of checkpoints; a difference whose interval holds zero is "not resolved". -->
+Is the checkpoint at step 6,000 better on the suite than the one at step
+5,700? Their accuracies differ by fractions of a point, and each is
+measured on a finite set of items. Both checkpoints answer the same items,
+so the right tool is the paired bootstrap of
+:numref:`subsec_lm_eval_paired`, which resamples items and looks at the
+difference of the two scores on each resample.
 
 ```{.python .input #reference-model-adjacent}
 %%tab pytorch
@@ -680,9 +1085,20 @@ for a, b in ((5100, 6000), (5700, 6000), (4000, 5100)):
           f'{100 * hi:+.1f} {resolved:>13}')
 ```
 
+The decay as a whole is resolved. From step 5,100 to step 6,000 the suite
+gains 0.9 points, with an interval from 0.2 to 1.6, and the stretch from
+4,000 to 5,100 is resolved as well. The last 300 steps are not: 0.2 points,
+with an interval that contains zero. The loss says that those steps helped,
+and this suite cannot confirm it. Differences of about a point are at the
+limit of what five tasks can see. Readers who compare two checkpoints of
+their own run should expect the same.
+
 ### Per-Domain Bits per Byte
 
-<!-- Placeholder (prose): per-domain bits per byte against step (FineWeb-Edu file 012 by URL-host class, plus a held-out book): which domains the decay helps. -->
+One validation loss averages over many kinds of text. The next plot splits
+it. The validation documents of the training corpus are grouped by the kind
+of site they came from, and one text is added that is not from the corpus
+at all, a held-out book.
 
 ```{.python .input #reference-model-domains}
 %%tab pytorch
@@ -691,9 +1107,27 @@ d2l.plot(domains.index.to_numpy(), domains.to_numpy().T, 'step',
          'bits per byte', legend=list(domains), figsize=(5, 3))
 ```
 
+The five groups of web text lie close together, near one bit per byte at
+the end, and improve in parallel, the decay included. The book costs about
+1.7 bits per byte. It improves throughout as well, but text unlike the
+training data remains much harder to predict. The validation loss describes
+the model on text like its training data, and one number for "the" loss of
+a model hides this.
+
 ### The Branch Point, Averaging and Selection Bias
 
-<!-- Placeholder (prose): the branch point (the step-5,100 state from which a decay can be rerun); averaging four stable-phase checkpoints against the decay; and the bias of choosing the best of eleven checkpoints on the evaluation set itself. -->
+We now use the property of the stable phase noted earlier. At step 5,100
+the run wrote a full state. Up to that step nothing in the run depended on
+its total length, so this state is a *branch point*: a decay of any length
+can be started from it without repeating the 5,100 steps before
+(:numref:`subsec_scheduler-branching`). The run kept two earlier branch
+points as well, at steps 1,275 and 2,550. They will give us shorter
+finished runs at the cost of their decays alone.
+
+Is the decay necessary, though? It removes the noise that the last updates
+at a high learning rate leave in the weights, and there is a more direct
+way to do that: average the weights of several checkpoints of the stable
+phase (:numref:`subsec_practice-weight-averaging`). Let us compare the two.
 
 ```{.python .input #reference-model-averaging}
 %%tab pytorch
@@ -709,7 +1143,19 @@ print(f'average of four stable checkpoints: {loss["average"]:.3f} '
       f'(s5100: {loss[5100]:.3f}; s6000 after decay: {loss[6000]:.3f})')
 ```
 
-<!-- Placeholder (prose): selection bias: choose the best of the eleven checkpoints on one half of the items, re-score it on the other half, 200 random halvings. -->
+Averaging four checkpoints of the stable phase lowers the loss from 3.14 to
+3.08 without a single further step. The decay reaches 3.03. (These losses
+are computed on one million validation tokens, half as many as in the table
+above, and differ from it in the third digit.) Averaging thus recovers
+about half of what the decay gives. It is a good way to evaluate a run that
+is still in its stable phase, and no replacement for finishing it.
+
+A last warning concerns the choice of a checkpoint. If we pick the best of
+eleven checkpoints by its score on the suite and then report that score, we
+report the maximum of eleven noisy numbers, which is biased upward. To
+measure the bias we split the items into two random halves, choose the best
+checkpoint on one half and score it on the other, and repeat this 200
+times.
 
 ```{.python .input #reference-model-selection-bias}
 %%tab pytorch
@@ -729,9 +1175,25 @@ print(f'best-of-11 on half the items: {chosen.mean():+.1f} points; on the '
       f'± {(chosen - held).std():.1f} points)')
 ```
 
-### The Ladder
+The bias is 0.1 points with a spread of 0.3: none that we can measure. The
+table of scores shows why. The checkpoints improve steadily, the best one
+is almost always the last, and choosing it is hardly a choice. Selection
+bias needs candidates that are nearly tied. It will appear on the day we
+compare eleven runs that differ in a hyperparameter of little effect, and
+that is the day to hold out items.
 
-<!-- Placeholder (prose): three smaller sizes on the same depth-width recipe, each at 20N with decays branched from its plateau to finish 10N and 5N (restate subsec_scheduler-branching), scored at their finished and plateau points; 21.6 fits them. -->
+### The Ladder
+:label:`subsec_lm_ref_ladder`
+
+One run gives one point: a model of one size, trained on one number of
+tokens, with one final loss. To say how the loss depends on size and on
+data we need more points, and branch points make them affordable. The
+*ladder* consists of three smaller models trained with the same recipe, of
+25, 54 and 88 million parameters. Each is trained on about 20 tokens per
+parameter, and two decays branched from its stable phase finish it at about
+10 and 5 tokens per parameter as well. The two early branch points of the
+reference run do the same for the reference model. This gives twelve
+finished points from four runs and eight short decays.
 
 ```{.python .input #reference-model-ladder}
 %%tab pytorch
@@ -741,7 +1203,14 @@ pts = d2l.ladder_evals(ladder, log, tasks=SUITE)
 d2l.plot_ladder_runs(ladder, log)
 ```
 
-<!-- Placeholder (prose): the finished points as a table: validation loss at about 5, 10 and 20 tokens per parameter (r2's points are 5.7N, 11.4N and 22.7N). -->
+The lines are the validation losses of the four runs against the tokens
+read, and the dots are the branched endings. Two things can be read before
+any number. At equal tokens a larger model is not always ahead. Early on,
+the reference model is behind all three smaller ones (its warmup alone
+lasts 157 million tokens), and it is ahead of them only from roughly 600
+million tokens on. And every line ends with a bend downward, the decay. A
+loss taken from the stable phase must therefore never be compared with the
+loss of a finished run.
 
 ```{.python .input #reference-model-ladder-table}
 %%tab pytorch
@@ -753,11 +1222,63 @@ for size, g in done.sort_values(['P', 'tokens']).groupby('size', sort=False):
                                                g['tokens_per_param'])))
 ```
 
+Read the table along a row and down a column. Along a row, doubling the
+tokens lowers the loss by 0.15 to 0.6 nats. Down a column, each step in
+size lowers it by at least 0.13 nats, which is ten times the seed spread.
+The twelve points are ordered by size and by budget beyond doubt. (The
+points of the reference model lie at slightly more tokens per parameter
+than those of the others, as the table states.) Its last entry, 3.015, is
+the final checkpoint on the full validation set; the run's own log
+evaluates two million tokens of that set and reads 3.03. What the twelve
+points say about the best way to divide a budget between parameters and
+tokens is a question for a fit, and it has to wait.
+
 ## Instabilities
+:label:`subsec_lm_ref_instabilities`
+
+The reference run gave us nothing to diagnose. Runs at other settings do
+fail, and the most common failure of a transformer at a high learning rate
+begins in one place, the scores of attention. We first show on paper why
+these scores can grow, then list the remedies, and then make runs fail on
+purpose.
 
 ### The Logit Bound and the Conservation Law
 
-<!-- Placeholder (prose): the derivation. |s_ij| <= g^2 d sigma_max(W_Q) sigma_max(W_K) / sqrt(d_h); gradient flow conserves W_Q^T W_Q - W_K^T W_K, and dM/dt = -G W_K W_K^T - W_Q W_Q^T G is a positive feedback through the Gram matrices, so the largest logit grows for thousands of steps before the loss shows it. QK-norm gives |s| <= sqrt(d_h) ||g_q||_inf ||g_k||_inf. The smallest case below: width 256, ||W_Q||_2 ||W_K||_2 = 4 x 5 = 20, sqrt(d_h) = 8, bound 640. -->
+An *attention logit* is a score that enters the softmax of attention. For a
+query at position $i$ and a key at position $j$ of one head it is
+
+$$
+s_{ij} = \frac{\mathbf{x}_i \mathbf{W}_Q \mathbf{W}_K^\top \mathbf{x}_j^\top}{\sqrt{d_h}},
+$$
+
+where the row vectors $\mathbf{x}_i$ and $\mathbf{x}_j$ are the normalized
+inputs of the block and $\mathbf{W}_Q, \mathbf{W}_K \in \mathbb{R}^{d \times d_h}$
+project them to the head. (Rotary positions rotate queries and keys and
+change no length, so we leave them out.) How large can $s_{ij}$ become?
+RMSNorm gives every input a length of at most $g\sqrt{d}$, where $g$ is the
+largest entry of its gain. A matrix stretches a vector by at most its
+largest singular value, the spectral norm $\|\mathbf{W}\|_2$. The
+Cauchy–Schwarz inequality then gives
+
+$$
+|s_{ij}| \le \frac{g^2 d\, \|\mathbf{W}_Q\|_2\, \|\mathbf{W}_K\|_2}{\sqrt{d_h}}.
+$$
+:eqlabel:`eq_lm_ref_logit_bound`
+
+Nothing in the architecture limits an attention logit, then, except the
+size of two weight matrices, and the limit grows with their product. For a
+width of 256, a head of width 64, unit gains and spectral norms of 4 and 5,
+the bound is $256 \cdot 20 / 8 = 640$. A softmax turns a difference of 640
+between two logits into a ratio of $e^{640}$ between two weights. Long
+before that, the head attends to a single key.
+
+QK-norm (:numref:`subsec_qk-norm`) removes the dependence on the weights.
+It normalizes every query and every key to unit RMS and multiplies them by
+learned gains $\mathbf{g}_q$ and $\mathbf{g}_k$, so that
+$|s_{ij}| \le \sqrt{d_h}\,\|\mathbf{g}_q\|_\infty \|\mathbf{g}_k\|_\infty$
+however large the projections become. The cell samples $10^5$ pairs of
+random inputs for both cases. For QK-norm it also multiplies the inputs by
+1,000.
 
 ```{.python .input #reference-model-logit-bound}
 %%tab pytorch
@@ -786,7 +1307,56 @@ print(f'with QK-norm, inputs scaled by 1e3: largest |s| '
       f'{score_n.abs().max():.1f} (bound √d_h‖g_q‖∞‖g_k‖∞ = {bound_n:.1f})')
 ```
 
-<!-- Placeholder (prose): the conservation law on a small bilinear model trained by gradient descent: the difference of the Gram matrices stays put while each Gram matrix moves. -->
+Both bounds hold, and neither is close. Random inputs reach 42 where 640 is
+allowed. The bound is attained only when a query lies along the direction
+that $\mathbf{W}_Q$ stretches most, a key along the corresponding direction
+of $\mathbf{W}_K$, and the two projections are parallel. Random vectors do
+none of this. Training can do all of it, and it is rewarded for doing so
+whenever a head gains from attending sharply. The bound says what the
+weights permit. Why should the weights grow?
+
+Consider the smallest case: one query weight $a$ and one key weight $b$,
+so that the logit for unit inputs is $s = ab$. Let
+$G = \partial\ell/\partial s$ be the derivative of the loss with respect to
+the logit.
+Gradient descent with a very small step, called *gradient flow*, changes
+the two weights at the rates $\dot a = -Gb$ and $\dot b = -Ga$, where a dot
+denotes the rate of change. The squares $a^2$ and $b^2$ then both change at
+the rate $-2Gab$, so their difference $a^2 - b^2$ never changes: the two
+weights can only grow together. The logit itself changes at the rate
+
+$$
+\dot s = \dot a\, b + a\, \dot b = -G\,(a^2 + b^2), \qquad a^2 + b^2 \ge 2|s|.
+$$
+
+As long as the loss asks for a larger logit, the logit grows at a rate at
+least proportional to its own size. The larger it already is, the faster
+the same gradient moves it. This is a positive feedback, and it is built
+into every product of two trained matrices.
+
+For matrices the same computation goes through with transposes. Write
+$\mathbf{M} = \mathbf{W}_Q\mathbf{W}_K^\top$ for the product on which the
+logits depend and $\mathbf{G} = \partial\ell/\partial\mathbf{M}$. Then
+$\dot{\mathbf{W}}_Q = -\mathbf{G}\mathbf{W}_K$ and
+$\dot{\mathbf{W}}_K = -\mathbf{G}^\top\mathbf{W}_Q$, and
+
+$$
+\mathbf{W}_Q^\top\mathbf{W}_Q - \mathbf{W}_K^\top\mathbf{W}_K = \textrm{const},
+\qquad
+\dot{\mathbf{M}} = -\mathbf{G}\,\mathbf{W}_K\mathbf{W}_K^\top - \mathbf{W}_Q\mathbf{W}_Q^\top\,\mathbf{G}.
+$$
+:eqlabel:`eq_lm_ref_conservation`
+
+The first equation is a conservation law: whatever training does to the
+size of the query projection, it does to the key projection too. The second
+is the feedback: the product moves at a rate set by
+$\mathbf{W}_Q\mathbf{W}_Q^\top$ and $\mathbf{W}_K\mathbf{W}_K^\top$, which
+grow as the product grows. The derivation assumes plain gradient descent
+with a small step and no weight decay. AdamW changes the speed of the
+process, and its decay pulls both matrices back, but the structure remains:
+the logit is a product of two matrices that grow together. The cell checks
+the conservation law on a small bilinear model, trained by gradient descent
+for 20,000 steps.
 
 ```{.python .input #reference-model-conservation}
 %%tab pytorch
@@ -805,9 +1375,46 @@ print(f'relative drift of W_Qᵀ W_Q − W_Kᵀ W_K: {drift:.1e} (W_Qᵀ W_Q '
       f'itself moved {moved_q:.0%})')
 ```
 
-### Monitors and Cures
+The matrix $\mathbf{W}_Q^\top\mathbf{W}_Q$ changes by 68% during training.
+Its difference with $\mathbf{W}_K^\top\mathbf{W}_K$ changes by one part in
+a thousand, the error of taking finite steps.
 
-<!-- Placeholder (prose): the cures, each with its one difference: QK-norm bounds the logit by construction, QK-clip rescales the product after the fact (restate sec_muon), softcapping bounds it by a tanh and stops the gradient that would shrink it, z-loss penalizes (log Z)^2 (restate subsec_practice-nan in one sentence with its citation; claim 26 takes its fallback: the fix-pass z-loss pilot did not meet its pre-registered rule, so the page has no z-loss measurement and states no size of the pull on log Z at this scale), rewind-and-skip removes a bad batch. The monitor reads explicit scores (the fused kernel returns none) on a one-sequence probe per rank; Kimi K2 uses the batch maximum. -->
+### Monitors and Remedies
+
+Two columns of the log watch this process, and `attn_logit_stats` computes
+both. The largest attention logit of a block is the cause. The *attention
+entropy* is the effect. The entropy of one query's attention weights is
+$\ln n$ when the query attends evenly to $n$ keys and zero when it attends
+to one, and we log its mean over the queries and heads of a block. A mean
+near zero says that the heads of the block have locked on to single keys.
+We say that a run has *collapsed* when the mean entropy of some block falls
+below 0.1 nats, a threshold fixed before any of the runs below.
+
+Four remedies are in use, and each changes one thing.
+
+- *QK-norm* bounds the logit by construction, as above. It is part of the
+  architecture and has to be chosen before training.
+- *QK-clip* leaves the architecture alone and repairs the weights. After an
+  optimizer step, every head whose largest logit $S$ exceeds a threshold
+  $\tau$ has its query and key projections multiplied by $\sqrt{\tau/S}$
+  each. This multiplies the logits of the head by $\tau/S$ and returns the
+  largest to $\tau$. Kimi K2, a model with a trillion parameters, was
+  trained in this way with $\tau = 100$, taking $S$ over the whole batch,
+  and its authors report a loss curve without spikes
+  :cite:`Kimi.Team.2025`.
+- *Softcap* replaces every logit $s$ by $c\tanh(s/c)$, so that the softmax
+  never sees more than $c$. The weights remain free to grow.
+- *z-loss* acts on the output softmax and not on attention: it penalizes
+  $(\ln Z)^2$ and stops a drift of the output logits. We keep it at
+  $10^{-4}$ in every run and do not measure its effect here; an exercise
+  does.
+
+When a run has failed in spite of all this, practitioners *rewind*: they
+return to a state from before the failure and skip the batches that
+preceded it (:numref:`subsec_practice-spikes`). We come to bad batches at
+the end of the section. The next cell also holds two helpers for later, a
+function that manufactures a bad batch and a summary of a learning-rate
+grid that we define when we use it.
 
 ```{.python .input #reference-model-instability}
 %%tab pytorch
@@ -875,6 +1482,9 @@ def lr_sensitivity(final_losses, l0):
     return float((x - x.min()).mean())
 ```
 
+A first check concerns softcap with $c = 50$: its values, and its derivative
+far beyond the cap.
+
 ```{.python .input #reference-model-softcap-check}
 %%tab pytorch
 logit = torch.linspace(-200, 200, 4001, requires_grad=True)
@@ -886,7 +1496,13 @@ print(f'softcap(s, 50): max |s| = {capped.abs().max():.2f} over s ∈ [−200, '
       f'200]; gradient at s = 200: {at_200:.1e}')
 ```
 
-<!-- Placeholder (prose): QK-clip after an optimizer step, per head (Kimi K2), a local copy until sec_muon exports it; why it does nothing under QK-norm (the normalized query and key absorb any rescaling). -->
+The cap holds, and it has a side effect. At a raw logit of 200 the
+derivative of the cap is about one thousandth, so a logit far beyond the
+cap receives almost no gradient, and nothing that the loss does can pull it
+back. Softcap hides a large logit from the softmax. It does not shrink it.
+
+QK-clip is a few lines. With grouped-query attention one key head serves
+several query heads, and it is scaled by the largest logit of its group.
 
 ```{.python .input #reference-model-qk-clip}
 %%tab pytorch
@@ -918,7 +1534,10 @@ def qk_clip_(model, stats, tau, alpha=0.5):
     return factors
 ```
 
-<!-- Placeholder (prose): the contract on a one-block toy (with two blocks, clipping the first changes the inputs of the second): clipped heads return to tau, a second clip only rounds, heads below tau are untouched, QK-norm makes it a no-op. -->
+The next cell checks the function on a toy model with one block. (With two
+blocks, clipping the first would change the inputs of the second.) After a
+clip, the largest logit of every clipped head should equal $\tau$, and
+heads below $\tau$ should be untouched.
 
 ```{.python .input #reference-model-qk-clip-check}
 %%tab pytorch
@@ -960,9 +1579,41 @@ print(f'second clip: weights move by at most {rounding:.0e} (rounding)')
 print(f'under QK-norm: no layer clipped, {len(caught)} warning')
 ```
 
+A second clip changes nothing beyond rounding, as it should. And under
+QK-norm the function declines to act, with a warning. The normalization
+divides out any factor that a clip multiplies in, so the two remedies do
+not combine, and one has to choose.
+
 ### The Stable Learning-Rate Range
 
-<!-- Placeholder (prose): the T1 grid on the full t1 schedule (1,526 steps, warmup 76, constant to step 1,297, linear decay over the last 229; only the peak rate changes, six rates, two seeds), clipping off because it hides the growth that precedes a spike, z-loss and weight decay as in t1; tau fixed beforehand by the rule below. Six arms: the baseline, QK-norm, QK-clip, softcap (c = 50, through the math backend), and two baselines with the production recipe's fixes, gradient clipping at 1.0 and a longer warmup (20% of the run, 305 steps, about four times the presets' 76). The two seeds differ in initialization and data order; every variant at a seed sees the same batches, so the variants are paired. Statistics every 10 steps: the largest attention logit and the mean attention entropy per layer; the final validation loss on 2^20 tokens; the zero-layer reference (t1 with no blocks: embedding, final norm, tied head) at 1e-3 is Wortsman et al.'s line a model with attention must beat. Wortsman et al.'s divergence is a final loss far above the best (counted at ln V in the sensitivity), not a NaN: the collapse is silent. A rate has collapsed when some layer's mean entropy falls below 0.1 nats (pre-registered). -->
+Now we make runs fail. The experiment is a grid on the small preset: six
+peak learning rates, from the preset's own $10^{-3}$ upward by factors of
+two to $3.2 \times 10^{-2}$, two seeds, and six variants of the run. We
+call the variants *arms*, runs of one experiment that differ in a single
+setting.
+
+- `none`, the baseline, has no bound on the attention logit.
+- `qk_norm`, `qk_clip` and `softcap` (with $c = 50$) are the three remedies
+  for attention.
+- `clip` and `warmup` are baselines with what a practitioner would try
+  first, gradient clipping at 1.0 and a warmup four times as long.
+
+All arms except `clip` train without gradient clipping, and every run uses
+the full schedule of the preset, 1,526 steps. The two seeds differ in
+initialization and in the order of the data. All arms of a seed see the
+same batches, so that arms can be compared in pairs. The threshold of
+QK-clip follows a rule fixed beforehand: the largest logit of a healthy run
+between the end of warmup and step 400, rounded up to a multiple of ten.
+This gives $\tau = 30$.
+
+How should a curve of final loss against learning rate be summarized in one
+number? :citet:`Wortsman.Liu.Xiao.ea.2024` propose the *learning-rate
+sensitivity*: the mean over the rates of the grid of the final loss minus
+the best final loss of the arm, where a loss worse than a uniform guess,
+$\ln V$, counts as $\ln V$. A sensitivity of zero means that every rate
+works equally well. As a second point of reference we train a model with
+no blocks at all, an embedding followed by the output layer, which can
+learn which token tends to follow which and nothing more.
 
 ```{.python .input #reference-model-stable-lr}
 %%tab pytorch
@@ -1026,7 +1677,26 @@ print(f'zero-layer reference: {inst.zero_layer:.2f}')
 print(f'τ (t1) = {inst.tau}')
 ```
 
-<!-- Placeholder (prose): read the table: the best rate and the sensitivity per arm; what QK-norm, QK-clip and softcap change, and whether clipping and the longer warmup change the baseline's curve (claims 15, 15b, 15c; the prediction is little), as measured. Softcap's largest logit is the value before the cap: the softmax sees at most 50 while the raw product grows (Kimi K2: it "can still grow excessively before capping"); its entropy is that of the softmax the model computes, over the capped scores. QK-clip's largest logit can sit far above tau: it is read after the optimizer step and before that step's clip, and both the clip and the statistic see one sequence of the batch. QK-norm's largest logit is the measured maximum (its bound sqrt(d_h)·max|g_q|·max|g_k| holds by construction, claim 20). The last column gives the earliest seed's step and how many of the two seeds crossed. -->
+Each row is an arm. Read the sensitivity first. Without a bound on the
+logit it is 1.14 nats: averaged over the grid, the baseline loses more than
+a nat against its own best rate. With QK-norm it is 0.12 and with QK-clip
+0.15. The fourth column says the same for the top rate, where the baseline
+ends 2.9 nats above its best, QK-norm 0.2 and QK-clip 0.3. Softcap lies
+between, at about 1 nat. Now the two baselines with clipping and with the
+long warmup, in the last rows: 1.10 and 0.90. The remedies that every
+recipe contains do not widen the range of usable rates. They act on the
+gradient and on the first steps, and the trouble lies in neither.
+
+The logit column needs care for two arms. For softcap it is the logit
+before the cap. The softmax sees at most 50 while the product behind it
+reaches $10^5$, which is the objection that the authors of Kimi K2 raise
+against softcap. For QK-clip the value 169 lies above $\tau = 30$ because the
+monitor reads the logit after the optimizer step and before the clip of
+that step, and because monitor and clip each see only one sequence. In the
+three arms without a bound the largest logit is of the order of a million,
+and the last column shows how early the growth sets in: at the top rate
+the baseline's logit passes 1,000 by step 50. The next cell follows the
+baseline along the grid.
 
 ```{.python .input #reference-model-stable-lr-edge}
 %%tab pytorch
@@ -1060,7 +1730,41 @@ print(f'{"smallest entropy":>21}' + ''.join(
     for v in VARIANTS))
 ```
 
-<!-- Placeholder (prose): the three panels on one log axis of the rate, both seeds as points and a line through their mean: the final loss with the zero-layer line; the largest logit with tau marked; the smallest per-layer entropy at the end of the peak phase (step 1,290). Panels 2 and 3 are the mechanism: the loss departs where the entropy reaches zero, for the softcap arm as well, whose capped logit never passes 50. Then the collapsed cells: how many end with a finite loss and where they sit against the zero-layer model (claim 15a), and whether the decay brings them back (claim 15d), as measured. -->
+The table compares the baseline with its QK-norm pair, the run with the
+same seed and the same batches. At the preset's own rate the baseline is
+0.03 nats behind in both seeds, a small difference and a resolved one. At
+$2 \times 10^{-3}$ and $4 \times 10^{-3}$ the gap is about 0.1 nats. At
+$8 \times 10^{-3}$ it jumps to between 0.9 and 1.6 nats, and at the two
+highest rates it is 2.3 to 2.8. The usable range of the baseline ends near
+$4 \times 10^{-3}$, four times the preset's rate.
+
+The column `clip − none` corrects an expectation. Gradient clipping does
+lower the loss of the baseline, by about 0.1 nats at every rate from
+$2 \times 10^{-3}$ on. It does not prevent the collapse. The first
+collapsed rate of the clipped arm is one step of the grid later, and from
+there on it fails as the baseline does.
+
+The lines below the table describe the failure. Seven of the twelve
+baseline runs collapsed, and all seven end with a finite loss. There is no
+NaN, and at no step does the loss jump. The model keeps training with
+attention that has stopped attending. Four of the seven end above 6.47,
+the loss of the model without blocks, which was trained once at one rate
+and could only do better if tuned. A model whose attention has collapsed
+can thus be worse than a model without attention. This is the reason to
+log entropies and logits: in its loss curve a collapsed run looks like a
+run that learns slowly. The last two rows name the arms that collapsed at
+some rate, the baseline and its two variants with clipping and long
+warmup, and none of the three arms with a remedy for attention. QK-clip
+comes
+closest, with a smallest entropy of 0.105 nats at the top rate.
+
+The table also obliges us to an admission. QK-norm is ahead of the
+baseline at every rate that we tested, the preset's own included, and the
+released decoder that our model follows uses it. The reference model was
+trained without QK-norm for a reason that belongs to this chapter and not
+to good practice: with QK-norm there would be no instability to study and
+nothing for QK-clip to do. Readers who train a model in order to use it
+should turn QK-norm on.
 
 ```{.python .input #reference-model-stable-lr-plot}
 %%tab pytorch
@@ -1073,9 +1777,28 @@ d2l.plot_lr_grid(arms, {'loss': ('final val loss', inst.zero_layer),
                  VARIANTS, logy=['max_logit'])
 ```
 
-### Who Moves First at T1
+The plot shows the same runs, both seeds as points and a line through
+their mean. Read the panels from right to left. In the third, the smallest
+entropy at the end of the stable phase is zero for the three arms without
+a bound from $8 \times 10^{-3}$ on, and stays near 2 nats for QK-norm at
+every rate. In the second, the largest logit of those three arms climbs by
+four orders of magnitude across the grid, while that of QK-norm stays
+between 15 and 32. In the first, the loss departs where the entropy
+reaches zero. Softcap is the instructive exception. Its raw logit climbs
+with the baseline's, but its entropy stays at about 0.3 nats or above, and
+its loss stays within a nat of its best. Most of the damage of a large
+logit is done through the softmax.
 
-<!-- Placeholder (prose): the baseline (seed 0) at the first collapsed rate against its QK-norm twin (same rate, seed and batches): when the largest logit passes 1,000, when the smallest entropy falls below 0.1 nats, when the gradient norm moves, and when the loss first sits 0.1 nats above the twin's (20-step means; a diverged run's first non-finite step counts, since the run stops there). The gradient-norm detector is paired, like the loss: the log ratio of the baseline's norm to the twin's, its 20-step rolling median against ± 3 MAD of the ratio over the first 200 stable steps after warmup (steps 76-275), searched from step 276 to the end of the run; no trend line, since the pairing removes the schedule. (Cell 16's detector cannot be reused here: from the end of warmup its reference line is the warmup ramp, where the norm falls tenfold, so it fires within 30 steps in every run, collapse or not.) If the baseline departs within those first 200 stable steps, the reference band contains the departure and the detector reads late; say so if the printed steps show it. The statistics are sampled every 10 steps, so a lead under 10 steps is no lead (claim 6b). If no rate collapsed, the cell says so and the claim is dropped. -->
+### Monitors at the Onset of Collapse
+
+We can now return to the question that the reference log could not answer:
+which column of a log shows a collapse first? Take the baseline at the
+lowest rate at which it collapsed, $4 \times 10^{-3}$ with seed 0, and its
+QK-norm pair. The cell records the first step at which each of four alarms
+goes off: the largest logit above 1,000; the smallest entropy below 0.1
+nats; the gradient norm, taken relative to the pair's, leaving the range
+that it had in the 200 steps after warmup; and the loss, averaged over 20
+steps, lying 0.1 nats above the pair's.
 
 ```{.python .input #reference-model-who-moves-first-at-t1}
 %%tab pytorch
@@ -1116,11 +1839,63 @@ else:
                     figsize=(5, 5), legend=dict(loc='lower right', ncol=2))
 ```
 
-<!-- Placeholder (prose): claim 6b as measured (F11 review findings 1-3). The loss crossed first, but the printed control line shows the same loss rule firing at rates whose entropy never fell below 0.1 nats (QK-norm trains faster early at every rate from 2e-3 up), so the loss crossing does not warn of collapse; of the four monitors only the entropy and the logit are specific. The last panel is that rule's series, the 20-step mean of baseline − QK-norm with the 0.1 line. The grad norm cannot be read here: every collapsed cell departs before or inside the detector's reference window (steps 76-275), and the detector searches only from step 276. 4e-3 is a borderline first collapsed rate (seed 0 at 0.068, seed 1 at 0.1002); its paired gap is no larger than at the uncollapsed 2e-3, and 8e-3 is where the loss first fails clearly. -->
+The answer is not the one we hoped for, and it is instructive. The loss
+alarm goes off first, at step 51, and the entropy crosses its threshold
+only 309 steps later. But look at the last line: the same loss alarm also
+goes off at $10^{-3}$ and at $2 \times 10^{-3}$, where nothing collapses.
+It reports that QK-norm trains faster early on, which is true at every
+rate, and it cannot tell a collapse from an ordinary deficit. An alarm that
+rings in every run is no warning. The logit alarm never rings: at this rate
+the largest logit peaks below 500, and a threshold of 1,000 was too high
+for it. The gradient-norm test cannot be applied at all, because its
+reference window, the 200 steps after warmup, already contains the
+collapse.
+
+What remains is the plot. The entropy of the baseline falls to about 0.2
+nats within the first hundred steps and stays there through the stable
+phase, while its QK-norm pair holds about 2 nats. Its largest logit is
+more than ten times that of the pair for most of the run. The gradient
+norms of the two runs are hard to tell apart, and the loss gap opens in
+healthy runs too. So the order in which the monitors move, which we set
+out to measure, is not the useful question at this scale. The useful
+question is which monitor *means* something, and the answer is the
+attention entropy, together with the largest logit if its threshold suits
+the model.
+
+We should add that this rate is a borderline case. The entropy of the
+second seed stopped just above the threshold, and the loss gap is no
+larger here than at $2 \times 10^{-3}$. One step further up the grid the
+loss fails beyond doubt. :numref:`tab_lm_ref_log` collects what each column
+of the log read in the healthy runs of this section and in the failures.
+
+:The columns of the training log, what each read in the healthy runs of this section, and the departure that was produced on purpose.
+:label:`tab_lm_ref_log`
+
+| Column | Healthy run | Departure and its cause |
+|---|---|---|
+| loss at the first step | $\ln V + d\sigma^2/2$, here 10.55 | off by more than 0.1: initialization or loss at fault |
+| gradient norm before clipping | falls during warmup, then flat; above the clipping threshold in 2% of steps, all early | one step at many times its median: a bad batch |
+| update RMS per unit learning rate | a little below 0.229 for every matrix | half of that: $\epsilon$ as large as $\sqrt{\hat v}$ |
+| largest attention logit | a few tens, not growing | growing through the stable phase, hundreds and more: logit growth |
+| smallest attention entropy | about 1.5 nats or more | below 0.1 nats: collapse |
+| validation loss | falls; the decay adds a last 0.1 nats | differences below the seed spread of 0.012 are noise |
+| MFU | constant for a given model and machine | depends on both; no reading across models |
 
 ### The Largest Logit and Model Size
 
-<!-- Placeholder (prose): size transfer (Wortsman et al., Figure 1 and 9): the rate at which logit growth sets in falls as the model grows, so a rate tuned on a small proxy can fail on a larger model; the method is to fit the largest logit at an early step against model size per rate on small shapes and predict a larger one before running it. Here: four shapes at T = 1,024 (t1, the ladder's 10 x 576 and 10 x 768, the reference shape 18 x 768; non-embedding parameters 12.6M, 35.4M, 62.9M, 113.3M), the T1 grid's baseline recipe (clipping off, warmup 76, then a constant rate), 300 steps of 64 x 1,024 tokens, rates 2e-3 to 1.6e-2, two seeds; the statistic is the largest logit at step 300 (Wortsman et al. read theirs at step 2,000 of 100,000, also early). A pilot came first (t1 against 10 x 768 at 4e-3 and 8e-3, both seeds; go only if the larger shape's logit is higher at both rates with both seeds agreeing; pre-registered). The fit is a least-squares line of log logit on log N per rate through the three smaller shapes' six runs; its 95% prediction interval at 113.3M is for the mean of log logit over the two seeds there (t with 4 degrees of freedom); the job stored that prediction before it trained the 113.3M shape, and the cell checks that its own fit equals the stored one. A run whose loss goes non-finite (diverged) gets no fitted line at its rate: leaving it out would drop the largest logits and flatten the slope; in the pilot, a larger shape that diverges where the smaller one does not counts as above it (fixed before the pilot ran). -->
+A learning rate is usually tuned on a small model and then used on a large
+one. Is a rate that is safe for the small model safe for the large one?
+Wortsman et al. found that it is not: without a bound on the logit, the
+rate at which their models diverge falls as the models grow. We can test
+this with the shapes at hand. Four models, from the small preset to the
+shape of the reference model, are trained on windows of 1,024 tokens with
+the recipe of the grid's baseline, for 300 steps at four rates and with two
+seeds. The statistic is the largest logit at step 300. To make the test a
+prediction, a line of log logit against log size is fitted, per rate, to
+the three smaller shapes only. Its prediction for the largest shape, with a
+95% interval, was stored before that shape was trained. Size here means the
+parameters outside the embedding, 12.6 to 113.3 million, since the
+embedding takes no part in attention.
 
 ```{.python .input #reference-model-the-largest-logit-and-model-size-1}
 %%tab pytorch
@@ -1189,11 +1964,30 @@ elif held.any():  # the full transfer ran
     d2l.plot_size_transfer(xfer, fit, held=SHAPES[-1])
 ```
 
-<!-- Placeholder (prose): claim 16b as measured. Go: per rate the slope with its interval (does the largest logit grow with size at every rate, the interval clear of zero?) and whether the 113.3M shape's measured logit (the geometric mean of its two seeds) falls inside the prediction interval ("inside", or "outside (measured x, predicted y)"); four separate 95% intervals, so one "outside" alone is not a failed transfer; "no fit" or "diverged (step k)" rows, if any, are read as divergences, not as misses; the open markers are the held-out runs. No-go: one sentence ("12.6M against 62.9M, a fivefold step, showed no trend at 300 steps", as the cell prints it), Wortsman et al. for the trend over three orders of magnitude, no figure. Cell 26's ten-times arms use another recipe (clip 1.0, T = 4,096, 128 sequences); say so when the two are read together (claim 16). As measured (F17, lm-r2-size-xfer-v1; pilot gate go, prediction stored 13:00 UTC before the first r2 run): every slope's interval clears zero (0.98 ± 0.25, 0.93 ± 0.48, 1.01 ± 0.66, 0.75 ± 0.44), and the 113.3M shape's geometric mean is inside the interval at all four rates (377 in 230-578; 1,380 in 674-4,063; 9,292 in 3,394-40,117; 36,407 in 24,370-127,343), below the point prediction at the three higher rates; at 1.6e-2 the r2 runs (33-40K) sit level with ladder-88m (33-45K), a sign of saturation at the top rate. Intervals are wide (two seeds per shape, 4 dof): "consistent with the fit", not "predicted precisely". -->
+At every rate the slope is positive with an interval clear of zero, and
+three of the four slopes are close to 1. At a fixed learning rate and a
+fixed step, the largest attention logit grows about in proportion to the
+size of the model. The held-out shape, drawn with open markers, agrees
+with the fit as far as two seeds can show: its measured logit lies inside
+the predicted interval at all four rates. The intervals are wide, up to an
+order of magnitude from end to end, and the measured value lies below the
+prediction at the three higher rates, so "consistent with the fit" is all
+that we may say. The practical consequence is firm enough. In a model nine
+times as large, the same rate produces a logit several times as large by
+the same step, and about nine times as large where the slope is 1. A rate
+that leaves the attention of a small model alone
+may not leave that of a large model alone, and the monitor that shows it
+costs one probe every few steps.
 
 ### Ten Times the Learning Rate
 
-<!-- Placeholder (prose): at the reference architecture and recipe (clip 1.0, z-loss), 500 steps at ten times the peak rate, with and without QK-clip at a tau fixed from the reference log's steps 300-500 before the arms ran; the reference run's own first 500 steps are the baseline. Pending T2 (C1d): campaign marker for lm-r2-inst-t2-v1. -->
+Does the reference model itself fail at a high rate? The last experiment
+at full size trains it for 500 steps at $6 \times 10^{-3}$, ten times its
+rate, with the reference recipe otherwise unchanged, gradient clipping
+included. One arm runs as it is and one with QK-clip, whose threshold
+$\tau = 50$ comes from the same rule as before, applied to steps 300 to 500
+of the reference log. The first 500 steps of the reference run are the
+baseline. This is the run that the opening of the section looked at.
 
 ```{.python .input #reference-model-ten-x}
 %%tab pytorch
@@ -1217,9 +2011,71 @@ for _, r in t2.table.iterrows():
           f'{r["max_logit"]:13.0f} {first:>21}')
 ```
 
-### One Bad Batch Under Adam
+The run does not fail. At ten times the learning rate the largest logit
+grows about tenfold, to about 400 (the row labelled "no cure"), and the
+loss shows none of it. On the contrary, both runs at the high rate are
+*ahead* of the baseline at step 500, at 3.97 and 3.95 against 4.18, as one
+expects of a higher rate early in training. QK-clip holds the logit between
+50 and 70 at a loss within 0.02 nats of the unclipped arm, so it removes
+the growth at no cost that we can see.
 
-<!-- Placeholder (prose): one bad batch under Adam, paired. After one gradient far larger than its history, Adam's first step has size about lr(1 - beta1)/sqrt(1 - beta2) per coordinate (0.45 lr at beta2 = 0.95, 3.2 lr at 0.999 for a fully warmed second moment; at the experiment's bad step 300 the bias correction sqrt(1 - 0.999^300) = 0.51 makes it about 1.6 lr at 0.999, and about 0.45 lr at 0.95; quote 1.6 lr for the experiment; stated arithmetic, claim 22), and the kick decays like (beta1/sqrt(beta2))^k: second-moment underestimation in its simplest form, the reason for beta2 = 0.95 and PaLM's 1 - k^-0.8. Setup: t1 at 1e-3 with clipping off, one run per beta2 keeps full states (steps 76, the end of warmup, and 250); the late state is the t1 run's own at step 1,297 (it trained with clipping at 1.0; the arms run clipping off from there, at the same constant rate). Every arm replays 150 steps from a state with the bad batch at its step, against the skip replay from the same state, which takes the ordinary batch at that step, so both see identical data before and after (skipping the step in the stream, as PaLM does, would shift every later batch). The bad batch is built from step 300's data at every state (the same n-gram, period 7, in the same rows): `random` replaces all 64 sequences, `n-gram ×k` k of them, the shape OLMo 2 found in its spiking batches. The early and late states see it 4 steps after their state (steps 80 and 1,301), the mid state at 300, 50 steps after its own. Every replay starts at or after the end of warmup (the library refuses an earlier state) and runs at the same constant rate 1e-3, so the three states differ only in the model. Clip twins clip at 1.0 from the state on and pair against a skip replay that clips too. Statistic: the excess loss over the skip replay on the 100 steps after the bad batch, its peak, the steps until it stays below twice the floor (within the 100-step window: the offset of the last step at or above it; >100 = not back by the window's end), its sum; the pre-clip norm at the bad step over the skip replay's median norm. The replay floor (claim 23: the largest loss difference between replays of one state without a bad batch, i.e. a second skip replay over its window and every arm against its skip replay before its bad step; one floor for all rows) sets every comparison on Ada: replays are not bit-exact, and the smokes showed single pairs drifting from 3e-5 to 3e-3, so one pair alone would understate it. Read claims 22, 24 (clip ratio against min(1, 1/norm), within a factor of 2, from the table's peak columns and the stored norm; only for rows whose pre-clip norm exceeds 1 and whose no-clip peak is well above twice the floor, the others "no difference beyond twice the floor"; Adam normalizes the clipped gradient, so the peak may shrink far less than 1/norm: report the measured cut, do not widen the tolerance), 24b (beta2), 24c (k) and 24d (state) as measured. -->
+We should say plainly what this experiment does not show. Five hundred
+steps are not a run, and we do not know what the unclipped model would
+have done in the 5,500 steps that remain. The evidence that logit growth
+ends in collapse is the grid on the small preset. The runs at full size
+add three things: the reference recipe has margin, a logit can grow
+tenfold under a loss curve that looks better than the baseline's, and
+QK-clip stops the growth.
+
+### One Bad Batch under Adam
+
+The second way for a run to go wrong has nothing to do with attention.
+Somewhere in three billion tokens there is a batch unlike the others, and
+its gradient is many times larger than any gradient before it. What does
+Adam do with it?
+
+Let us compute the step. Suppose that the gradient of a coordinate jumps to
+a value far above its history. The running mean of the gradient takes up
+the fraction $1 - \beta_1$ of the new value, the running mean of the square
+takes up the fraction $1 - \beta_2$ of its square, and the history is
+negligible in both. The update is the ratio of the first to the root of
+the second,
+
+$$
+\frac{1-\beta_1}{\sqrt{1-\beta_2}} \textrm{ learning rates},
+$$
+
+which is 0.45 for $\beta_2 = 0.95$ and 3.2 for $\beta_2 = 0.999$. (At step
+300, where the bias correction of the second moment is still at work, the
+latter is 1.6.) The size of the bad gradient has cancelled. Every
+coordinate moves by a fixed multiple of the learning rate in the direction
+that the bad batch dictates. Compare this with an ordinary step, 0.23
+learning rates in a direction that is mostly noise. Here is the simplest
+reason why language models are trained with $\beta_2 = 0.95$ and not with
+Adam's default of 0.999: with a short memory for the squared gradient, the
+denominator catches up with a sudden gradient within the same step.
+
+The experiment replays history. From a saved state of the small preset we
+continue training twice for 150 steps: once with a bad batch substituted at
+one step, and once with the ordinary batch in its place, the *skip replay*.
+Both replays see identical data before and after that step, so the
+difference of their losses, the *excess loss*, is the effect of the one
+batch. There are two kinds of bad batch. `random` fills all 64 sequences
+with uniformly random tokens. `n-gram ×k` replaces $k$ of the 64 sequences
+by one phrase of seven tokens repeated to the end of the window, the kind
+of text that OLMo 2 found in batches that preceded its spikes
+:cite:`OLMo.2025`. The arms vary $\beta_2$, the number $k$ of bad
+sequences, and the state from which the replay starts: step 76 (the end of
+warmup), step 250, and step 1,297 (the end of the stable phase). Six arms
+have a second version with gradient clipping at 1.0 from the saved state
+on. Otherwise the replays run without clipping, at a constant rate of
+$10^{-3}$.
+
+Two limits should be stated before the results. Replays are not exact to
+the bit on this GPU. Two replays of one state with the same batches differ
+by up to 0.0025 nats, the *replay floor*, and an excess below about twice
+that value means nothing. And every row is a single replay, so we read
+directions and round sizes.
 
 ```{.python .input #reference-model-spike}
 %%tab pytorch
@@ -1262,13 +2118,84 @@ if len(spike.table):  # nothing but the label while the result is pending
           f'{spike.floor:.1e}')
 ```
 
-<!-- Placeholder (prose): claims 22-24d as measured (F17, lm-r2-spike-v2, one replay per arm; floor 2.5e-3). Claim 22: the peak excess passes 10× the floor for `random` at both beta2 (about 220× and 800×), n-gram ×8 at state 250 (about 13× at 0.95, 23× at 0.999) and ×64 (about 44×); it does not for n-gram ×1 (under 2×, never above twice the floor), the early ×8 (about 9×) and the late ×8 (about 4×). Only the late ×8 row is back below twice the floor within the window (23 steps); every other row with a real excess is still above it after 100 steps, so "decays over a measured number of steps" becomes "has not recovered within 100 steps" for those rows. Claim 24 (clip ratio within a factor of 2 of min(1, 1/norm), rows with norm > 1 and a peak well above twice the floor): holds at beta2 0.999 (random 0.04 against 0.04 predicted; n-gram ×8 0.57 against 0.55), fails at 0.95 (random 0.25 against 0.07; n-gram ×64 0.60 against 0.06; n-gram ×8 1.17 against 0.46, i.e. no cut beyond about 2× the floor: peaks 0.038 clipped and 0.032 unclipped differ by about what the ×1 pair differs, 0.003, without any clip at its bad step): a likely reading for the writer to check: at beta2 0.95 one step puts 5% of the bad gradient's square into v (0.1% at 0.999), so the update is nearly independent of the gradient's scale and the clip changes little (the spec's note on claim 24). The pre-clip norm shows the bad batch for random, ×64 and the ×8 rows at states 250 and 1,297: 2.9× to 37× the norm of the ordinary batch at the same step (the skip replay's); it does not for n-gram ×1 (1.1×; 1.36× the median, inside the skip replay's own range of up to 1.5× the median) or the early ×8 (1.0×: the ordinary step-80 batch was itself a gradient event at 5.6× the median, so the table's norm ÷ median 5.7 for that row is that event, not the bad batch). Claim 24b, one replay per beta2 from two different 250-step state runs (different models, not a paired difference): random 2.0 against 0.56; n-gram ×8 0.059 against 0.032. The floor measures replay nondeterminism without a bad batch, not this spread, so it is not the yardstick here: in the F14 smokes (10-step window) the 0.999 ×8 arm peaked at 0.082, 0.072, 3.3 and 0.076 across four replays. The direction is clear for random and agrees with those smokes for ×8; say it is one replay per beta2. Claim 24c: monotone in k (peaks 0.0045, 0.032, 0.11; sums 0.07, 1.2, 4.1). Claim 24d: the mid state hurt most (peaks early 0.023, mid 0.032, late 0.011; sums 0.37, 1.2, 0.28), no presumed direction; one replay per state from three states (the floor does not bound this spread either), and the early row's excess comes with an ordinary step-80 batch that is itself a gradient event (above). -->
+A cell with two numbers reads "without clipping / with clipping". The
+column `norm÷med` is the gradient norm of the bad batch over the median
+norm of the skip replay, and `steps < 2×floor` counts the steps until the
+excess stays below twice the floor, where `>100` means that it did not
+within the window. Take the numbers without clipping first.
 
-<!-- Placeholder (prose): tab_lm_inst_diagnosis, three causes, each row with the measured example of the table above that matches it or "none produced": bad data (a bad batch that hurts from every state: the rows whose excess exceeds the floor at all three states), unstable state (the same batch hurting from one state and not another: compare the n-gram ×8 rows at steps 76, 250 and 1,297), numerics (a difference the same-state replay shows without any bad batch: the floor itself). As measured (F17): the n-gram ×8 batch exceeds twice the floor from all three states (bad data); its size and persistence differ by state (mid 13×, early 9×, late 4× the floor; only the late one recovers within 100 steps: unstable state); the floor is 2.5e-3 (numerics). A caution for the early row: its bad step 80 coincides with an ordinary batch that is itself a gradient event (the skip replay's norm 5.6× the median, its loss about 0.15 nats above step 78's at steps 79 and 80), and the bad batch's pre-clip norm is no larger (1.0× the ordinary batch's), so that row's excess is measured on a state already in a gradient event: say so rather than read it as the bad batch's size alone. -->
+A batch of noise is expensive, and more so under a long memory. The random
+batch costs about 0.6 nats at its peak with $\beta_2 = 0.95$ and about 2
+nats with 0.999, where the first step is three and a half times as large.
+In neither case has the loss returned to that of the skip replay after 100
+steps. The plot shows the excess falling quickly at first and then
+levelling off far above the floor: a model does not forget one bad step in
+a hundred good ones. (The two values of $\beta_2$ come from two different
+training runs, so this compares two models and is not a paired difference.
+Its direction agrees with the computation.)
 
-### OLMo 2's Repeated N-gram Rule
+Repeated n-grams cost more the more sequences carry them. One sequence of
+64 cannot be detected: its peak, 0.005 nats, is below twice the floor.
+Eight sequences give a peak of 0.03 and sixty-four a peak of 0.11, and the
+summed excess grows in the same order. A single degenerate document in a
+batch is harmless. A batch full of them is not.
 
-<!-- Placeholder (prose): OLMo 2's data-side cure: drop documents with 32 or more consecutive repeats of an n-gram of 1 to 13 tokens, the shape of its spiking batches. Applied here to the training windows of the 100M-token t1 set on the CPU (claim 24e: a count, 0 would be a result too); the windows are the training sequences, not OLMo 2's documents. As measured: 6 of 97,656 windows (0.006%); the example is a one-token bullet repeated 162 times, list formatting rather than a degenerate document. -->
+The state matters as well. The same batch of eight sequences has its
+largest effect on the state at step 250, a smaller one at step 76 and the
+smallest at the end of the stable phase, which is also the only row in
+which the run recovers within the window, after 23 steps. The early row
+should be read with reserve, since the ordinary batch at its step happened
+to be a gradient event of its own.
+
+Now the numbers with clipping. Clipping reduced the summed excess in every
+row that had a real excess, by a factor of two to six at
+$\beta_2 = 0.95$ and by a factor of about sixty for the random batch at
+0.999. For the peak there is a natural prediction: clipping a gradient of
+norm $n > 1$ to norm 1 should cut the damage by the factor $n$. At
+$\beta_2 = 0.999$ this is what happens. The peak of the random batch falls
+26-fold and that of the n-gram batch 1.8-fold, each close to the factor by
+which its gradient was scaled down. At $\beta_2 = 0.95$ it is not what
+happens. The peak of the random batch falls fourfold where its norm
+predicts fourteenfold, and the peak of the batch with eight bad sequences
+does not fall at all.
+
+A likely reason is the computation above. With
+$\beta_2 = 0.95$ a single step puts 5% of the squared bad gradient into the
+second moment, which is enough for the denominator to follow the scale of
+the gradient. The update then hardly depends on that scale, and scaling
+the gradient down changes little. With 0.999 the fraction is 0.1%, the
+denominator lags, and the update is proportional to the gradient that
+clipping shrinks. We offer this as a reading of two or three rows per
+setting; the experiment was not designed to test it.
+
+In every case the gradient norm before clipping, which is the one the loop
+logs, shows the batch: more than 30 times the median for the random batch
+and for sixty-four bad sequences, about 5 times for eight, and nothing
+unusual for one. :numref:`tab_lm_inst_diagnosis` turns these replays into a
+procedure. When a loss departs from what it should read, replay the steps
+from a saved state. A departure that follows one batch from every state is
+bad data, and the batch is skipped. A departure that depends on the state
+is a matter of the model, and the remedies of this section apply. And a
+difference that appears between two replays of the same batches is the
+arithmetic of the machine, which sets the floor for everything else.
+
+:Three causes of a loss that departs from its replay, how replays tell them apart, and the example measured in this section.
+:label:`tab_lm_inst_diagnosis`
+
+| Cause | Signature in replays | Measured here |
+|---|---|---|
+| bad data | the same batch raises the loss from every state | eight repeated-n-gram sequences: an excess above twice the floor from steps 76, 250 and 1,297 |
+| unstable state | the same batch does more harm from one state than from another | the same batch: peaks of about 9, 13 and 4 times the floor; recovery within 100 steps only from the last state |
+| numerics | two replays of one state with the same batches differ | up to 0.0025 nats on this GPU |
+
+### The Repeated N-gram Filter
+
+If bad batches are bad data, the cheapest remedy is to remove the data.
+OLMo 2 drops every document that contains 32 or more consecutive
+repetitions of an n-gram of 1 to 13 tokens, and reports fewer spikes as a
+result, though not none :cite:`OLMo.2025`. How many of our training windows
+would such a rule flag? We apply it to the windows of 1,024 tokens of the
+small preset's training set.
 
 ```{.python .input #reference-model-olmo-2-s-repeated-n-gram-rule}
 %%tab pytorch
@@ -1281,14 +2208,570 @@ if k:
           f'{r["repeats"]} times: {r["text"]}')
 ```
 
-## Optimizers as a Stated Fact
+Six windows in a hundred thousand, and the example is a row of bullets,
+which is formatting and not a degenerate document. The corpus that
+:numref:`chap_lm_data` prepared leaves the rule next to nothing to find,
+and a count this small is a result too: this training set is clean of the
+failure.
 
-<!-- Placeholder (prose): no optimizer race here. Against a tuned AdamW, matrix optimizers (Muon, Soap, Kron) gain at most about 1.4x at small scale and about 1.1x at larger scale, and the gain shrinks with scale under standard weight decay (Fantastic Pretraining Optimizers I and II); the production Muon recipe (Muon is Scalable). The Muon variant of the t1 preset is an exercise. -->
+One setting was never varied in all these runs, the healthy and the
+collapsed alike: every matrix product was computed in sixteen-bit floating
+point. The GPUs that trained them also multiply in eight bits, and newer
+ones in four. Whether a run survives that arithmetic, and what it gains, is
+the next question.
 
 ## Summary
 
-<!-- Placeholder (prose): 3-6 sentences; hand-off: how to size a model that will be served (sec_lm_budgets). -->
+A pretraining run is read through its log, and most columns of a log have
+a value that can be computed before the run starts: the parameter count,
+the FLOPs per token and with them the MFU, the loss at initialization, the
+size of an AdamW update when the gradient is noise. Our reference run, a
+decoder with 138M parameters trained on 3.15B tokens, matched each
+prediction and did nothing else of note. The seed spread of a small preset
+was the yardstick against which its checkpoints, weight averaging and the
+decay were read. Runs fail when they are pushed. Without a bound on the
+attention logit the usable range of learning rates is narrow, the collapse
+beyond it is silent in the loss, and the columns that show it are the
+attention entropy and the largest logit. QK-norm and QK-clip remove the
+failure where gradient clipping and a longer warmup do not, and since the
+largest logit grows with model size, a rate tuned on a small model has
+less margin on a large one. A single bad batch is a separate failure,
+against which a short memory for the squared gradient, clipping and clean
+data help. The twelve finished runs of the ladder have not been used yet:
+:numref:`sec_lm_budgets` fits them to ask how a budget should be divided
+between parameters and tokens.
 
 ## Exercises
 
-<!-- Placeholder (prose): 6-8 exercises per the spec (derive the bound under QK-clip and the Gram change one clip makes; Vd once vs 6Vd; the WSD integral fraction delta/(2 - delta); update ratios on the t1 run; a t1 learning-rate sweep; four ways to finish the t1 run from its step-1,297 state; the Muon variant against the stated bound; and, as claim 26's fallback, z-loss over a 10× longer t1 run at 8e-3 with QK-norm, 1e-4 against none: does mean log Z drift apart, about 2 h on one card). -->
+1. **The embedding in two counts.** The tied embedding enters
+   :eqref:`eq_lm_ref_params` as $Vd$ parameters and
+   :eqref:`eq_lm_ref_flops` as $6Vd$ FLOPs per token.
+    1. Explain why the input lookup costs no FLOPs while the output layer
+       costs $2Vd$ in the forward pass and $4Vd$ in the backward pass.
+    1. How do $N$ and $F$ change if the two matrices are untied?
+    1. For the reference model, which share of $F$ is the output layer at
+       $T = 4{,}096$, and which at $T = 1{,}024$? What does this say about
+       the cost of a larger vocabulary for a small model?
+
+1. **The share of the decay.** A warmup-stable-decay schedule spends the
+   last fraction $\delta$ of its steps on a linear decay to zero. Ignore
+   the warmup.
+    1. Show that the decay holds the fraction $\delta/(2-\delta)$ of the
+       sum of all learning rates, about 8% for $\delta = 0.15$.
+    1. In the reference run the decay lowered the validation loss by 0.11
+       nats, as much as the 2,100 steps before it. Compare the loss gained
+       per unit of summed learning rate in the two stretches. What does the
+       comparison say about what the decay does?
+
+1. **QK-clip on paper.** A head has largest logit $S > \tau$. QK-clip
+   multiplies its query projection by $(\tau/S)^{\alpha}$ and its key
+   projection by $(\tau/S)^{1-\alpha}$.
+    1. Show that every logit of the head is multiplied by $\tau/S$ for any
+       $\alpha$.
+    1. What does the clip do to
+       $\mathbf{W}_Q^\top\mathbf{W}_Q - \mathbf{W}_K^\top\mathbf{W}_K$ of
+       the head? For which $\alpha$ does a head with
+       $\mathbf{W}_Q^\top\mathbf{W}_Q = \mathbf{W}_K^\top\mathbf{W}_K$ keep
+       this property?
+    1. After the clip the largest logit on the monitored sequence is
+       $\tau$. Does :eqref:`eq_lm_ref_logit_bound` now bound the logits of
+       the next batch by $\tau$? Use your answer to explain the value 169
+       in the grid's table.
+
+1. **Adam after one large gradient.** Assume that the gradient of a
+   coordinate at step $t$ is so large that the history of both moments is
+   negligible, and that all later gradients are negligible.
+    1. Derive the update $(1-\beta_1)/\sqrt{1-\beta_2}$ in units of the
+       learning rate, and show that the bias correction of the second
+       moment turns the 3.2 of $\beta_2 = 0.999$ into 1.6 at $t = 300$.
+    1. Show that $k$ steps later the update is smaller by the factor
+       $(\beta_1/\sqrt{\beta_2})^k$. After how many steps has it fallen
+       below the noise value 0.229 for $\beta_2 = 0.95$, and for
+       $\beta_2 = 0.999$ at $t = 300$?
+    1. The measured excess loss lasts for more than 100 steps. Where is the
+       damage stored, if not in the state of the optimizer?
+
+1. **Update sizes of the small preset.** Take the log of one seed of the
+   small preset (the DataFrame `t1` above, or a run of your own: build the
+   model with `d2l.PackedGPT.from_arch`, the stream with
+   `d2l.PackedStream`, and call `pretrain` as the toy check does). Compute
+   the update RMS per unit learning rate of every kind of module during
+   warmup, in the stable phase and in the decay. Which modules are furthest
+   from 0.229, and in which direction? In the plot of the reference run the
+   embedding starts near 0.75. Explain why an update size close to 1 is to
+   be expected in the first steps.
+
+1. **Learning rate and the largest logit.** Take the measured column of
+   the size-transfer table.
+    1. By which factor does the largest logit at step 300 grow when the
+       learning rate doubles?
+    1. Suppose that under AdamW every entry of $\mathbf{W}_Q$ and
+       $\mathbf{W}_K$ moves by a fixed multiple of the learning rate per
+       step. Which factor would you expect? Name one effect that could
+       make the measured factor larger.
+
+1. **Weight decay at a high rate.** PyTorch's AdamW multiplies the weight
+   decay by the learning rate, so the baseline at the top rate of the grid
+   is decayed 32 times as strongly as at the preset's rate. Predict whether
+   this helps or hurts against logit growth, given that decay pulls on
+   $\mathbf{W}_Q$ and $\mathbf{W}_K$. Then train the baseline of the small
+   preset at $3.2 \times 10^{-2}$ without gradient clipping, once with
+   `wd=0.1` and once with `wd=0.1 / 32`, and compare the largest logit, the
+   smallest entropy and the final loss.
+
+1. **Four ways to finish a run.** Train the small preset with a full state
+   saved at step 1,297, the end of its stable phase. From this state,
+   finish the run with the preset's decay of 229 steps, with a decay twice
+   as long, with an exponential moving average of the weights over the
+   stable phase (:numref:`subsec_practice-weight-averaging`), and with the
+   average of four checkpoints. Which differences in validation loss exceed
+   the seed spread of 0.012 nats?
+
+1. **A drift of the output logits.** The step function returns `log_z`,
+   the mean $\ln Z$ of the output softmax. Train the small preset with
+   QK-norm at a peak rate of $8 \times 10^{-3}$ for ten times its steps,
+   once with `z_loss=1e-4` and once with `z_loss=0` (about two hours on one
+   GPU). Does $\ln Z$ drift apart in the two runs, and does the validation
+   loss show a difference beyond the seed spread?
+
+1. **Muon on the small preset (open).** Replace AdamW by the Muon
+   optimizer of :numref:`sec_muon` for the matrices of the small preset and
+   tune the learning rate of both optimizers. How many steps does each need
+   to reach the final loss of the AdamW runs in this section? Is the ratio
+   consistent with the factor of 1.4 that
+   :citet:`Wen.Hall.Ma.ea.2025` report for models of 0.1 billion
+   parameters?
+
+<!-- slides -->
+
+::: {.slide}
+::: {.cover}
+[Dive into Deep Learning · §21.2]{.kicker}
+
+The Reference Pretraining Run<br>**predicted log columns · MFU · seed spread · checkpoints and the ladder · attention-logit growth · QK-norm and QK-clip · bad batches**
+:::
+:::
+
+::: {.slide title="A Long Run Is Read from Its Log, Not Watched"}
+[The problem]{.kicker}
+
+- An afternoon run shows one loss curve, and we stop it when the curve rises. A run of hours on four GPUs is read afterwards, from its log.
+- What should the log contain, what should each column read in a healthy run, and what does it show when the run is not healthy?
+
+The worst moment of the reference run, and the same model at ten times the learning rate:
+
+@!reference-model-opening
+
+::: {.d2l-note .warn}
+At ten times the rate the largest attention logit is three times the reference run's while the loss falls by 1.8 nats. The loss curve alone reports nothing.
+:::
+:::
+
+::: {.slide title="Every Column of the Log Has a Predicted Value"}
+[The idea]{.kicker}
+
+A departure from the prediction is the part of a log worth reading, and every departure has a mechanism.
+
+| Column | Predicted on paper | Measured |
+|---|---|---|
+| parameters $N$ | 138,440,448 | equal to the last parameter |
+| training FLOPs per token $F$ | 1.51 GFLOP at 4,096 tokens | equal (matrix products) |
+| loss at the first step | $\ln V + d\sigma^2/2 = 10.55$ | 10.53 |
+| update RMS, in learning rates | 0.229 if the gradient is noise | 0.17 to 0.22 |
+| largest attention logit | bounded by two weight norms | about 30, not growing |
+:::
+
+::: {.slide title="The Reference Model: 18 Blocks, Width 768, 4K Window"}
+[The model]{.kicker}
+
+- A decoder with RMSNorm, rotary positions, SwiGLU and grouped-query attention: 12 query heads of width 64 share 4 key-value heads; tied embedding of 32,768 tokens.
+- `r2` is the reference run, 3.15B tokens. `t1` is the small preset, which trains in minutes and can be run with many seeds and at rates that ruin it.
+
+@!reference-model-presets
+:::
+
+::: {.slide title="Parameters, Counted Term by Term"}
+[First prediction]{.kicker}
+
+$$N = L\left(2dHd_h + 2dH_{kv}d_h + 3df + 2d\right) + Vd + d$$
+
+- Per block: query and output projections ($d \times Hd_h$), key and value projections ($d \times H_{kv}d_h$), three SwiGLU matrices ($d \times f$), two gain vectors. No biases.
+- The tied embedding counts once: 18.2% of the model here, a quarter with GPT-2's 50,257 tokens.
+
+@!reference-model-param-count
+:::
+
+::: {.slide title="FLOPs per Token: Matrices Plus Attention Scores"}
+[Second prediction]{.kicker}
+
+$$F = 6N_{\textrm{mm}} + 12LHd_hT$$
+
+- $6N_{\textrm{mm}}$: a matrix weight costs 2 FLOPs per token forward and 4 backward. The embedding lookup is free; the output layer is the largest single product.
+- $12LHd_hT$: scores and weighted sums over the full $T \times T$ matrix (the convention of PaLM). Counting the causal half would lower $F$ by more than a fifth.
+- At $T = 4{,}096$ the attention scores are 45% of $F$.
+
+@!reference-model-flops-check
+:::
+
+::: {.slide title="MFU: the Fraction of Peak Arithmetic a Run Uses"}
+[Utilization]{.kicker}
+
+$$\textrm{MFU} = \frac{(\textrm{tokens per second}) \cdot F}{(\textrm{number of GPUs}) \cdot P}, \qquad P = 165 \textrm{ TFLOP/s (RTX 4090, bf16)}$$
+
+| Run | Model and window | MFU |
+|---|---|---|
+| small preset, one GPU | 25M parameters, 1,024 tokens | 0.19 |
+| reference run, four GPUs | 138M parameters, 4,096 tokens | 0.55 |
+
+::: {.d2l-note}
+Same hardware, same code. Small matrix products on short windows run far below peak, and the operations that $F$ leaves out take a larger share. MFU belongs to a model and a machine together.
+:::
+:::
+
+::: {.slide title="The Loss at Initialization Is ln V + dσ²/2"}
+[Third prediction]{.kicker}
+
+- The output logits are inner products of a unit-RMS vector ($\|\mathbf{h}\|^2 = d$) with embedding rows drawn from $\mathcal{N}(0, \sigma^2)$: independent normal variables with variance $d\sigma^2$.
+- The log of a sum of $V$ such exponentials is close to $\ln V + d\sigma^2/2$, and the target's logit is zero on average.
+- With $\sigma = 0.02$ and $d = 768$: $10.40 + 0.15 = 10.55$.
+
+@!reference-model-init-loss
+
+::: {.d2l-note}
+A first loss more than 0.1 nats from its prediction is a fault in the initialization or in the loss. One forward pass finds it.
+:::
+:::
+
+::: {.slide title="Schedule: Warmup, Stable Phase, Decay"}
+[The recipe]{.kicker}
+
+300 steps of warmup, a peak of $6 \times 10^{-4}$, and a linear decay over the last 900 of 6,000 steps:
+
+@-reference-model-wsd[2-9]
+
+::: {.d2l-note}
+AdamW with $\beta_2 = 0.95$ and weight decay on the 126 matrices only, gradient clipping at 1.0, z-loss $10^{-4}(\ln Z)^2$. The stable phase does not depend on the length of the run, so a decay can be branched from any state in it.
+:::
+:::
+
+::: {.slide title="What the Loop Logs, and How Often"}
+[The log]{.kicker}
+
+| Column | Every | Purpose |
+|---|---|---|
+| loss, gradient norm *before* clipping, tokens/s, MFU | step | the clipped norm would hide growth |
+| update RMS per kind of module, in learning rates | 50 steps | noise or signal |
+| largest attention logit and attention entropy per block | 50 steps (10 in `r2`) | cause and effect of a collapse |
+| mean $\ln Z$ of the output softmax | 50 steps (10 in `r2`) | drift of the output logits |
+| validation loss | 250 steps | 2M held-out tokens |
+| checkpoints and full states | chosen steps | resume, replay, branch |
+:::
+
+::: {.slide title="Two Checks of the Loop on a Toy Model"}
+[Correctness]{.kicker}
+
+- **Accumulation.** One micro-batch of 8 windows and four of 2 must give the same step: the loss is divided by the step's global count of valid targets.
+- **Resume.** A job killed after writing its state at step 20 must continue on the same batches. A schedule that starts again at step zero is the classic silent failure.
+
+@!reference-model-loop-checks
+
+@!reference-model-loop-resume
+:::
+
+::: {.slide title="Three Seeds Give the Yardstick: 0.012 Nats"}
+[Noise]{.kicker}
+
+The small preset trained three times, each with its own initialization and data order:
+
+@!reference-model-t1-runs
+
+::: {.d2l-note .rule}
+A difference is *resolved* when its 95% interval excludes zero. Without an interval, a difference that is not several seed spreads is noise.
+:::
+:::
+
+::: {.slide title="The Reference Run: 3.8 Hours and No Event"}
+[The run]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- 3.15B tokens on four RTX 4090s without a restart; validation loss 3.03, a little under one bit per byte; MFU 0.55.
+- The gradient norm exceeds the clipping threshold only early: 2% of steps are clipped.
+- The largest attention logit rises to a little over 40 in warmup and settles near 30. It does not grow.
+- The worst event: a gradient norm 2.9 times its recent median, in warmup.
+:::
+
+::: {.col .fig}
+@!reference-model-dashboard
+:::
+:::
+:::
+
+::: {.slide title="Adam's Update of Pure Noise: 0.229 Learning Rates"}
+[Update size]{.kicker}
+
+- Adam divides a running mean of the gradient by the root of a running mean of its square.
+- If the gradient is noise (independent steps, mean zero), the denominator is its standard deviation, and the running mean has $(1-\beta_1)/(1+\beta_1)$ of its variance:
+
+$$\textrm{update RMS} = \sqrt{\frac{1-\beta_1}{1+\beta_1}} = 0.229 \textrm{ learning rates for } \beta_1 = 0.9$$
+
+- A gradient of constant sign gives 1 learning rate. The measured value says how consistent a module's gradient is from step to step.
+:::
+
+::: {.slide title="Every Matrix Sits Just Below the Noise Value" layout="tall-output"}
+[Update size, measured]{.kicker}
+
+@!reference-model-update-rms
+
+::: {.d2l-note}
+Stable phase: 0.83 to 0.94 of the noise value (value projection 0.73, still rising). In the decay the update per learning rate rises by 2 to 19%, and the absolute update halves with the learning rate.
+:::
+:::
+
+::: {.slide title="Epsilon Headroom: Read √v Before Trusting 1e-8" layout="tall-output"}
+[Adam's epsilon]{.kicker}
+
+Adam divides by $\sqrt{\hat v} + \epsilon$. Where $\sqrt{\hat v}$ comes down to $\epsilon$, updates shrink and the loss curve does not say so.
+
+@!reference-model-epsilon-headroom
+
+::: {.d2l-note}
+The medians are hundreds to thousands of times $10^{-8}$: safe here. An $\epsilon$ at the median, $5 \times 10^{-5}$, halves the update and costs 0.15 nats, which shows the mechanism at an exaggerated value.
+:::
+:::
+
+::: {.slide title="A Tuned Run Gives No Early Warning"}
+[Order of the monitors]{.kicker}
+
+- A series has *moved* when its 20-step mean leaves a line fitted to the 200 steps before an event by three standard errors, within 200 steps after it.
+- Control: the same test at 20 quiet steps of the stable phase.
+
+@!reference-model-lead-lag-table
+
+::: {.d2l-note}
+At the start of the decay nothing moves. At quiet steps every series fires once in 20, as often as on noise. No column leads another, because nothing happens.
+:::
+:::
+
+::: {.slide title="Loss and Accuracy Move Together on This Suite"}
+[Checkpoints]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- Eleven checkpoints on five multiple-choice tasks with all items: HellaSwag 26% to 31% (chance 25%), ARC-Easy 34% to 46%, SciQ 40% to 69%.
+- Winogrande stays within four points of chance, so its column is noise.
+- The decay, steps 5,100 to 6,000, lowers the validation loss by 0.11 nats: nine times the seed spread.
+:::
+
+::: {.col .fig}
+@!reference-model-checkpoint-evals[out=2]
+:::
+:::
+:::
+
+::: {.slide title="A Point on the Suite Is at the Limit of Resolution"}
+[Adjacent checkpoints]{.kicker}
+
+Paired bootstrap over items, since both checkpoints answer the same items:
+
+@!reference-model-adjacent
+
+- **Averaging** four stable-phase checkpoints gives 3.08, between 3.14 at step 5,100 and 3.03 after the decay: about half of what the decay gives.
+- **Selection.** The best of eleven checkpoints, chosen on half the items, shows a bias of 0.1 ± 0.3 points on the other half. Bias needs candidates that are nearly tied.
+:::
+
+::: {.slide title="One Validation Loss Hides the Kind of Text"}
+[Per-domain bits per byte]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- Validation documents grouped by the kind of site, plus a held-out book that is not from the corpus.
+- The five web groups end near one bit per byte and improve in parallel, the decay included.
+- The book costs about 1.7 bits per byte: text unlike the training data stays much harder.
+:::
+
+::: {.col .fig}
+@!reference-model-domains
+:::
+:::
+:::
+
+::: {.slide title="The Ladder: Twelve Finished Points from Four Runs"}
+[Branch points]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- A full state in the stable phase is a *branch point*: a decay of any length can start from it.
+- Three smaller models (25M, 54M, 88M) at about 20 tokens per parameter, with branched decays at 10 and 5; the reference run likewise.
+- Ordered by size and by budget; the smallest gap is 0.13 nats, ten times the seed spread.
+- Every line ends with the bend of the decay: never compare a stable-phase loss with a finished one.
+:::
+
+::: {.col .fig}
+@!reference-model-ladder
+:::
+:::
+:::
+
+::: {.slide title="Attention Logits Are Bounded Only by Weight Norms"}
+[Instabilities]{.kicker}
+
+$$s_{ij} = \frac{\mathbf{x}_i \mathbf{W}_Q \mathbf{W}_K^\top \mathbf{x}_j^\top}{\sqrt{d_h}}, \qquad |s_{ij}| \le \frac{g^2 d\,\|\mathbf{W}_Q\|_2\,\|\mathbf{W}_K\|_2}{\sqrt{d_h}}$$
+
+- Width 256, head width 64, spectral norms 4 and 5: the bound is 640, and a softmax turns a gap of 640 into a weight ratio of $e^{640}$.
+- QK-norm normalizes queries and keys: $|s_{ij}| \le \sqrt{d_h}\,\|\mathbf{g}_q\|_\infty\|\mathbf{g}_k\|_\infty$, whatever the weights.
+
+@!reference-model-logit-bound
+:::
+
+::: {.slide title="Query and Key Weights Grow Together"}
+[The mechanism]{.kicker}
+
+- Smallest case: one query weight $a$, one key weight $b$, logit $s = ab$, and $G = \partial\ell/\partial s$. Gradient flow gives $\dot a = -Gb$ and $\dot b = -Ga$.
+- Both squares change at the rate $-2Gab$, so $a^2 - b^2$ is conserved.
+- $\dot s = -G\,(a^2 + b^2)$ with $a^2 + b^2 \ge 2|s|$: the larger the logit, the faster the same gradient moves it.
+- For matrices, $\mathbf{W}_Q^\top\mathbf{W}_Q - \mathbf{W}_K^\top\mathbf{W}_K$ is conserved:
+
+@!reference-model-conservation
+:::
+
+::: {.slide title="Four Remedies, One Difference Each"}
+[Remedies]{.kicker}
+
+A run has *collapsed* when the mean attention entropy of some block is below 0.1 nats: its heads attend to single keys.
+
+| Remedy | What it changes | Limit |
+|---|---|---|
+| QK-norm | normalizes queries and keys; the logit is bounded by construction | part of the architecture |
+| QK-clip | after a step, scales a head's $\mathbf{W}_Q$ and $\mathbf{W}_K$ by $\sqrt{\tau/S}$ if its largest logit $S > \tau$ | sees a sample; no effect under QK-norm |
+| softcap | $s \mapsto c\tanh(s/c)$ before the softmax | the raw logit grows; no gradient pulls it back |
+| z-loss | penalizes $(\ln Z)^2$ of the output softmax | output logits, not attention |
+| rewind | return to an earlier state and skip batches | after the failure |
+:::
+
+::: {.slide title="Without a Logit Bound, Usable Rates End near 4e-3"}
+[The grid]{.kicker}
+
+Small preset, full schedule: six rates, two seeds, six arms. Dotted: the loss of a model with no blocks (left) and $\tau = 30$ (middle).
+
+@!reference-model-stable-lr-plot
+
+::: {.d2l-note .warn}
+From $8 \times 10^{-3}$ the baseline ends 1 to 3 nats above its QK-norm pair with an entropy of zero, with or without gradient clipping and a longer warmup.
+:::
+:::
+
+::: {.slide title="Sensitivity: 0.12 with QK-Norm, 1.14 Without"}
+[The grid in numbers]{.kicker}
+
+Learning-rate sensitivity: the mean over the grid of the final loss minus the best loss of the arm.
+
+@!reference-model-stable-lr-arms
+
+::: {.d2l-note .warn}
+Gradient clipping (1.10) and a four times longer warmup (0.90) do not widen the range. QK-norm is ahead at every rate tested; the reference model omits it only so that the instability can be studied.
+:::
+:::
+
+::: {.slide title="The Collapse Is Silent in the Loss"}
+[Monitors]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- Seven of twelve baseline runs collapsed. All end with a finite loss, four of them above a model with no blocks (6.47).
+- The loss lies 0.1 nats above the QK-norm pair from step 51, but the same alarm rings at rates that never collapse.
+- The entropy falls to about 0.2 nats within 100 steps and stays there; the largest logit is more than ten times the pair's. These two columns are specific.
+:::
+
+::: {.col .fig}
+@!reference-model-who-moves-first-at-t1[out=2]
+:::
+:::
+:::
+
+::: {.slide title="The Largest Logit Grows with Model Size"}
+[Size transfer]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- Four shapes with 12.6M to 113.3M parameters outside the embedding; 300 steps, four rates, two seeds.
+- Lines fitted to the three smaller shapes; the prediction for the largest was stored before it ran.
+- Slopes near 1. The held-out logits (open markers) lie inside all four 95% intervals, which are wide.
+- A rate tuned on a small model has less margin on a large one.
+:::
+
+::: {.col .fig}
+@!reference-model-the-largest-logit-and-model-size-2[out=2]
+:::
+:::
+:::
+
+::: {.slide title="Ten Times the Rate: Logit Tenfold, Loss Unmoved"}
+[Reference scale]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- 500 steps at $6 \times 10^{-3}$ with the reference recipe: no failure.
+- The largest logit grows from 43 to about 400. The loss at step 500 is 3.97, ahead of the baseline's 4.18.
+- QK-clip with $\tau = 50$ holds the logit between 50 and 70 at the same loss.
+- 500 steps are not a run. The evidence for collapse is the grid.
+:::
+
+::: {.col .fig}
+@!reference-model-ten-x
+:::
+:::
+:::
+
+::: {.slide title="One Bad Batch: Adam's Step Ignores Its Size"}
+[Bad batches]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- After one gradient far above its history, Adam moves every coordinate by $(1-\beta_1)/\sqrt{1-\beta_2}$ learning rates: 0.45 at $\beta_2 = 0.95$, 3.2 at 0.999. An ordinary step is 0.23.
+- Paired replays from one saved state, with and without the bad batch, give the excess loss. Replay floor: 0.0025 nats.
+- Random tokens cost 0.6 nats at the peak ($\beta_2 = 0.95$) and 2 nats (0.999), and are not healed after 100 steps.
+:::
+
+::: {.col .fig .big}
+@!reference-model-spike
+:::
+:::
+:::
+
+::: {.slide title="Clipping, β2 and Clean Data" layout="tall-output"}
+[Bad batches, measured]{.kicker}
+
+Each pair reads "without clipping / with clipping at 1.0".
+
+@!reference-model-spike-table
+
+::: {.d2l-note}
+Repeated n-grams cost more the more sequences carry them; one of 64 cannot be detected. Clipping cuts the summed excess in every real case. Its cut of the peak matches the gradient's norm at $\beta_2 = 0.999$ and falls short of it at 0.95.
+:::
+:::
+
+::: {.slide title="Check: Three Readings of a Log"}
+[Check]{.kicker}
+
+1. A new model with $V = 50{,}000$, $d = 1{,}024$ and $\sigma = 0.02$ reports a first loss of 11.9. Is it healthy?
+2. In the stable phase a matrix shows an update RMS of 0.11 learning rates. What do you check?
+3. The loss falls smoothly, and block 7 reads an attention entropy of 0.05 nats. What has happened?
+
+::: {.d2l-note .fragment .fade-up}
+**Answers.** (1) No: $\ln V + d\sigma^2/2 = 10.82 + 0.20 = 11.02$, and 11.9 is 0.9 nats off. (2) Half the noise value 0.229: read $\sqrt{\hat v}$ against $\epsilon$. (3) A collapse, which the loss does not show: lower the rate or bound the logit with QK-norm or QK-clip.
+:::
+:::
+
+::: {.slide title="Summary: Columns, Predictions, Failures"}
+[Takeaways]{.kicker}
+
+| Question | Answer |
+|---|---|
+| cost of the model | $N = 138{,}440{,}448$; $F = 6N_{\textrm{mm}} + 12LHd_hT$, 1.51 GFLOP; MFU 0.55 |
+| yardstick for noise | seed spread 0.012 nats; resolved means the interval excludes zero |
+| a healthy log | loss from 10.55; updates near 0.229 learning rates; logit about 30; no event |
+| failure at high rates | logit growth, then entropy collapse, silent in the loss |
+| remedies for attention | QK-norm or QK-clip; neither gradient clipping nor warmup |
+| one bad batch | $\beta_2 = 0.95$, clipping, the n-gram filter; replays to diagnose |
+:::

@@ -32,7 +32,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from d2l_preprocess import CHAPTER_NUMBERING, FRAMEWORKS, extract_tab
+from d2l_preprocess import ALL_CHAPTER_FILES, FRAMEWORKS, extract_tab
 from gen_notebooks import file_supports_framework
 from add_cell_ids import (assign_ids, collect_fences, extract_existing_id,
                           file_slug, group_into_units, inject_id)
@@ -208,7 +208,7 @@ def main():
     if args.files:
         files = list(args.files)
     else:
-        files = [args.source / rel for rel in CHAPTER_NUMBERING]
+        files = [args.source / rel for rel in ALL_CHAPTER_FILES]
         files = [f for f in files if f.exists()]
     files = [f for f in files
              if f.resolve() != (args.source / preamble.TEACH_FILE).resolve()]

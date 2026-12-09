@@ -570,7 +570,7 @@ $Q_{\boldsymbol{\theta}}$.
 
 When samples and densities are available on both sides, however, the direction
 becomes a genuine design choice. A student network distilled from a teacher
-(:numref:`sec_lm_distillation`) spreads out to cover everything the teacher
+[(:numref:`sec_lm_distillation`)]{.content-visible when-profile="staging"} spreads out to cover everything the teacher
 might say when the teacher comes first, and concentrates on the teacher's
 likeliest outputs when the student comes first. Similarly, the KL penalty in
 :numref:`sec_regularized` places the learned policy first, keeping it away from
@@ -1280,7 +1280,7 @@ f-Divergences and Variational Duals<br>**density ratios · forward vs. reverse K
 ::: {.col}
 Compare two point masses $P = \delta_0$ and $Q = \delta_d$ separated by distance $d > 0$:
 
-- **Frozen $f$-divergences ($u = p/q$):** For every $d > 0$, $D_{\textrm{KL}} = \infty$, $\textrm{JS} = \log 2 \approx 0.693$, and $\textrm{TV} = 1.000$—providing **zero gradient** to pull $Q$ toward $P$!
+- **Frozen $f$-divergences ($u = p/q$):** For every $d > 0$, $D_{\textrm{KL}} = \infty$, $\textrm{JS} = \log 2 \approx 0.693$, and $\textrm{TV} = 1.000$, providing **zero gradient** to pull $Q$ toward $P$.
 - **Geometry-aware metrics:** RBF $\textrm{MMD}^2 = 2(1 - e^{-d^2/(2\ell^2)})$ supplies local gradients, and Wasserstein $W_1(\delta_0, \delta_d) = |d|$ supplies unit gradient $\pm 1$ at all distances.
 :::
 
@@ -1487,7 +1487,7 @@ $$\textrm{TV}(P, Q) \le \sqrt{\tfrac12 D_{\textrm{KL}}(P \| Q)}$$
 ::: {.slide title="Sharpness and Limits of Pinsker's Inequality"}
 [Monte Carlo Verification]{.kicker}
 
-Across $10{,}000$ random 5-outcome pairs, $\textrm{TV}/\sqrt{\textrm{KL}/2}$ has median $0.81$ and never exceeds $1$, while nearly fair coins ($\delta \to 0$) prove that the constant $\tfrac12$ cannot be improved:
+Across $10{,}000$ random 5-outcome pairs, $\textrm{TV}/\sqrt{\textrm{KL}/2}$ has median about $0.78$ and never exceeds $1$, while nearly fair coins ($\delta \to 0$) prove that the constant $\tfrac12$ cannot be improved:
 
 @!divergences-distances-pinsker
 :::
@@ -1567,7 +1567,7 @@ Training a $\chi^2$ critic by gradient ascent on $P = (0.6, 0.3, 0.1)$ vs. $Q = 
 ::: {.slide title="Practical Pitfalls of Adversarial Critic Bounds (cont.)"}
 [Underestimation & Vanishing Gradients]{.kicker}
 
-- **Downward bias & disjoint-support saturation:** Any suboptimal critic ($T \neq T^\star$, including $2T^\star$) underestimates $D_f$ by $\tfrac14\mathbb{E}_Q[(T - T^\star)^2]$; on disjoint supports, $T^\star$ is constant ($f'(\infty)$ on data, $f'(0)$ on model samples), giving the generator zero gradient!
+- **Downward bias & disjoint-support saturation:** Any suboptimal critic ($T \neq T^\star$, including $2T^\star$) underestimates $D_f$ by $\tfrac14\mathbb{E}_Q[(T - T^\star)^2]$; on disjoint supports, $T^\star$ is constant ($f'(\infty)$ on data, $f'(0)$ on model samples), giving the generator zero gradient.
 :::
 
 ::: {.slide title="Concept Check: f-Divergences, Pinsker, Critics"}

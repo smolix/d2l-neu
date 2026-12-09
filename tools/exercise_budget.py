@@ -35,7 +35,11 @@ def split(text):
 
 
 def sections(root, dirs):
-    order = re.findall(r'(chapter_[\w-]+/[\w-]+)\.qmd', (root / '_quarto.yml').read_text())
+    # The active profile's pages only (tools/book_profile.py comments the
+    # other profile's lines out).
+    toc = '\n'.join(line for line in (root / '_quarto.yml').read_text().split('\n')
+                    if not line.lstrip().startswith('#'))
+    order = re.findall(r'(chapter_[\w-]+/[\w-]+)\.qmd', toc)
     for rel in order:
         path = root / f'{rel}.md'
         if path.exists() and (not dirs or rel.split('/')[0] in dirs):

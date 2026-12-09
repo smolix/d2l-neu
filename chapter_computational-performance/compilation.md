@@ -425,8 +425,8 @@ Fusion cannot merge matrix multiplications, and when the remaining kernels are
 short, per-kernel host launches dominate step time. Consider a stack of 60
 bias-free linear layers of width 256 with $\tanh$ activations on a batch of 64
 examples (120 operations per call). Each layer performs only $8.4 \times 10^6$
-FLOPs and moves 384 KiB (< 0.5 µs on the roofline, and ~1–3 µs of actual
-device execution above the hardware kernel-start floor), whereas eager
+FLOPs and moves 384 KiB (< 0.5 µs on the roofline, and ~4–5 µs of actual
+device execution, at ~1–3 µs per kernel above the hardware kernel-start floor), whereas eager
 execution pays $h$ per operation ($120\,h$ in total).
 
 To eliminate per-kernel host dispatch, NVIDIA GPUs support *CUDA graphs*: the
@@ -512,7 +512,7 @@ spent in Python at the `autograd.grad` graph break.
 `jax.jit` fuses each $\tanh$ directly into the following matrix product and
 replays the compiled sequence as an XLA command buffer (CUDA graph), running
 ~$30\times$ faster than eager dispatch and keeping the GPU busy for nearly the
-entire ~0.27 ms call.
+entire ~0.25 ms call.
 :end_tab:
 
 ```{.python .input #compilation-replaying-the-training-step}
@@ -824,7 +824,7 @@ Even after fusion, `gelu_ish` performs only $\sim 12\text{ FLOPs}$ per $8\text{ 
 @!compilation-what-the-compiler-does-fusion
 
 ::: {.d2l-note}
-Always verify `allclose` first because compiler fusion can reorder floating-point additions. Both versions stream at $0.6\text{--}0.9\text{ TB/s}$, and the compiled kernel runs **$8\text{--}11\times$ faster**—matching our $9\times$ byte-count ratio!
+Always verify `allclose` first because compiler fusion can reorder floating-point additions. Both versions stream at $0.6\text{--}0.9\text{ TB/s}$, and the compiled kernel runs **$8\text{--}11\times$ faster**, matching our $9\times$ byte-count ratio.
 :::
 :::
 
@@ -907,8 +907,8 @@ $$n^* \;=\; \frac{t_{\textrm{compile}}}{t_{\textrm{eager}} - t_{\textrm{compiled
 
 Operator fusion cannot merge consecutive matrix multiplications. Consider a 60-layer network of $256 \times 256$ linear layers and $\tanh$ activations on batch $B = 64$ ($120$ operations per forward call):
 
-- **Device work per layer ($< 2\,\mu\text{s}$):** Each layer performs $2 \cdot 64 \cdot 256^2 = 8.4 \times 10^6\text{ FLOPs}$ and moves $384\text{ KiB}$ ($< 0.5\,\mu\text{s}$ on the roofline, or $\sim 1\text{--}2\,\mu\text{s}$ above the hardware kernel-start floor).
-- **Host launch cost ($120\,h$):** Launching even $60$ fused kernels one by one from Python costs $60 \times 13\,\mu\text{s} \approx 0.8\text{ ms}$ of CPU dispatch vs. $\sim 0.15\text{ ms}$ of GPU work, leaving the GPU idle $> 80\%$ of the time.
+- **Device work per layer ($\sim 4\text{--}5\,\mu\text{s}$):** Each layer performs $2 \cdot 64 \cdot 256^2 = 8.4 \times 10^6\text{ FLOPs}$ and moves $384\text{ KiB}$ ($< 0.5\,\mu\text{s}$ on the roofline, but $\sim 1\text{--}3\,\mu\text{s}$ per kernel above the hardware kernel-start floor, with $2\text{--}3$ kernels per layer).
+- **Host launch cost ($120\,h$):** Launching its $120\text{--}180$ kernels one by one from Python costs $\gtrsim 2\text{ ms}$ of host time vs. $\sim 0.3\text{ ms}$ of GPU work, leaving the GPU idle $\sim 85\%$ of the time.
 :::
 
 ::: {.slide title="CUDA Graphs: Record Once, Replay in One Host Launch"}
@@ -935,7 +935,7 @@ Comparing `eager`, default `torch.compile` (`fused`), and `torch.compile(..., mo
 @!compilation-the-overhead-regime-capture-and-replay
 
 ::: {.d2l-note}
-Default `torch.compile` leaves the GPU busy for only $\sim 15\%$ of the call because Python still launches each layer's cuBLAS and Triton kernels one by one; `mode='reduce-overhead'` replays all kernels in one launch, cutting call time **$7\times$** down to the $\sim 0.3\text{ ms}$ device busy time!
+Default `torch.compile` leaves the GPU busy for only $\sim 15\%$ of the call because Python still launches each layer's cuBLAS and Triton kernels one by one; `mode='reduce-overhead'` replays all kernels in one launch, cutting call time **$7\times$** down to the $\sim 0.3\text{ ms}$ device busy time.
 :::
 :::
 
@@ -947,7 +947,7 @@ In JAX, `jax.jit` fuses each $\tanh$ directly into the following matrix-product 
 @!compilation-the-overhead-regime-capture-and-replay
 
 ::: {.d2l-note}
-A single Python call dispatches all 60 layers in $\sim 0.27\text{ ms}$ ($\sim 2\,\mu\text{s}$ per operation, keeping the GPU busy for nearly $100\%$ of the call)—roughly **$30\times$ faster** than eager per-layer dispatch.
+A single Python call dispatches all 60 layers in $0.25\text{ ms}$ ($\sim 2\,\mu\text{s}$ per operation, keeping the GPU busy for $95\%$ of the call), roughly **$30\times$ faster** than eager per-layer dispatch.
 :::
 :::
 

@@ -92,7 +92,7 @@ def _merge_outputs_from_prev(ipynb_path, prev_nb):
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 from d2l_preprocess import (
-    FRAMEWORKS, FRAMEWORK_DISPLAY, CHAPTER_NUMBERING,
+    FRAMEWORKS, FRAMEWORK_DISPLAY, ALL_CHAPTER_FILES,
     parse_blocks, extract_tab, is_boilerplate, is_python_block,
     clean_save_markers, translate_directives, CodeBlock, MarkdownBlock,
     CodeTabSet, TocBlock,
@@ -480,7 +480,7 @@ def main():
         # notebook-only supplements that intentionally stay out of the book TOC.
         standalone = sorted(str(path.relative_to(src))
                             for path in src.glob("chapter_*/*.md"))
-        files = list(dict.fromkeys([*CHAPTER_NUMBERING.keys(), *standalone]))
+        files = list(dict.fromkeys([*ALL_CHAPTER_FILES, *standalone]))
         # Build-only lib-extraction sources (e.g. legacy-timer-lib.md) carry
         # #@save blocks for `make lib` but are never rendered or executed as
         # notebooks — their cells reference nn/tf/… with no imports cell. Keep

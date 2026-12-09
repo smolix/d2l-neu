@@ -27,6 +27,7 @@ from d2l_preprocess import (
     CodeBlock, MarkdownBlock, CodeTabSet, TocBlock,
 )
 from build_lib import flatten_tab_branches
+import i18n
 
 
 # A dark, conventional hyperlink blue that remains legible in print. Quarto's
@@ -106,16 +107,23 @@ def localize_external_images(text):
     return text
 
 
+def _discussions_re():
+    """'Discussions?' or, in a translated source, its catalog text too."""
+    return '|'.join(['Discussions?'] + [re.escape(x) for x in
+                     i18n.variants('book.discussions_link')[1:]])
+
+
 def strip_discussions(text):
     """Remove Discussion sections and links (website-only content)."""
+    word = _discussions_re()
     # Remove ## Discussion headings and content until next heading or EOF
     text = re.sub(
-        r'^##\s+Discussions?\s*\n.*?(?=^##\s|\Z)',
+        r'^##\s+(?:' + word + r')\s*\n.*?(?=^##\s|\Z)',
         '', text, flags=re.MULTILINE | re.DOTALL)
     # Remove standalone discussion links (website-only): both the current
     # d2l.discourse.group domain and the legacy discuss.d2l.ai one.
     text = re.sub(
-        r'^\[Discussions?\]\(https://(?:discuss\.d2l\.ai|d2l\.discourse\.group)/[^)]*\)\s*$',
+        r'^\[(?:' + word + r')\]\(https://(?:discuss\.d2l\.ai|d2l\.discourse\.group)/[^)]*\)\s*$',
         '', text, flags=re.MULTILINE)
     return text
 
@@ -189,8 +197,8 @@ def _pdf_excluded_ref_replacements():
         m = _re.search(r'^# (.+)$', text, _re.M)
         title = m.group(1).strip() if m else rel
         for label in _re.findall(r':label:`([^`]+)`', text):
-            repl[convert_label_id(label)] = (
-                f'the online appendix "{title}"')
+            repl[convert_label_id(label)] = i18n.t('pdf.online_appendix',
+                                                   title=title)
     return repl
 
 
@@ -235,10 +243,13 @@ def convert_file_pdf(src_path, framework, chapter_number=None):
     # label-type map is the prefix: chap_ -> sec-chap- reads "Chapter N";
     # sec_/subsec_ -> sec- reads "Section N.M" (see convert_label_id).
     # PDF-only — the HTML path (d2l_preprocess) must not be touched.
+    chapter, section = i18n.t('pdf.chapter'), i18n.t('pdf.section')
     output = _re.sub(r'@sec-chap-([A-Za-z0-9-]+)',
-                     r'`Chapter~\\ref{sec-chap-\1}`{=latex}', output)
+                     lambda m: f'`{chapter}~\\ref{{sec-chap-{m.group(1)}}}`{{=latex}}',
+                     output)
     output = _re.sub(r'@sec-(?!chap-)([A-Za-z0-9-]+)',
-                     r'`Section~\\ref{sec-\1}`{=latex}', output)
+                     lambda m: f'`{section}~\\ref{{sec-{m.group(1)}}}`{{=latex}}',
+                     output)
 
     # Auto-number all display equations
     output = _add_equation_numbers(output, src_path)
@@ -271,8 +282,13 @@ def main():
     # reordered silently misnumbers the whole PDF (build-system.md §4.1).
     quarto_yml = Path(__file__).parent.parent / '_quarto.yml'
     if quarto_yml.exists():
+        # Lines of the inactive book profile are commented out
+        # (tools/book_profile.py); only the active ones count.
+        toc = '\n'.join(
+            line for line in quarto_yml.read_text(encoding='utf-8').split('\n')
+            if not line.lstrip().startswith('#'))
         yml_order = re.findall(r'- (?:part: )?(chapter_[\w-]+/[\w.-]+)\.qmd',
-                               quarto_yml.read_text(encoding='utf-8'))
+                               toc)
         dict_order = [rel[:-3] for rel in CHAPTER_NUMBERING
                       if rel != 'chapter_references/zreferences.md']
         if yml_order != dict_order:
@@ -308,14 +324,14 @@ def main():
     # Generate index.qmd
     index_dst = dst / 'index.qmd'
     index_dst.write_text(
-        '---\ntitle: "Dive into Deep Learning"\n---\n\n'
-        'An interactive deep learning book with code, math, and discussions.\n',
+        f'---\ntitle: {_yaml_str(i18n.t("book.title"))}\n---\n\n'
+        f'{i18n.t("pdf.blurb")}\n',
         encoding='utf-8')
 
     # Generate references.qmd
     refs_dst = dst / 'references.qmd'
-    refs_dst.write_text('# References {.unnumbered}\n\n::: {#refs}\n:::\n',
-                        encoding='utf-8')
+    refs_dst.write_text(f'# {i18n.t("pdf.references")} {{.unnumbered}}\n\n'
+                        '::: {#refs}\n:::\n', encoding='utf-8')
 
     # Copy assets from the project (d2l-neu), not from the source (d2l-en)
     project_dir = Path(__file__).parent.parent
@@ -377,9 +393,119 @@ def main():
     print(f'To render: cd {dst} && quarto render --to pdf')
 
 
+def _yaml_str(s):
+    """A YAML double-quoted scalar (JSON's escapes are valid YAML)."""
+    import json
+    return json.dumps(s, ensure_ascii=False)
+
+
+def _font_yaml(kind, english_name, options):
+    """The `<kind>font:` entry: the bundled English font with its static/fonts
+    options, or a locale's system font by name (fonts.pdf.<kind>)."""
+    name = i18n.setting(f'fonts.pdf.{kind}')
+    if name == english_name:
+        return f'    {kind}font: "{name}"\n    {kind}fontoptions:\n' + ''.join(
+            f'      - {o}\n' for o in options)
+    return f'    {kind}font: {_yaml_str(name)}\n'
+
+
+def _latin_font(kind, english_name, options):
+    """(name, fontspec options) of the `<kind>font` _font_yaml writes."""
+    name = i18n.setting(f'fonts.pdf.{kind}')
+    return (name, list(options) if name == english_name else [])
+
+
+def _locale_yaml(rtl_cfg=None):
+    """Language settings of a localized PDF ('' for English): pandoc `lang`
+    and text direction. Under LuaLaTeX with babel (rtl_cfg) neither: pandoc
+    would load bidi or a second babel, and babel sets both."""
+    out = ''
+    if rtl_cfg:
+        return out
+    if i18n.setting('pdf.lang'):
+        out += f'    lang: {_yaml_str(i18n.setting("pdf.lang"))}\n'
+    if i18n.setting('dir') == 'rtl':
+        out += '    dir: rtl\n'
+    return out
+
+
+def _write_rtl_preambles(dst, rtl_cfg, latin):
+    """static/d2l-rtl-preamble.tex (babel and fonts) and
+    static/d2l-preamble-luatex.tex (d2l-preamble.tex for LuaLaTeX) of an
+    Arabic-script locale (tools/rtl.py)."""
+    import rtl
+    try:
+        book = rtl.book_preamble(rtl.with_files(rtl_cfg), latin, i18n.quarto_words())
+        base = rtl.luatex_preamble(
+            (Path(__file__).resolve().parent.parent / 'static' / 'd2l-preamble.tex')
+            .read_text(encoding='utf-8'))
+    except ValueError as e:
+        sys.exit(f'ERROR: {e}')
+    (dst / 'static').mkdir(parents=True, exist_ok=True)
+    (dst / 'static' / 'd2l-rtl-preamble.tex').write_text(book, encoding='utf-8')
+    (dst / 'static' / 'd2l-preamble-luatex.tex').write_text(base, encoding='utf-8')
+
+
+def _quarto_language_yaml():
+    """Quarto's `language:` block of a localized PDF ('' for English): the
+    words the HTML book shows (i18n.quarto_words()), so that captions and
+    references read "図 1.5", "式 2.3", "目次" whether or not the PDF sets a
+    pandoc `lang`."""
+    words = i18n.quarto_words()
+    if not words:
+        return ''
+    return ('\n# Quarto\'s words (captions, references, contents) in the language\n'
+            'language:\n' + ''.join(f'  {k}: {_yaml_str(v)}\n' for k, v in words.items()))
+
+
+TEX_SPECIAL = re.compile(r'[\\{}%#$&^_~]')
+
+
+def _book_names_preamble(rtl_cfg=None):
+    """The chapter word of a localized PDF's chapter headings and running
+    heads (book.cls \\chaptername; "Chapter 1", "CHAPTER 1. ..."), from
+    pdf.chapter: babel sets it only for a pdf.lang it has a module for, and
+    CJK locales set none. '' for English and under babel (rtl_cfg), where
+    tools/rtl.py sets the caption names."""
+    chapter = i18n.t('pdf.chapter')
+    if rtl_cfg or chapter == i18n.en('pdf.chapter') or TEX_SPECIAL.search(chapter):
+        return ''
+    return ('% The chapter word (headings, running heads) in the language.\n'
+            f'\\AtBeginDocument{{\\renewcommand*\\chaptername{{{chapter}}}}}\n')
+
+
 def _write_quarto_yml(dst, framework, files):
     """Write a PDF-specific _quarto.yml."""
     fw_display = FRAMEWORK_DISPLAY.get(framework, framework)
+    body_opts = ('Path=static/fonts/', 'Extension=.ttf', 'UprightFont=*-Regular',
+                 'BoldFont=*-Bold', 'ItalicFont=*-Italic')
+    mono_opts = ('Path=static/fonts/', 'Extension=.ttf', 'UprightFont=*-Regular',
+                 'BoldFont=*-Bold', 'Scale=0.9')
+    rtl_cfg = i18n.rtl_pdf()
+    preambles = ['static/d2l-preamble.tex']
+    if rtl_cfg:
+        # LuaLaTeX with babel: the fonts are set in d2l-rtl-preamble.tex
+        fonts = ''
+        _write_rtl_preambles(dst, rtl_cfg, {
+            'rm': _latin_font('main', 'SourceSerif4', body_opts),
+            'sf': _latin_font('sans', 'SourceSans3', body_opts),
+            'tt': _latin_font('mono', 'Inconsolata', mono_opts)})
+        preambles = ['static/d2l-rtl-preamble.tex', 'static/d2l-preamble-luatex.tex']
+    else:
+        fonts = (_font_yaml('main', 'SourceSerif4', body_opts) +
+                 _font_yaml('sans', 'SourceSans3', body_opts) +
+                 _font_yaml('mono', 'Inconsolata', mono_opts))
+    locale_tex = i18n.latex_locale_preamble() + _book_names_preamble(rtl_cfg)
+    if locale_tex:
+        (dst / 'static').mkdir(parents=True, exist_ok=True)
+        (dst / 'static' / 'd2l-i18n-preamble.tex').write_text(
+            '% Generated by tools/gen_pdf.py from the locale (tools/i18n.py).\n'
+            + locale_tex, encoding='utf-8')
+        preambles.append('static/d2l-i18n-preamble.tex')
+    if len(preambles) > 1:
+        header = '    include-in-header:\n' + ''.join(f'      - {p}\n' for p in preambles)
+    else:
+        header = f'    include-in-header: {preambles[0]}\n'
 
     geometry = '\n'.join(f'      - {opt}' for opt in PDF_GEOMETRY)
 
@@ -395,8 +521,11 @@ def _write_quarto_yml(dst, framework, files):
   output-dir: _pdf
 
 book:
-  title: "Dive into Deep Learning"
-  subtitle: "{fw_display} Edition"
+  title: {_yaml_str(i18n.t('book.title'))}
+  # Fixed name: build_one_pdf.sh looks for Dive-into-Deep-Learning.tex, and
+  # Quarto would otherwise derive it from the (possibly translated) title.
+  output-file: Dive-into-Deep-Learning
+  subtitle: {_yaml_str(i18n.t('pdf.subtitle', fw=fw_display))}
   author:
     - Alexander J. Smola
   date: today
@@ -417,40 +546,18 @@ filters:
 
 format:
   latex:
-    pdf-engine: xelatex
+    pdf-engine: {rtl_cfg['engine'] if rtl_cfg else 'xelatex'}
     documentclass: book
     fontsize: {PDF_FONTSIZE}
     classoption:
       - twoside
       - openright
-    mainfont: "SourceSerif4"
-    mainfontoptions:
-      - Path=static/fonts/
-      - Extension=.ttf
-      - UprightFont=*-Regular
-      - BoldFont=*-Bold
-      - ItalicFont=*-Italic
-    sansfont: "SourceSans3"
-    sansfontoptions:
-      - Path=static/fonts/
-      - Extension=.ttf
-      - UprightFont=*-Regular
-      - BoldFont=*-Bold
-      - ItalicFont=*-Italic
-    monofont: "Inconsolata"
-    monofontoptions:
-      - Path=static/fonts/
-      - Extension=.ttf
-      - UprightFont=*-Regular
-      - BoldFont=*-Bold
-      - Scale=0.9
-    geometry:
+{fonts}{_locale_yaml(rtl_cfg)}    geometry:
 {geometry}
     linkcolor: "{PDF_LINK_COLOR}"
     citecolor: "{PDF_LINK_COLOR}"
     urlcolor: "{PDF_LINK_COLOR}"
-    include-in-header: static/d2l-preamble.tex
-    toc: true
+{header}    toc: true
     toc-depth: 2
     code-block-bg: "#f2f2f2"
     fig-pos: "htbp"
@@ -461,6 +568,7 @@ execute:
   enabled: false
   echo: true
 """
+    yml += _quarto_language_yaml()
     (dst / '_quarto.yml').write_text(yml, encoding='utf-8')
 
 

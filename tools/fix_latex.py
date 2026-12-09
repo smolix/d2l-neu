@@ -17,6 +17,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from build_date import version_page_tex
 from d2l_preprocess import CHAPTER_NUMBERING, PDF_CHAPTER_FILES
+import i18n
+
+_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _h1(rel):
+    """The `# ` title of a source page (English or translated)."""
+    for line in (_ROOT / rel).read_text(encoding='utf-8').split('\n'):
+        if line.startswith('# '):
+            return re.sub(r'\s*(\{#[^}]*\}|:label:`[^`]*`)', '', line[2:]).strip()
+    return ''
 
 
 # References into pages that exist only in the HTML edition (the
@@ -28,6 +39,15 @@ from d2l_preprocess import CHAPTER_NUMBERING, PDF_CHAPTER_FILES
 # Comment line fix_all() puts before each source file's top-level heading,
 # followed by the file's CHAPTER_NUMBERING key (build_part_pdfs.py).
 SRC_MARKER = '%D2L-SRC '
+
+
+def heading_re(*titles):
+    r"""Regex alternation (no group) of the headings `titles` as pandoc writes
+    them: it wraps a long heading, so between two words any run of whitespace
+    matches (a two-word references heading came out as
+    `\chapter*{Список` and `літератури}` on two lines)."""
+    return '|'.join(r'\s+'.join(re.escape(w) for w in t.split()) for t in titles)
+
 
 HTML_ONLY_REFS = {
     'sec-utils': 'the utility reference of the online edition',
@@ -125,7 +145,7 @@ def fix_all(content):
         if file_idx >= len(files):
             # References or extra
             title = re.search(r'\\chapter\{([^}]+)\}', m.group()).group(1)
-            if 'References' in title:
+            if re.search(heading_re(*i18n.variants('pdf.references')), title):
                 tagged.append((m, 'references', None, None))
             else:
                 tagged.append((m, 'extra', None, None))
@@ -234,19 +254,23 @@ def fix_all(content):
     # numeric \ref is undefined for \chapter* and can otherwise inherit the
     # preceding chapter counter.
     frontmatter_refs = {
-        'sec-chap-installation': 'Installation',
-        'sec-chap-notation': 'Notation',
-        'sec-chap-introduction': 'Introduction',
+        'sec-chap-installation': _h1('chapter_installation/index.md'),
+        'sec-chap-notation': _h1('chapter_notation/index.md'),
+        'sec-chap-introduction': _h1('chapter_introduction/index.md'),
     }
+    chapter = i18n.t('pdf.chapter')
     for label, title in frontmatter_refs.items():
         content = content.replace(
-            f'Chapter~\\ref{{{label}}}', f'\\hyperref[{label}]{{{title}}}')
+            f'{chapter}~\\ref{{{label}}}', f'\\hyperref[{label}]{{{title}}}')
 
     # ── Phase 5: Page numbering ──
     content = add_frontmatter_page_numbering(content)
 
+    # The first numbered chapter, by its title in the source (English, or a
+    # translation's).
     first_chapter = re.search(
-        r'\\setcounter\{chapter\}\{0\}\n\\chapter\{Preliminaries\}', content)
+        r'\\setcounter\{chapter\}\{0\}\n\\chapter\{'
+        + heading_re(_h1('chapter_preliminaries/index.md')) + r'\}', content)
     if first_chapter:
         content = (content[:first_chapter.start()] +
                   '\\pagenumbering{arabic}\\setcounter{page}{1}\n' +

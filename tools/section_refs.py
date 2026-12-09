@@ -28,7 +28,7 @@ from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from d2l_preprocess import CHAPTER_NUMBERING  # noqa: E402
+from d2l_preprocess import CHAPTER_NUMBERING, CHAPTER_NUMBERING_BY_PROFILE  # noqa: E402
 
 # `§{label}` / `§{num:label}`. The label group is permissive so a malformed
 # token ("§{sec x}", "§{}") is still matched and reported, never left as text.
@@ -79,10 +79,14 @@ def format_number(nums):
 
 
 @lru_cache(maxsize=None)
-def _label_table(root):
-    """({label: (rel, nums or None)}, {(nums tuple): label}) for the corpus."""
+def _label_table(root, profile=None):
+    """({label: (rel, nums or None)}, {(nums tuple): label}) for the corpus.
+
+    In the active profile's numbering, or in `profile`'s."""
+    numbering = (CHAPTER_NUMBERING if profile is None
+                 else CHAPTER_NUMBERING_BY_PROFILE[profile])
     by_label, by_number = {}, {}
-    for rel, nums in CHAPTER_NUMBERING.items():
+    for rel, nums in numbering.items():
         p = Path(root) / rel
         if not p.exists():
             continue
@@ -95,8 +99,8 @@ def _label_table(root):
     return by_label, by_number
 
 
-def label_table(root='.'):
-    return _label_table(str(Path(root).resolve()))
+def label_table(root='.', profile=None):
+    return _label_table(str(Path(root).resolve()), profile)
 
 
 def resolve_label(label, root='.'):
@@ -120,7 +124,11 @@ def resolve_label(label, root='.'):
 # instead, which reads the committed map below. The map is the numbers the
 # committed SVGs carry: `make figures` rewrites it (only when a number
 # changed) and the change re-renders every diagram; `make html` refuses to
-# render while the map disagrees with CHAPTER_NUMBERING.
+# render while the map disagrees with CHAPTER_NUMBERING. The map and the
+# SVGs carry the RELEASE book's numbers whatever the active profile
+# (tools/book_profile.py): the committed cards serve d2l.ai, and the staging
+# site shows them as they are.
+DIAGRAM_PROFILE = 'release'
 NUMBERS_JSON = 'diagrams/section-numbers.json'
 # A hardcoded section or chapter number in diagram code: "§14.3",
 # "§§7.5–7.6", "Chapter 13".
@@ -129,7 +137,7 @@ _DIAGRAM_NUM_RE = re.compile(r'§+\s?\d|\bChapters?\s+\d')
 
 def numbers_map(root='.'):
     """{label: "N" or "N.k"} for every numbered chapter and section."""
-    by_label, _ = label_table(root)
+    by_label, _ = label_table(root, DIAGRAM_PROFILE)
     return {lab: format_number(nums) for lab, (rel, nums)
             in sorted(by_label.items()) if nums}
 

@@ -243,6 +243,9 @@ framework.
 | Publish a data file for a `DATA_HUB` entry | [4.13](#413-publish-a-data-artifact-data_hub) |
 | Delete data files no branch or tag names | [4.13a](#413a-pruning-unreferenced-lm-data) |
 | `make html` says outputs are stale | [4.12](#412-diagnose-a-stale-or-failing-freshness-gate) |
+| Build a translated edition, or build in another checkout | [4.14](#414-build-a-translated-edition-or-in-any-checkout) |
+| Build or publish the staging book (new Language Models part) | [4.16](#416-the-two-books-release-and-staging) |
+| Cut an English release tag (`en-YYYY.MM.DD`) | [4.15](#415-cut-an-english-release) |
 
 ### 4.1 Render the book on a laptop
 
@@ -592,11 +595,26 @@ make upload-r2-dry-run        # what would upload to the staging-d2l bucket
 make upload-r2                # incremental upload of _book/ (needs .env, aws)
 make upload-r2-delete         # also delete bucket objects missing from _book/
 make upload-r2-full R2_BUCKET=temporary-d2l   # another bucket, full upload
+make upload-r2-delete R2_BUCKET=d2l-en         # production: d2l.ai and en.d2l.ai
+                              # (keys in ~/.config/cloudflare/d2l-buckets.env)
 make publish-colab            # rebuild hosted notebooks, force-push the orphan
                               # `notebooks` branch, verify it
 python3 tools/create_forum_topics.py           # pages without a forum link (dry run)
 python3 tools/create_forum_topics.py --create  # create topics, insert the links
 ```
+
+Buckets: `staging-d2l` serves d2l.smola.org and is the default; `d2l-en`
+serves d2l.ai and en.d2l.ai. The staging site shows the staging book (`make
+html PROFILE=staging` first), the production buckets the release book; the
+upload refuses the other one ([4.16](#416-the-two-books-release-and-staging)). The previous edition stays in `d2l-en-v2` at
+en-v2.d2l.ai, linked as "English (old)" at the bottom of the navbar's
+language menu (`_quarto.yml`), with "中文 (第一版)" at zh-v1.d2l.ai; other
+languages' old editions go under the same divider when their new sites
+launch. That static menu is only the fallback for a failed load of
+`languages.json`; keep English first and the rest of each group sorted by the
+name it shows, as `l10n menu` sorts the runtime list (Latin-script names first,
+then the other scripts). The language buckets (`d2l-<code>`: `d2l-zh`, `d2l-ru`,
+`d2l-ja`, ...) share the `d2l-buckets.env` keys.
 
 Rules: the `notebooks` branch is an orphan serving branch; never open a PR
 from it or merge it. Forum topics need the key in
@@ -740,6 +758,168 @@ downloaded keep working).
 
 Tests: `tools/test_prune_lm_data.py` (in `make test-lm`). Credentials and
 failures: as `make upload-data` above.
+
+### 4.14 Build a translated edition, or in any checkout
+
+A translated edition is an English release with its prose replaced; it never
+executes code. The `l10n build` tool of
+[d2l-localization](https://github.com/smolix/d2l-localization) does the
+following, and any checkout of d2l-neu builds the same way:
+
+```bash
+git worktree add /scratch/d2l-ja en-2026.12.01        # the pinned English tag
+cd /scratch/d2l-ja
+for v in .venv-build .venv-pytorch .venv-jax .venv-tensorflow .venv-mxnet .venv-lm .env data; do
+  ln -s /home/smola/d2l-neu/$v $v                     # shared, read-only
+done
+git lfs pull                                          # if images are pointers
+cp -r <ja>/book/chapter_* .                           # translated .md, same paths, same code
+export D2L_LANG=ja D2L_LOCALE_FILE=<ja>/strings.yml
+ulimit -u 8000
+make html                                             # quick test
+make all-quick                                        # HTML, PDFs, slides, notebook zips
+```
+
+What the build needs: the checkout itself (no git history beyond it), the
+symlinked venvs, `data/` and `.env`, and nothing else untracked. A symlinked
+`.venv-*` is never synced from that tree (`make/venvs.mk`), so the fresh
+mtimes of its `pyproject.toml` cannot trigger a `uv sync` of the venvs
+another checkout owns. Notebooks are only generated, never executed, so the
+editable `d2l` path in the shared venvs does not matter.
+
+The language switch:
+
+- `D2L_LANG=<code>`: the ISO 639-1 code (default `en`).
+- `D2L_LOCALE_FILE=<path>`: a YAML file with the schema of
+  [`i18n/en.yml`](../i18n/en.yml) whose keys override English key by key; a
+  key it lacks stays English. Without it, `i18n/<code>.yml` is used if it
+  exists. `python3 tools/i18n.py check <file>` validates one (unknown keys,
+  placeholders, setting types); `python3 tools/i18n.py show` prints the
+  effective catalog.
+
+The catalog holds every UI string the build emits outside the chapter
+sources (navbar, the injected `_d2l-*.html` scripts, the slide index and
+deck chrome, PowerPoint and Beamer covers and footers, PDF front matter,
+notebook-zip README) and the settings: `lang` (BCP-47, given to Quarto so its
+own UI and search are localized), `dir` (`ltr`/`rtl`), `fonts.html.*` and
+`fonts.pdf.*` (a CJK font loads xeCJK; the build host needs TeX Live's xeCJK,
+Ubuntu `texlive-lang-cjk`; an Arabic-script font, `fonts.pdf.arabic`, switches
+the PDFs and Beamer decks to LuaLaTeX with babel, build-system §6.6c),
+`fonts.emphasis` (`italic`, or `bold` for scripts
+without italics: `*…*` in HTML, PDFs and Beamer), `pdf.lang`, `site.hosts`,
+`forum.mode`, `forum.category`, and `quarto.<key>` overrides of Quarto's
+language strings. `make html` first runs `tools/i18n.py render`: it renders
+the `_d2l-*.html` templates (`{{t:key}}`, `{{tjs:key}}`) into `_i18n/`, the
+404 page into `404.qmd`, the effective catalog into `_i18n/catalog.json`
+(which the PDF, slide and PowerPoint/Beamer rules depend on, so a language
+switch rebuilds them), and localizes `_quarto.yml` in place: navbar labels,
+the language menu's fallback links, and a delimited block with `lang`, `dir`
+and `language:` at the end; and the title of `references.qmd`
+(`pdf.references`, the HTML bibliography page and its sidebar entry). A
+`dir: rtl` locale's head include also gets the CSS that turns Quarto's
+page arrows, sidebar chevrons and breadcrumb dividers to the reading
+direction (build-system §6.6c). English renders every include byte for byte
+as the template's English text and leaves `_quarto.yml` and
+`references.qmd` as committed; an English run after a localized one
+restores them.
+
+What stays as it is:
+
+- A translated `.md` replaces the English file at the same path; a file
+  without a translation stays English. The page `index.md` is a source
+  like any other and is translated the same way.
+- Code cells must be byte-identical to English. Prose is outside every
+  fingerprint, so a translated tree passes the freshness gate with the
+  English `outputs/` store unchanged (`make audit-outputs` shows no stale
+  notebook after `make notebooks`).
+- The build recognises the `## Exercises` heading, the `[Discussions](...)`
+  link, the slide-cover kicker `[Dive into Deep Learning · §N.M]{.kicker}`
+  and the book title in either English or the catalog's text
+  (`book.exercises_heading`, `book.discussions_link`, `book.title`).
+- Cross-reference words come from Quarto's language file for `lang` (or the
+  `quarto.crossref-*` overrides); `tools/fix_crossref_numbers.py` renumbers
+  them in that language. The PDFs get the same words (Quarto's `language:`
+  block) and `pdf.chapter` in the running heads (build-system §6.6d).
+- Figures, covers and code comments stay English. Hosted Colab/Kaggle
+  notebooks link to the English `notebooks` branch.
+
+The navbar's language menu is filled at page load from
+`https://d2l-data.smola.org/site/languages.json` (generated by
+d2l-localization; `site.languages_url`), current languages first, then a
+divider and the old editions, the build's own language marked. A current
+language links to the same page on its host when that language's `pages`
+list in languages.json has the page, and to its home page otherwise; no 404
+page or error rule is involved (the zone's plan has none). Every real upload
+to a production language bucket (`R2_BUCKET=d2l-<code>`) rewrites that
+language's `pages` from the uploaded `_book/` (`tools/update_language_pages.py`,
+keys in `~/.config/cloudflare/d2l-data.env`); the language list itself comes
+from d2l-localization (`l10n menu --upload`). If the fetch fails (offline),
+the static menu from `_quarto.yml` stays, each language linking to its home
+page. The d2l-data bucket sends CORS headers for https://d2l.ai,
+https://*.d2l.ai and https://d2l.smola.org.
+
+### 4.15 Cut an English release
+
+Translations build against tags `en-YYYY.MM.DD` (d2l-localization DESIGN §1).
+A tag is cut only from a state that builds without execution:
+
+```bash
+git switch main && git pull
+ulimit -u 8000
+make all-quick                              # records the green build in .all-quick.ok
+make release-check                          # the checks, no tag
+make release TAG=en-2026.12.01 DRY_RUN=1    # checks + the git commands it would run
+make release TAG=en-2026.12.01              # annotated tag, pushed over HTTPS (gh)
+```
+
+`tools/release.py` refuses unless: the tag is `en-YYYY.MM.DD` and new
+(locally and on origin); HEAD is on origin/main; no tracked file is modified
+and no untracked file sits under a build input (`chapter_*`, `outputs/`,
+`img/`, `static/`, `tools/`, `i18n/`, ...); `tools/audit_outputs.py` reports
+no stale, orphaned, missing or never-captured notebook and no locked
+notebook with code drift; no Git-LFS pointer file is under `img/`, `static/`
+or `outputs/`; and `.all-quick.ok` records an English `make all-quick` on a
+clean tree at this exact commit. The push goes to
+`https://github.com/smolix/d2l-neu.git` after `gh auth setup-git` (SSH needs a
+hardware key).
+
+### 4.16 The two books: release and staging
+
+Until the new Language Models part is ready, two books are built from this
+tree ([build-system §4.1a](build-system.md#41a-book-profiles-release-dlai-and-staging-d2lsmolaorg)):
+
+- **release** (default): d2l.ai, the PDFs, `make deploy`, the translations
+  and the `en-*` tags. The Language Models slot holds a short part page and
+  the first edition's *NLP: Pretraining* (ch. 18) and *NLP: Applications*
+  (ch. 19); Image Models is 20, the math appendix 21–26, Tools 27, the Attic
+  28–30.
+- **staging**: d2l.smola.org. The new Language Models part (ch. 18–31) and
+  today's numbering after it.
+
+```bash
+make html                          # release book
+make html PROFILE=staging          # staging book (switches _quarto.yml)
+make upload-r2 PROFILE=staging     # staging-d2l: needs a PROFILE=staging _book/
+make html                          # switch back: any make without PROFILE restores release
+```
+
+Rules:
+
+- Never commit `_quarto.yml` in the staging state; `python3
+  tools/book_profile.py check` says which state it is in, and `apply release`
+  restores it (any plain `make` does too).
+- New sections of the Language Models part go into `STAGING_NUMBERING` and
+  the commented `# @profile staging` lines of `_quarto.yml`.
+- Text outside that part that cites it wraps the reference in
+  `[...]{.content-visible when-profile="staging"}` (and, where a
+  first-edition section covers the topic, a `content-hidden` twin for
+  release).
+- Notebooks, the library, capture and `make audit-outputs` cover both
+  books at once; nothing needs re-running when you switch.
+- `upload_r2.sh` refuses a release build for `staging-d2l` and a staging
+  build for `d2l-<code>`. After `make html PROFILE=staging` the slides and
+  PDFs in `_book/` are whatever was last built (release); the incremental
+  upload leaves the decks already on the staging bucket in place.
 
 ## 5. Rules that bite
 

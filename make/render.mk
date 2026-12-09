@@ -11,6 +11,24 @@
 # rebuild-book-artifacts used to do.
 OUTPUT_MANIFESTS := $(wildcard outputs/*/*/*.json)
 
+# ── UI strings (i18n) ──────────────────────────────────────
+# The _d2l-*.html includes are templates of the UI strings in i18n/en.yml;
+# tools/i18n.py renders them into _i18n/ for the selected language (D2L_LANG,
+# D2L_LOCALE_FILE; English by default), localizes _quarto.yml and the title
+# of references.qmd, and writes _i18n/catalog.json, the effective catalog
+# that the PDF, slide, and notebook rules depend on. It runs on every make, but rewrites only files whose
+# content changes, so an unchanged language leaves their mtimes alone
+# (docs/build-guide.md §4.14).
+I18N_TEMPLATES := _d2l-favicon.html _d2l-tabs.html _d2l-notebooks.html \
+	_d2l-mobilenav.html _d2l-languages.html _d2l-slides-overlay.html
+I18N_FILES := $(addprefix _i18n/,$(I18N_TEMPLATES)) _i18n/catalog.json 404.qmd references.qmd
+
+$(I18N_FILES) &: FORCE
+	@python3 tools/i18n.py render
+
+.PHONY: i18n
+i18n: $(I18N_FILES)
+
 # ── HTML book ──────────────────────────────────────────────
 
 # ALLOW_STALE=1 turns the --verify-fresh gate below into a warning, for a
@@ -24,7 +42,7 @@ html: _book/index.html
 	@echo "Log:    $(LOGDIR)/html-$(TS).log"
 
 # Stage 1: preprocess d2l-en .md → .qmd + generate API docs
-.preprocess.stamp: $(SRC_MDS) tools/d2l_preprocess.py tools/preamble.py tools/gen_api_doc.py d2l/.built
+.preprocess.stamp: $(SRC_MDS) _quarto.yml tools/d2l_preprocess.py tools/book_profile.py tools/preamble.py tools/gen_api_doc.py d2l/.built
 	@mkdir -p $(LOGDIR)
 	@echo "=== Preprocessing .md → .qmd ==="
 	@{ python3 tools/d2l_preprocess.py $(SOURCE) . --primary pytorch \
@@ -40,7 +58,7 @@ index.qmd: | .preprocess.stamp
 	@test -f $@ || { rm -f .preprocess.stamp && $(MAKE) --no-print-directory .preprocess.stamp; }
 
 # Stage 2+3+4: inject (optional) + slides manifest + quarto render + fix numbering
-_book/index.html: .preprocess.stamp index.qmd _quarto.yml _d2l-theme.scss _d2l-style.css _d2l-tabs.html _d2l-notebooks.html tools/build_hosted_notebooks.py tools/inject_outputs.py d2l.bib $(OUTPUT_MANIFESTS) | .venv-build/.synced
+_book/index.html: $(I18N_FILES) .preprocess.stamp index.qmd _quarto.yml _d2l-theme.scss _d2l-style.css tools/build_hosted_notebooks.py tools/inject_outputs.py d2l.bib $(OUTPUT_MANIFESTS) | .venv-build/.synced
 	@mkdir -p $(LOGDIR)
 	@echo "=== Verifying committed outputs are fresh ==="
 	@python3 tools/audit_outputs.py --verify-fresh || \
@@ -80,6 +98,8 @@ _book/index.html: .preprocess.stamp index.qmd _quarto.yml _d2l-theme.scss _d2l-s
 		$(RENDER_V8_ENV) "$(CURDIR)/$(QUARTO)" render --to html; \
 		python3 tools/fix_crossref_numbers.py .; \
 		python3 tools/build_date.py --stamp _book/index.html; \
+		: 'Which book this is, for tools/upload_r2.sh (not uploaded).'; \
+		echo "$(PROFILE)" > _book/.d2l-profile; \
 		python3 tools/add_cfasync.py _book; \
 		tools/integrate_slides.sh; \
 		: 'PDFs are staged into _book/pdf by the pdf rule (PDF_RULE) itself.'; \
@@ -91,14 +111,15 @@ _book/index.html: .preprocess.stamp index.qmd _quarto.yml _d2l-theme.scss _d2l-s
 
 # ── PDFs (per-framework, parallel-safe) ───────────────────
 
-_pdf/%/.generated: $(SRC_MDS) tools/gen_pdf.py tools/d2l_preprocess.py tools/preamble.py tools/build_lib.py static/d2l-preamble.tex d2l.bib $(wildcard static/fonts/*)
+_pdf/%/.generated: $(SRC_MDS) _quarto.yml _i18n/catalog.json tools/gen_pdf.py tools/rtl.py tools/d2l_preprocess.py tools/preamble.py tools/build_lib.py static/d2l-preamble.tex d2l.bib $(wildcard static/fonts/*)
 	@mkdir -p $(LOGDIR)
 	@echo "=== Generating PDF sources for $* ==="
 	@python3 tools/gen_pdf.py $(SOURCE) _pdf/$* --framework $* 2>&1 | tee $(LOGDIR)/pdf-$*-gen-$(TS).log
 	@touch $@
 
-# PDF toolchain preflight: XeLaTeX (texlive-xetex) renders the .tex, and Quarto
-# shells out to rsvg-convert (librsvg2-bin) for every SVG→PDF. Both are easy to
+# PDF toolchain preflight: XeLaTeX (texlive-xetex) renders the .tex (LuaLaTeX,
+# texlive-luatex, for an Arabic-script locale: `tools/i18n.py pdf-engine`), and
+# Quarto shells out to rsvg-convert (librsvg2-bin) for every SVG→PDF. Both are easy to
 # be missing on a render box; without this the build failed deep inside quarto
 # with a cryptic "_pdf/<fw>/Dive-into-Deep-Learning.tex: No such file" instead
 # of naming the missing tool. Order-only prereq of every PDF target, so it runs
@@ -106,6 +127,8 @@ _pdf/%/.generated: $(SRC_MDS) tools/gen_pdf.py tools/d2l_preprocess.py tools/pre
 .PHONY: pdf-preflight
 pdf-preflight:
 	@command -v xelatex >/dev/null 2>&1 || { echo "ERROR: xelatex not found on PATH — install TeX Live (e.g. apt install texlive-xetex texlive-latex-recommended texlive-fonts-recommended) for PDF builds."; exit 1; }
+	@engine=$$(python3 tools/i18n.py pdf-engine) || exit 1; \
+	command -v $$engine >/dev/null 2>&1 || { echo "ERROR: $$engine not found on PATH — this locale's PDFs need it (e.g. apt install texlive-luatex fonts-noto-core)."; exit 1; }
 	@command -v rsvg-convert >/dev/null 2>&1 || { echo "ERROR: rsvg-convert not found on PATH — install librsvg2-bin (Quarto converts SVG→PDF with it)."; exit 1; }
 	@# Quarto stages each render session under $$TMPDIR (default /tmp), which on
 	@# this box is a small dedicated partition. Running out of it mid-render
@@ -124,7 +147,7 @@ pdf-preflight:
 			exit 1; \
 		fi; \
 	fi
-	@echo "PDF toolchain OK: $$(xelatex --version 2>/dev/null | head -1), rsvg-convert $$(rsvg-convert --version 2>/dev/null)"
+	@echo "PDF toolchain OK: $$($$(python3 tools/i18n.py pdf-engine) --version 2>/dev/null | head -1), rsvg-convert $$(rsvg-convert --version 2>/dev/null)"
 
 # Generate per-framework PDF rules (GNU Make only supports one % per pattern)
 define PDF_RULE
@@ -178,7 +201,7 @@ pdf-parts: $(PDF_PART_FILES)
 # inject that framework's committed outputs (gen_slides.py), so an output change
 # re-renders its decks and an unchanged store lets the recipe skip entirely — no
 # force-rm needed in rebuild-book-artifacts.
-_slides/%/.built: $(SRC_MDS) _d2l-slides.scss _d2l-slides-overlay.html tools/gen_slides.py tools/inject_outputs.py tools/d2l_preprocess.py tools/preamble.py tools/build_lib.py $$(wildcard outputs/$$*/*/*.json) | .venv-build/.synced
+_slides/%/.built: $(SRC_MDS) _quarto.yml _d2l-slides.scss _i18n/_d2l-slides-overlay.html _i18n/catalog.json tools/gen_slides.py tools/inject_outputs.py tools/d2l_preprocess.py tools/preamble.py tools/build_lib.py $$(wildcard outputs/$$*/*/*.json) | .venv-build/.synced
 	@mkdir -p $(LOGDIR)
 	@echo "=== Building $* slides ==="
 	@# pipefail is global (.SHELLFLAGS) so gen_slides.py's non-zero exit on a
@@ -203,7 +226,8 @@ slides-%: _slides/%/.built
 # redone when its .qmd or the converter is newer than its .pptx). The book's
 # right-sidebar "Slides" block links each deck's HTML, PDF, PowerPoint and
 # LaTeX versions.
-PPTX_TOOLS := tools/slides_to_pptx.py tools/pptx_fit.py static/logo-with-text.png
+PPTX_TOOLS := tools/slides_to_pptx.py tools/pptx_fit.py tools/rtl.py static/logo-with-text.png \
+	_i18n/catalog.json
 _slides/%/.pptx-built: _slides/%/.built $(PPTX_TOOLS) | .venv-build/.synced
 	@mkdir -p $(LOGDIR)
 	@echo "=== Building $* PowerPoint decks ==="
@@ -224,10 +248,12 @@ slides-pptx: $(addprefix slides-pptx-,$(FRAMEWORKS))
 # Each rendered deck also becomes <deck>.pdf and <deck>-latex.zip (the
 # self-contained Beamer source: .tex, D2L theme, fitted sizes, figures) via
 # tools/slides_to_beamer.py: pandoc's beamer writer, then up to 7 XeLaTeX
-# passes that shrink any frame running into the footer. Needs XeLaTeX;
-# incremental per deck like the PowerPoint step.
-BEAMER_TOOLS := tools/slides_to_beamer.py tools/slides_to_pptx.py \
-	tools/beamer/d2l-beamer.tex tools/beamer/outputs.lua static/logo-with-text.png
+# passes that shrink any frame running into the footer. Needs XeLaTeX
+# (LuaLaTeX for an Arabic-script locale); incremental per deck like the
+# PowerPoint step.
+BEAMER_TOOLS := tools/slides_to_beamer.py tools/slides_to_pptx.py tools/rtl.py \
+	tools/beamer/d2l-beamer.tex tools/beamer/outputs.lua static/logo-with-text.png \
+	_i18n/catalog.json
 _slides/%/.beamer-built: _slides/%/.built $(BEAMER_TOOLS) | .venv-build/.synced
 	@mkdir -p $(LOGDIR)
 	@echo "=== Building $* Beamer PDFs and LaTeX bundles ==="

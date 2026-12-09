@@ -25,7 +25,9 @@ CATEGORY = 5  # English Version
 
 
 def pages_without_link():
-    toc = open('_quarto.yml').read()
+    # Active profile's pages only (tools/book_profile.py comments out the rest).
+    toc = '\n'.join(line for line in open('_quarto.yml').read().split('\n')
+                    if not line.lstrip().startswith('#'))
     for qmd in re.findall(r'(chapter_[^\s]+\.qmd)', toc):
         path = qmd.replace('.qmd', '.md')
         if path.endswith('/index.md'):

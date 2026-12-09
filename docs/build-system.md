@@ -540,8 +540,8 @@ labelled like `def` blocks.
 
 ### 3.4a Build-only library sources (`LIB_ONLY_FILES`)
 
-`build_lib.py` scans exactly the files in `CHAPTER_NUMBERING` — not a
-directory glob — plus an explicit `LIB_ONLY_FILES` list (defined next to the
+`build_lib.py` scans exactly the files in `ALL_CHAPTER_FILES` (both book
+profiles' chapters, §4.1a) — not a directory glob — plus an explicit `LIB_ONLY_FILES` list (defined next to the
 file-list construction in `tools/build_lib.py`). A build-only source is a
 `chapter_*/…​.md` file that carries `#@save` blocks for the library but is not
 part of the rendered book: no `_quarto.yml` entry, no `CHAPTER_NUMBERING`
@@ -557,12 +557,18 @@ uses one of their symbols at import time). Members:
   into the tokenizer's class block, on which about 50 PyTorch/JAX notebooks
   depend, so dropping them would stale those notebooks with no code change.
   Delete the file at the next full re-execution.
-- `chapter_lm-encoders/legacy-datahub-lib.md` keeps the `DATA_HUB` entries of
-  the two retired NLP chapters (SNLI, IMDb, GloVe, fastText `wiki.en`),
-  byte-for-byte. Dropping them would change the `DATA_HUB` shard and mark
-  every downloading notebook stale (147 notebooks over the four frameworks
-  in 2026-11); a chapter-19 section that registers one of them moves the
-  block there verbatim. The rest go at the next full re-execution.
+- `chapter_natural-language-processing-pretraining/legacy-transformer-lib.md`
+  carries what the first-edition NLP chapters of the release book (§4.1a)
+  need from sections rewritten or retired since: the frozen 2017-era
+  Transformer encoder (`TransformerEncoderBlock`, `AddNorm`,
+  `PositionWiseFFN`, all four frameworks) under `BERTEncoder`, the
+  TensorFlow/MXNet attention primitives it calls, and
+  `show_list_len_pair_hist`. Restored 2026-12-02 from
+  `legacy-attention-lib.md` and `seq2seq.md` at 283347adc; no other source
+  defines these names. Delete it with those chapters. (The DATA_HUB entries
+  that `chapter_lm-encoders/legacy-datahub-lib.md` kept for them went back to
+  their original cells and that file was deleted; every existing shard stayed
+  byte-identical.)
 - `chapter_computational-performance/legacy-multigpu-lib.md` (early) carries
   the tensorflow/mxnet `split_batch`, `resnet18` and `evaluate_accuracy_gpus`
   that the Image Models part still calls.
@@ -1071,15 +1077,19 @@ Two consequences worth knowing:
   Preface uses this form and remains `None` in `CHAPTER_NUMBERING` for source
   preprocessing.
 
-Current tail of the map (2026-11-11 layout): **Language Models** = chapters
-**18–31** (`chapter_lm-*`), **Image Models** = **32**; the **Mathematics for
+Current tail of the map (2026-11-11 layout; this is the **staging** profile,
+§4.1a, whose release counterpart puts the first-edition NLP chapters at 18–19
+and numbers Image Models 20, math 21–26, Tools 27, Attic 28–30):
+**Language Models** = chapters **18–31** (`chapter_lm-*`), **Image Models** =
+**32**; the **Mathematics for
 Deep Learning** part is chapters **33–38** (Linear Algebra 33, Calculus 34,
 Optimization 35, Probability & Statistical Learning 36, Information Theory 37,
 Dynamics 38) — each group's `index.md` is the chapter, its siblings the `N.k`
 sections — the **Tools for Deep Learning** appendix is chapter **39**, and the
 **Attic** closes the book: GP **40**, HPO **41**, RecSys **42** (it moved
 behind Tools on 2026-11-11; the two NLP chapters that were **43** and **44**
-were retired on 2026-11-14, their `seq2seq.md` moving to §12.2). The PDFs
+were retired on 2026-11-14, their `seq2seq.md` moving to §12.2, and came
+back on 2026-12-02 as the release profile's Language Models slot). The PDFs
 number these chapters exactly as the HTML does: since
 2026-11-11 `fix_latex.py` emits no `\appendix` and letters nothing (the math
 part used to print as appendices A–F, Tools as G); each part keeps its
@@ -1106,6 +1116,90 @@ there is a matching guard in `gen_pdf.py`. `fix_latex.py` Phase 2 writes
 `\setcounter{chapter}{N-1}` from the map before every chapter, so the PDF's
 chapter numbers are the map's; `tools/test_fix_latex.py` checks this on a
 synthetic book (no `\appendix`, 33/39/40 for math, Tools and GP).
+
+### 4.1a Book profiles: release (d2l.ai) and staging (d2l.smola.org)
+
+One source tree builds two books (author ruling 2026-12-02). They differ only
+in the Language Models slot:
+
+| Profile | Site | Language Models slot | Image Models | Math | Tools | Attic |
+|---|---|---|---|---|---|---|
+| `release` (default) | d2l.ai (`d2l-en`), PDFs, `make deploy`, translations, `en-*` tags | part page + first-edition *NLP: Pretraining* (18) and *NLP: Applications* (19) | 20 | 21–26 | 27 | 28–30 |
+| `staging` | d2l.smola.org (`staging-d2l`) | the new part, `chapter_lm-*` (18–31) | 32 | 33–38 | 39 | 40–42 |
+
+**Selecting one.** `make <target> PROFILE=staging` (default `release`). The
+Makefile exports `D2L_PROFILE` (read by the tools) and `QUARTO_PROFILE` (read
+by Quarto), and at parse time runs `tools/book_profile.py apply $(PROFILE)`.
+
+**Table of contents.** Quarto's own profile files cannot hold the variant:
+Quarto *concatenates* a profile's `book.chapters` list with the base list
+(tested with Quarto 1.9), and d2l-localization reads the book structure from
+`_quarto.yml`. So `_quarto.yml` carries both variants of the Language Models
+part between `# @profile release` / `# @profile staging` / `# @profile end`
+marker lines, the inactive variant commented out; `book_profile.py apply`
+toggles the comments in place and rewrites the file only when it changes (so
+a profile switch re-triggers `.preprocess.stamp`, PDF sources and slides,
+which depend on `_quarto.yml`). The committed file is always in the release
+state: a plain `make` restores it, `tools/book_profile.py check` verifies it,
+and `release.py` refuses a dirty tree. Edit both variants' lines when the
+part changes; tools that read `_quarto.yml` as text skip comment lines.
+
+**Numbering.** `tools/d2l_preprocess.py` keeps the staging map as the literal
+`STAGING_NUMBERING` and derives `RELEASE_NUMBERING` from it: the
+`LEGACY_LM_NUMBERING` entries replace the `chapter_lm-*` entries and every
+later chapter moves up by the difference in chapter count.
+`CHAPTER_NUMBERING` is the active profile's map
+(`CHAPTER_NUMBERING_BY_PROFILE[PROFILE]`), so the HTML numbering,
+`fix_crossref_numbers.py`, `gen_pdf.py`/`fix_latex.py` (PDF order and
+numbers), `gen_slides.py` (decks and kickers), `build_slides_index.py`,
+`build_part_pdfs.py` and `check_book_artifacts.py` all follow the profile.
+The §4.1 invariant holds per profile and `tools/test_book_profile.py` checks
+it for both. The active profile is `$D2L_PROFILE`, else the state
+`_quarto.yml` is in, so a tool run by hand agrees with the TOC on disk.
+
+**Profile-independent on purpose.** The library (`build_lib.py`), notebook
+generation, execution, the store and the freshness audit cover the union of
+both profiles (`ALL_CHAPTER_FILES`: the staging order with the legacy
+chapters just before `chapter_lm-*`), so `make audit-outputs` and the gate
+are the same in both. A name both parts `#@save` resolves to the Language
+Models copy (last writer); today only PyTorch `TokenEmbedding`, whose two
+copies are identical. A label both parts define (`subsec_negative-sampling`)
+is fine because they never render together; `lint_source.py --corpus`
+allows exactly that case. The slide-card diagrams (`diagrams/*.mjs`,
+`diagrams/section-numbers.json`) and their committed SVGs carry the release
+numbers in both profiles (`section_refs.py` `DIAGRAM_PROFILE`).
+
+**Profile-specific prose.** Chapter sources use Quarto's conditional
+content, which also removes the cross-references inside it before Quarto
+resolves them (no unresolved-reference warning in the other profile):
+
+```markdown
+[(:numref:`sec_lm_bert`)]{.content-visible when-profile="staging"}
+[:numref:`sec_word2vec`]{.content-hidden when-profile="staging"}[:numref:`sec_lm_word_embeddings`]{.content-visible when-profile="staging"}
+```
+
+Do not let such a span follow a citation directly (`:cite:`X`[...]{...}`):
+the citation becomes `[@X]` and pandoc reads `[@X][...]` as a reference link,
+so the span is never hidden; put the span before the citation. Pandoc also
+drops a span's leading space or line break (`word[ (…)]{…}` renders
+"word(…)"): start the span with an escaped, non-breaking space,
+`word[\ (…)]{…}`, or break the line before the `[` when the text after the
+span starts with a space anyway. The API page
+(`gen_api_doc.py`) drops the "Defined in" reference of a symbol whose page
+the active profile does not render. A reference from a page of both profiles
+into the Language Models part must be wrapped this way (pointing at a first-edition section in release where one
+covers the topic). PDFs render without a profile, i.e. as release. The
+landing page `index.md` uses `<!-- @profile staging -->` … `<!-- @profile
+end -->` blocks (the Language Models card is staging-only) and
+`@@chapters:<part dir>@@`, which `convert_index` replaces with the part's
+chapter range in the active numbering. The preface's book-structure figure
+exists twice (`img/front-book-org.svg`, `img/front-book-org-staging.svg`,
+`tools/gen_mdl_front_figures.py`).
+
+**Uploads.** `make html` writes `_book/.d2l-profile` (not uploaded);
+`tools/upload_r2.sh` refuses to put a release build on `staging-d2l` or a
+staging build on a `d2l-<code>` bucket (`D2L_ALLOW_PROFILE_MISMATCH=1`
+overrides).
 
 ### 4.2 The one index that matters: cell-id → output
 
@@ -1932,6 +2026,201 @@ the math part alone had 187 overfull boxes over 10pt instead of 25. Code and
 cell output wrap via fvextra either way (§6.6). The `pdf:` block in the HTML
 `_quarto.yml` is not used by any build (the PDFs render from `gen_pdf.py`'s
 generated project) and still says A4.
+
+### 6.6c Right-to-left PDFs and decks: LuaLaTeX with babel (Arabic script)
+
+XeLaTeX with fontspec cannot set Arabic: it has one font per family and no
+per-script switch inside a paragraph, so the Latin terms, code and math of an
+Arabic paragraph come out in the wrong font or as missing glyphs, and pandoc's
+`dir: rtl` does nothing useful under it. A locale written in Arabic script
+(ar, fa, ur) therefore builds its PDFs, part PDFs and Beamer decks with
+**LuaLaTeX and babel**. It opts in with two catalog settings (system fonts;
+`fc-list` must find them):
+
+```yaml
+dir: rtl
+fonts.pdf.arabic: "Noto Naskh Arabic"       # body text
+fonts.pdf.arabic_sans: "Noto Sans Arabic"   # headings, Beamer decks, code comments
+```
+
+Either key set makes `i18n.pdf_engine()` (`python3 tools/i18n.py pdf-engine`)
+answer `lualatex`; unset (English and every other language) it answers
+`xelatex` and nothing below happens, so their generated `_quarto.yml`,
+preambles and decks stay byte for byte as before. `i18n.rtl_pdf()` validates
+the settings: the language needs a babel name in `tools/rtl.py` (`BABEL`),
+`dir: rtl`, and no `fonts.pdf.cjk` (xeCJK needs XeLaTeX); `tools/i18n.py
+check` reports the same problems. The build host needs `texlive-luatex` and
+the fonts (`fonts-noto-core`); `make pdf-preflight` checks the engine.
+
+What changes for such a locale (the code is in `tools/rtl.py`):
+
+- **`gen_pdf.py`** writes `pdf-engine: lualatex`, no `mainfont`/`sansfont`/
+  `monofont` lines and no `lang`/`dir` (pandoc would load bidi or a second
+  babel), Quarto's `language:` block as for every localized PDF (§6.6d; the
+  captions read "الشكل 2.2"), and two generated headers in
+  place of `static/d2l-preamble.tex`: `static/d2l-rtl-preamble.tex`
+  (`rtl.book_preamble`) and `static/d2l-preamble-luatex.tex`
+  (`rtl.luatex_preamble`: `d2l-preamble.tex` without its XeTeX-only font
+  fallback block, from `% Characters the book's fonts lack.` through
+  `\XeTeXinterchartokenstate=1`; it fails if that block moves).
+- **`build_one_pdf.sh`** and **`build_part_pdfs.py`** compile with the engine.
+- **`slides_to_beamer.py`** appends `rtl.beamer_preamble` to the deck header,
+  compiles with the engine, and the bundle README names LuaLaTeX. The deck's
+  Arabic sans gets `Scale=` from `rtl.match_scale` (its alef as tall as
+  Source Sans 3's capitals: 0.92 for Noto Sans Arabic; docs/slides.md).
+- **`slides_to_pptx.py`** (for any `dir: rtl` locale) sets `rtl="1"` and right
+  alignment on every paragraph with a right-to-left letter (`rtl.rtl_pptx`,
+  after `pptx_fit`); pandoc's pptx writer leaves them left to right. Code
+  stays left to right: code blocks (Consolas runs only, no bullet) keep their
+  direction even with an Arabic letter in them; inline code in a
+  right-to-left paragraph is wrapped in LEFT-TO-RIGHT EMBEDDING U+202A ...
+  POP DIRECTIONAL FORMATTING U+202C and gets Consolas as its complex-script
+  font too (without them the bidi algorithm set the numbers of
+  `(256, 1, 28, 28)` in reverse order, moved the `)` of `data.describe()` to the far end, and
+  set digits next to Arabic in the Arabic sans). A list item with no
+  right-to-left letter (inline code or math only) in a text body with Arabic
+  turns too, so its number sits in the right-to-left list; in an
+  `mc:Fallback` (math as plain text, the copy LibreOffice shows) such a
+  paragraph turns only where its `mc:Choice` counterpart did, so display
+  equations stay put. The Beamer decks and the book need no such step:
+  babel's `\foreignlanguage{english}` around `\texttt` (the preamble's
+  `\texttt`) already sets inline code left to right.
+
+The preamble, and why each part is there (each fixes a failure seen in the
+Arabic test renders, 2026-11):
+
+- `babel` with `bidi=basic,layout=tabular.lists.graphics.captions`, the
+  language as main (`onchar=ids fonts`) and English for Latin runs
+  (`hyphenrules=nohyphenation`: a hyphen in a right-to-left line lands on the
+  wrong side of the word). The book's Latin fonts become `\babelfont`s, and
+  `\setmathrm`/`sf`/`tt` keep them for `\mathrm` and friends (unicode-math
+  otherwise takes the Arabic text font).
+- The Arabic fonts use `Renderer=HarfBuzz`: luaotfload's node mode with
+  babel's onchar switching and unicode-math ends some paragraphs with a node
+  list LuaTeX's line breaker rejects (`invalid list tail`).
+- The Beamer decks differ from the book in three settings
+  (`rtl.beamer_preamble`), because the book's stopped about one deck in five
+  under LuaTeX 1.17 / babel 24.1 (TeX Live 2023) with node-list errors in
+  list items and table cells that hold inline math (`Infinite glue
+  shrinkage`, `invalid list tail`, `trying to delete an attribute
+  reference`). Latin runs in the Arabic text switch the language only
+  (`onchar=ids`, no font switch) and take their glyphs from the Arabic
+  fonts' fallback chains (`d2lfbsf`, and `d2lfbsfbf` with Source Sans 3 Bold
+  for the bold shape, at the Arabic font's scale). The Arabic fonts are
+  shaped in luaotfload's node mode: without the font switching it is
+  HarfBuzz that breaks those cells and items. `\rmfamily` is the Arabic sans:
+  a `\textrm{GPU}` in math would otherwise leave Noto Naskh with no glyphs
+  of its own, and LuaTeX stops on a font with an empty subset. With these
+  settings the 37 Arabic decks that failed build (d2l-localization 9c525e7,
+  2026-11-29).
+- They are loaded **by file** (`rtl.resolve` asks `fc-list` at generation
+  time): the Beamer build sets `OSFONTDIR=static/fonts`, and luaotfload then
+  rebuilds its name database without the system fonts and finds no
+  "Noto Naskh Arabic". The Beamer bundle falls back to the name when the file
+  is not where it was (`\IfFileExists`).
+- luaotfload fallback chains (`\directlua`, fonts found with kpathsea) take
+  over from the XeTeX inter-character classes: DejaVu Sans, Noto Sans Math,
+  Noto Sans SC and Devanagari subsets from `static/fonts/`, after the Latin
+  text font for the Arabic families (Naskh lacks `•` and Greek), with Latin
+  Modern Sans last so a chain is never empty.
+- babel's per-character font mapping runs in math mode too, where fvextra's
+  line-break arrow sets its font and LaTeX refuses `\sffamily`; `\bbl@mapdir`
+  is wrapped in `\ifmmode`.
+- Code blocks, cell output, `\texttt` and the bibliography are set as English
+  left-to-right text (`\AtBeginEnvironment`), the bibliography with italic
+  `\emph` even under `fonts.emphasis: bold`. In math `\texttt` keeps its
+  plain meaning (`\[\texttt{mask} = …\]`): the language switch selects a
+  font family, which LaTeX refuses in math mode. So are URLs (`\UrlFont`):
+  url.sty sets them in math mode, where the Arabic font has no Latin letters
+  and luaotfload's fallbacks do not apply.
+- Caption names come from babel's language file (`\setlocalecaption`), with
+  the locale's Quarto words (`quarto.crossref-fig-title`, `-tbl-title`,
+  `-ch-prefix`, `-apx-prefix`, `section-title-references`,
+  `toc-title-document`) in place of babel's. Quarto's own `\figurename` and
+  `\contentsname` do not hold: babel sets its names again whenever a code
+  block's `\selectlanguage{english}` ends, so figures after the first code
+  block were captioned "شكل" instead of "الشكل", and the running heads read
+  "باب 9" while the text says "الفصل 9". The babel names are applied once
+  more at the end of `\begin{document}`, after Quarto's English defaults.
+- Equation numbers go on the left, as books in Arabic script set them:
+  amsmath's `leqno` switch, `\csname tagsleft@true\endcsname` (`\tag`s
+  too; `\eqref` keeps its parentheses in reading order). babel's
+  `bidi=basic` leaves them at the right margin, the start of a right-to-left
+  line.
+
+Test renders (2026-11-29; Arabic at en-2026.11.27 through d2l-localization's
+build-time copy of this code; LuaHBTeX 1.17, babel 24.1). The full PyTorch
+book (2,753 pages with the chapters translated so far) and the Basics,
+Advanced and Mathematics part PDFs each compile in three LuaLaTeX passes of
+about 10 minutes for the book. The log's only `Missing character`s are the
+ones the English XeLaTeX build has too: 🚀 and ױ in Inconsolata, ȩ in Source
+Serif. An Arabic Beamer deck (linear regression, 19 frames) fits with no
+overflow and no missing glyphs. Its LaTeX bundle compiles standalone with
+`lualatex`, falling back to TeX Live's Source Sans Pro. Before the Arabic
+sans was scaled to the Latin one (2026-11-29), decks fitted about one size
+step smaller than English (mean frame 8.9 pt against 9.7 pt over six decks;
+9.65 pt since). Tests: `RightToLeft` in `tools/test_i18n.py`.
+
+**The HTML book and the reveal.js decks** of a `dir: rtl` locale need no
+LuaLaTeX, only CSS. Quarto writes `dir="rtl"` and mirrors the layout, but
+not its directional icons: the previous/next page links read "previous ←"
+and "next →", against the reading direction; a collapsed sidebar section's
+chevron pointed right; and Bootstrap floats the breadcrumb divider to the
+left end of the item it precedes. `i18n.RTL_HTML_CSS`, which
+`_head_extras` adds to `_i18n/_d2l-favicon.html` only for `dir: rtl`,
+mirrors the two arrows, turns the collapsed chevron to the left (expanded
+stays down), and sets the divider "<" before its item. Every selector starts
+with `[dir=rtl]`, and English gets no rule, so its pages are unchanged. The
+decks (`gen_slides._localized_deck_css`, `i18n.RTL_DECK_CSS`) fill their
+progress bar from the right; they have no arrow controls (`controls:
+false`). reveal.js's own `rtl` option is not used: it sets the slides in
+`font-family: sans-serif` and makes the left arrow key go forward.
+
+### 6.6d Localized PDFs: Quarto's words, the chapter word
+
+The HTML book takes Quarto's words in the language ("図 1.5", "式 2.3",
+"目次") from Quarto's language file for `lang` and the `quarto.*`
+overrides. The PDF project `gen_pdf.py` writes sets `lang` only from
+`pdf.lang`, which a language babel lacks under XeLaTeX (Japanese) leaves
+unset, so before 2026-11-29 a translated PDF printed "Figure 1.5:",
+"Figure~\ref", "Table~\ref", "Equation~\ref" and "Table of contents".
+Now every localized PDF `_quarto.yml` ends with a `language:` block of
+`i18n.quarto_words()`: Quarto's language file for `lang` where it differs
+from Quarto's English, then the `quarto.*` overrides (the words the HTML
+shows; `{}` for English, so the English file is unchanged). Quarto has no
+file for some codes (Ukrainian is `ua` there, not `uk`; none for Arabic):
+such a locale sets the `quarto.crossref-*`, `section-title-references` and
+`toc-title-document` keys itself.
+
+The bibliography's title is `pdf.references` in the PDF (`gen_pdf.py`
+writes the PDF project's own `references.qmd`) and, since 2026-11-29, in the
+HTML book too: `tools/i18n.py render` rewrites the title line of the tracked
+`references.qmd` (`i18n.references_page()`), which is also the sidebar
+entry and the page's `<title>`. Before, the localized sites showed
+"References" there. English writes the committed file unchanged (only files
+whose content changes are written), and the file is one of `I18N_FILES`, so
+a language switch re-renders the HTML.
+
+The chapter openings and running heads ("CHAPTER 1. …") come from book.cls's
+`\chaptername`, which babel sets only for a `pdf.lang` it has a module for.
+So a localized XeLaTeX PDF also gets `\AtBeginDocument{\renewcommand*
+\chaptername{<pdf.chapter>}}` in `static/d2l-i18n-preamble.tex` (not with
+TeX special characters in the word; an Arabic-script PDF sets its names
+through babel, §6.6c). The section and chapter references (`pdf.section`,
+`pdf.chapter`) were already the locale's. Word order where the number
+comes first or inside ("第 1 章") is d2l-localization's `xref.*` templates.
+
+The version line on the back of the cover is `{\small <pdf.version>}`, with
+a space after `\small` unless the text starts with a control sequence: under
+LuaTeX an Arabic letter is a letter, and `\smallكتاب` was one undefined
+control sequence.
+
+Checked on Japanese and Arabic PDFs built from translated chapters
+(2026-11-29): no English caption, reference, contents or running-head word
+is left (`pdftotext` against Figure/Table/Equation/Chapter/Section/
+Contents/References); English `_quarto.yml` and preambles are byte for byte
+as before. Tests: `test_quarto_words`, `test_gen_pdf_language_block`,
+`VersionPage` in `tools/test_i18n.py`.
 
 ### 6.7 Resource-aware scheduling (GPU / CPU / RAM autodetect)
 

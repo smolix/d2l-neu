@@ -348,7 +348,7 @@ $$
 $$
 
 Notice that the entropy depends on $p$ alone; only the KL divergence depends
-on the model $q$. By Gibbs' inequality :eqref:`eq_mdl-exp_family_gibbs`, the
+on the model $q$. By Gibbs' inequality (:numref:`subsec_mdl-max-entropy-derivation`), the
 KL divergence is never negative and vanishes only when $q=p$.
 
 Setting $p=\hat p_{\textrm{data}}$ and $q=p_{\boldsymbol{\theta}}$, we see
@@ -647,7 +647,7 @@ for $30$ draws.
 
 For both the coin and the Gaussian, the MLE is a sample average, so we could
 have worked out its spread without Fisher information. A model whose MLE is
-not an average shows what the theory genuinely adds. The *Cauchy location
+not an average shows what the theory adds. The *Cauchy location
 model* has density
 
 $$
@@ -818,7 +818,7 @@ first need assurance that the MLE heads toward the right value at all, and
 then a description of how it fluctuates around that target. Three tools from
 earlier sections do the work. From :numref:`sec_mdl-statistics` we use
 consistency ($\hat{\boldsymbol{\theta}}\xrightarrow{P}\boldsymbol{\theta}^\star$)
-and the weak law of large numbers :eqref:`eq_mdl-lln`. From
+and the weak law of large numbers. From
 :numref:`sec_mdl-distributions` we use the central limit theorem, which states
 that a sum of $n$ i.i.d. mean-zero terms with variance $v$, divided by
 $\sqrt n$, converges in distribution ($\xrightarrow{d}$) to $\mathcal N(0,v)$.
@@ -837,7 +837,7 @@ $$
 
 with differential entropy $h$ replacing $H$ for continuous densities
 (:numref:`subsec_mdl-mle-densities`). By Gibbs' inequality
-:eqref:`eq_mdl-exp_family_gibbs`, this objective attains its minimum where the
+(:numref:`subsec_mdl-max-entropy-derivation`), this objective attains its minimum where the
 KL divergence vanishes, namely at $\boldsymbol{\theta}=\boldsymbol{\theta}^\star$.
 That minimizer is unique if the model is **identifiable**, meaning distinct
 parameter vectors always define distinct distributions. Neural networks are
@@ -1167,7 +1167,7 @@ $$
 $$
 
 Multiplying through by the positive constant $\sigma^2/n$ leaves the minimizer
-unchanged and recovers the weight-decay objective :eqref:`eq_wd-objective`,
+unchanged and recovers the weight-decay objective of :numref:`sec_weight_decay`,
 
 $$
 \frac{1}{n}\sum_{i=1}^n \frac12\big(y_i-\hat y_i\big)^2 + \frac{\lambda}{2}\lVert\boldsymbol{\theta}\rVert_2^2,
@@ -1204,7 +1204,7 @@ the natural prior. A $\mathrm{Beta}(a,b)$ prior with $a,b>0$ has density
 proportional to $\theta^{a-1}(1-\theta)^{b-1}$. Multiplying by the coin
 likelihood :eqref:`eq_mdl-coin-like` simply adds the observed counts to the
 exponents, so the posterior remains in the Beta family, the conjugate update
-:eqref:`eq_mdl-beta_posterior` of :numref:`sec_mdl-exponential-family`:
+of :numref:`sec_mdl-exponential-family`:
 
 $$
 p(\theta\mid X) \;\propto\; \theta^{\,n_H + a - 1}\,(1-\theta)^{\,n_T + b - 1}.
@@ -1825,7 +1825,7 @@ $$\sqrt{n}\bigl(\hat{\boldsymbol{\theta}} - \boldsymbol{\theta}^\star\bigr) \app
 ::: {.col}
 - **Why plain Newton fails on Cauchy:** Away from the minimum, the observed Cauchy second derivative $\frac{2(1-u^2)}{(1+u^2)^2}$ turns negative for $\lvert u\rvert > 1$, sending Newton steps uphill.
 - **Fisher scoring:** Replacing observed curvature with expected curvature $nI = n/2 > 0$ gives the stable update $\theta \leftarrow \theta + \frac{2}{n}S_n(\theta)$.
-- **Exact match at $n = 100$:** Across $4{,}000$ datasets, the histogram of $\sqrt{n}(\hat{\theta} - \theta^\star)$ tracks $\mathcal{N}(0, 1/I) = \mathcal{N}(0, 2)$ ($\mathrm{sd} \approx \sqrt{2} \approx 1.41$).
+- **Close match at $n = 100$:** Across $4{,}000$ datasets, the histogram of $\sqrt{n}(\hat{\theta} - \theta^\star)$ tracks $\mathcal{N}(0, 1/I) = \mathcal{N}(0, 2)$ ($\mathrm{sd} \approx 1.40$–$1.47$ across runs vs. the limit $\sqrt{2} \approx 1.41$).
 :::
 
 ::: {.col .fig}
@@ -1913,7 +1913,7 @@ $$\hat{\theta}_{\mathrm{MAP}} = \frac{n_H + a - 1}{n + a + b - 2} \qquad \text{v
 ::: {.d2l-note .fragment .fade-up}
 **Answers:**
 
-1. Setting $1.96\sqrt{0.69(0.31)/n} = 0.05$ gives $n = \frac{1.96^2 \cdot 0.2139}{0.05^2} \approx 329$ flips—roughly $25\times$ more data to shrink the error bar by $2.5\times$.
+1. Setting $1.96\sqrt{0.69(0.31)/n} = 0.05$ gives $n = \frac{1.96^2 \cdot 0.2139}{0.05^2} \approx 329$ flips—roughly $25\times$ more data to shrink the error bar by $5\times$.
 2. $\hat{\theta}_{\mathrm{MLE}} = 1$; $\hat{\theta}_{\mathrm{MAP}} = \frac{3+2-1}{3+2+2-2} = \frac{4}{5}$; and $\mathbb{E}[\theta \mid X] = \frac{3+1}{3+1+1} = \frac{4}{5}$ (Laplace's rule of succession).
 3. The Poisson MLE is $\bar{X}$, with true variance $12/n$, whereas Poisson Fisher information $I = 1/\lambda$ predicts $4/n$—underestimating the true variance by a factor of $1 + m/\alpha = 3$ (corrected by the sandwich variance $B/A^2$).
 :::

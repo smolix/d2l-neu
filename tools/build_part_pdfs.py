@@ -5,7 +5,8 @@ The per-part PDFs are cut out of the finished full-book LaTeX, so they share
 every byte of its content with the full PDF and need no second pipeline:
 
   1. `make pdf-<fw>` renders the full book: gen_pdf.py -> quarto --to latex ->
-     fix_latex.py -> XeLaTeX x3. That leaves, in _pdf/<fw>/,
+     fix_latex.py -> XeLaTeX x3 (LuaLaTeX for an Arabic-script locale,
+     i18n.pdf_engine()). That leaves, in _pdf/<fw>/,
      `Dive-into-Deep-Learning.tex` (with a `%D2L-SRC <file.md>` marker before
      each source file's top-level heading, put there by fix_latex.py) and
      `Dive-into-Deep-Learning.aux` (every label's final number).
@@ -51,9 +52,10 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 from build_date import version_page_tex  # noqa: E402
-from fix_latex import SRC_MARKER  # noqa: E402
+from fix_latex import SRC_MARKER, heading_re  # noqa: E402
 from gen_pdf import PDF_FONTSIZE, PDF_GEOMETRY  # noqa: E402
 from d2l_preprocess import CHAPTER_NUMBERING  # noqa: E402
+import i18n  # noqa: E402
 
 # slug -> (part page in _quarto.yml, cover name stem)
 PARTS = {
@@ -129,7 +131,8 @@ def slice_part(body, members):
     if i1 < len(markers):
         end = markers[i1][0]
     else:  # the last part: stop at the References chapter
-        end = body.index('\\chapter*{References}')
+        refs = heading_re(*i18n.variants('pdf.references'))
+        end = re.search(r'\\chapter\*\{(?:' + refs + r')\}', body).start()
     text = body[start:end]
     # The full book switches to arabic page numbers at Preliminaries; a part
     # PDF does so at its own start (\mainmatter).
@@ -213,17 +216,29 @@ def part_preamble(preamble, title):
 
     Page and type come from gen_pdf.py (PDF_GEOMETRY, PDF_FONTSIZE), which
     sets them for the full books; a part inherits them. Refuse a full-book
-    .tex built with another geometry (a stale _pdf/<fw>/ tree)."""
+    .tex built with another geometry (a stale _pdf/<fw>/ tree). The font size
+    may follow other class options (a translated book lists its babel language,
+    e.g. `ngerman`, first)."""
     geometry = ','.join(PDF_GEOMETRY)
     if f'\\usepackage[{geometry}]{{geometry}}' not in preamble or \
-            not re.search(r'\\documentclass\[\s*' + PDF_FONTSIZE + ',', preamble):
+            not re.search(r'\\documentclass\[[^\]]*\b' + PDF_FONTSIZE + ',', preamble):
         sys.exit('ERROR: the full-book .tex was not built with gen_pdf.py\'s '
                  f'{PDF_FONTSIZE} / {geometry} page; rebuild it (make pdf-<fw>)')
-    pre = preamble.replace('pdftitle={Dive into Deep Learning}',
-                           f'pdftitle={{Dive into Deep Learning: {title}}}')
-    pre = pre.replace('\\title{Dive into Deep Learning}',
-                      f'\\title{{Dive into Deep Learning: {title}}}')
+    book = i18n.t('book.title')
+    pre = preamble.replace(f'pdftitle={{{book}}}',
+                           f'pdftitle={{{book}: {title}}}')
+    pre = pre.replace(f'\\title{{{book}}}',
+                      f'\\title{{{book}: {title}}}')
     return pre + '\\usepackage{pdfpages}\n'
+
+
+def toc_title(book_tex):
+    """The full book's table-of-contents heading, which Quarto writes (in
+    the book's language, toc-title-document) just before \\tableofcontents."""
+    toc = re.search(r'(?m)^\\tableofcontents\s*$', book_tex)
+    names = re.findall(r'\\renewcommand\*\\contentsname\{([^}]*)\}',
+                       book_tex[:toc.start() if toc else len(book_tex)])
+    return names[-1] if names else 'Table of contents'
 
 
 def bibliography(entries, text, book_tex):
@@ -233,7 +248,8 @@ def bibliography(entries, text, book_tex):
     kept = [chunk for key, chunk in entries if key in cited]
     if not kept:   # a part that cites nothing gets no empty References page
         return '', 0, cited
-    head = re.search(r'\\chapter\*\{References\}.*?\\begin\{CSLReferences\}'
+    refs = heading_re(*i18n.variants('pdf.references'))
+    head = re.search(r'\\chapter\*\{(?:' + refs + r')\}.*?\\begin\{CSLReferences\}'
                      r'\{[^}]*\}\{[^}]*\}\n', book_tex, re.S).group(0)
     tex = ('\\bookmarksetup{startatroot}\n\n' + head + '\n'.join(kept)
            + '\n\\end{CSLReferences}\n')
@@ -261,7 +277,7 @@ def build_part(slug, fw, pdf_dir, out_dir, book_tex, full_labels):
            + f'\\includepdf[pages=1]{{{cover.relative_to(pdf_dir)}}}\n'
            # the back of the cover: the version (build date) at its foot
            + version_page_tex() + '\n'
-           + '\\renewcommand*\\contentsname{Table of contents}\n'
+           + f'\\renewcommand*\\contentsname{{{toc_title(book_tex)}}}\n'
            + '{\n\\setcounter{tocdepth}{2}\n\\tableofcontents\n}\n'
            + '\\mainmatter\n'
            + '\\bookmarksetup{startatroot}\n\n'
@@ -277,12 +293,12 @@ def build_part(slug, fw, pdf_dir, out_dir, book_tex, full_labels):
         if f.suffix in ('.pdf', '.aux', '.toc', '.out', '.log'):
             f.unlink()
     for _ in range(3):
-        subprocess.run(['xelatex', '-interaction=nonstopmode',
+        subprocess.run([i18n.pdf_engine(), '-interaction=nonstopmode',
                         f'-jobname={job}', f'{job}.tex'], cwd=pdf_dir,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pdf = pdf_dir / f'{job}.pdf'
     if not pdf.exists():
-        sys.exit(f'ERROR [{slug}]: xelatex produced no PDF; see '
+        sys.exit(f'ERROR [{slug}]: {i18n.pdf_engine()} produced no PDF; see '
                  f'{pdf_dir / (job + ".log")}')
     out = out_dir / f'{BOOK}-{slug}-{fw}.pdf'
     shutil.move(pdf, out)

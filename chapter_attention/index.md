@@ -113,7 +113,7 @@ Attention Mechanisms: Differentiable Content-Based Retrieval<br>**queries, keys 
 
 ::: {.cols .vc}
 ::: {.col}
-- **1. Order Blindness:** A weighted sum $\sum_i \alpha_i \mathbf{v}_i$ is permutation equivariant and ignores word order, requiring absolute tables, **RoPE**, or **ALiBi** (**§{sec_positional-information}**).
+- **1. Order Blindness:** A weighted sum $\sum_i \alpha_i \mathbf{v}_i$ is permutation invariant and ignores word order, requiring absolute tables, **RoPE**, or **ALiBi** (**§{sec_positional-information}**).
 - **2. Quadratic Cost:** Scoring all pairs of $n$ tokens costs $\Theta(n^2 d)$ FLOPs and $O(n^2)$ naive memory ($64\text{ GiB}$ at $n=128\text{K}$), motivating **FlashAttention** (**§{sec_attention-at-scale}**), windows, and **linear attention** (**§{sec_windowed-linear-attention}**).
 - **3. Mechanistic Opacity:** Attention weights show *where* a head looks, not *what* function it computes across the residual stream via **QK/OV circuits** (**§{sec_what-attention-computes}**).
 :::
@@ -129,9 +129,9 @@ Attention Mechanisms: Differentiable Content-Based Retrieval<br>**queries, keys 
 
 ::: {.cols .vc}
 ::: {.col}
-- **Part 1 — Build the Layer (§§{sec_queries-keys-values}–§{num:sec_multihead-attention}):** Soft key–value lookup, Nadaraya–Watson kernel pooling, $1/\sqrt{d}$ scaled dot-product scoring, boolean mask algebra, and multi-head & grouped-query attention.
-- **Part 2 — Sequence Order (§{sec_positional-information}):** Permutation equivariance, sinusoidal rotations, **RoPE**, **ALiBi**, and zero-shot context extension.
-- **Part 3 & Part 4 — Scale & Circuits (§§{sec_attention-at-scale}–§{num:sec_what-attention-computes}):** Blockwise online softmax (**FlashAttention**), sliding windows, linear attention recurrences, and two-layer **induction heads**.
+- **Part 1: Build the Layer (§§{sec_queries-keys-values}–§{num:sec_multihead-attention}):** Soft key–value lookup, Nadaraya–Watson kernel pooling, $1/\sqrt{d}$ scaled dot-product scoring, boolean mask algebra, and multi-head & grouped-query attention.
+- **Part 2: Sequence Order (§{sec_positional-information}):** Permutation equivariance, sinusoidal rotations, **RoPE**, **ALiBi**, and zero-shot context extension.
+- **Part 3 & Part 4: Scale & Circuits (§§{sec_attention-at-scale}–§{num:sec_what-attention-computes}):** Blockwise online softmax (**FlashAttention**), sliding windows, linear attention recurrences, and two-layer **induction heads**.
 :::
 
 ::: {.col .fig .big}

@@ -471,7 +471,7 @@ the mixture of the previous section,
 $p = \tfrac12 \mathcal{N}(-2, 0.5^2) + \tfrac12 \mathcal{N}(2, 0.5^2)$,
 noised at $\sigma = 0.5$. Noising adds $\sigma^2$ to each component's
 variance, so $p_\sigma$ is again a mixture, with component variance
-$0.25 + 0.25 = 0.5$. By :eqref:`eq_mdl-dyn-tanh-score`, a symmetric mixture
+$0.25 + 0.25 = 0.5$. As derived in :numref:`sec_mdl-score-function`, a symmetric mixture
 with means $\pm\mu$ and common component variance $v$ has the score
 $(\mu \tanh(\mu x/v) - x)/v$. With $\mu = 2$ and $v = 0.5$ the target curve is
 
@@ -564,7 +564,7 @@ for q in (1.0, 8.0):
 ```
 
 Over the twenty draws the exact score's mean squared error has a standard
-deviation of $0.03$ to $0.04$. One sample of pairs therefore gives the floor
+deviation of $0.03$ to $0.05$. One sample of pairs therefore gives the floor
 to a few hundredths and no better (Exercise
 :exref:`ex_mdl-score-matching-diffusion-flow-bayes-risk-floor` obtains the
 same figure from a single sample). At $x = 1$ the twenty fits stay within
@@ -682,7 +682,7 @@ for start, w in ((-2.0, 0.8), (2.0, 0.2)):              # every chain in one mod
 
 Of the 10,000 chains started in the heavy mode, about one in two hundred
 has ended on the other side. Of those started in the light mode, about one
-in forty has. In the valley the density is tiny and the drift points back to
+in forty or fifty has. In the valley the density is tiny and the drift points back to
 the mode the chain came from. Crossing needs a rare run of noise in one
 direction, and the waiting time grows exponentially with the height of the
 barrier in $-\log p$.
@@ -764,7 +764,7 @@ DSM needs the conditional law of the noised point given the clean one, and it
 needs that law to be Gaussian so that the target is explicit. Every SDE
 whose drift is linear in $\mathbf{x}$ and whose noise amplitude does not
 depend on $\mathbf{x}$ has Gaussian transition kernels, as
-:eqref:`eq_mdl-sde-ou-kernel` showed for the OU process. The two standard
+:numref:`sec_mdl-ornstein-uhlenbeck` showed for the OU process. The two standard
 forward processes of :numref:`sec_mdl-sdes` are of this kind, and their
 kernels can be written once for both as
 
@@ -845,8 +845,8 @@ Generation needs nothing new. The two samplers run with the learned field in
 place of the exact score. For a forward SDE
 $d\mathbf{X} = \mathbf{f}(\mathbf{X}, t)\, dt + g(t)\, d\mathbf{W}$ on
 $[0, T]$, we start from the Gaussian that approximates $p_T$ and integrate
-either the reverse-time SDE :eqref:`eq_mdl-dyn-reverse-sde` or the
-probability-flow ODE :eqref:`eq_mdl-dyn-pf-ode` from $t = T$ down to $0$:
+either the reverse-time SDE (:numref:`sec_mdl-time-reversal`) or the
+probability-flow ODE (:numref:`sec_mdl-probability-flow-ode`) from $t = T$ down to $0$:
 
 $$
 d\mathbf{X} = \big[\mathbf{f} - g^2\, \mathbf{s}_{\boldsymbol{\theta}}(\mathbf{X}, t)\big]\, dt + g\, d\bar{\mathbf{W}},
@@ -1140,14 +1140,15 @@ changes along it. Holding it fixed across a stride removes too much signal,
 by the factor above.
 
 The corollary gives the factor of one stride. Over a sampling run the
-factors multiply, and we compute the product for 10, 50 and 1,000 equally
-spaced strides of the DDPM schedule. How much of this error survives on data
-that are not Gaussian? To see, DDIM runs on the standardized mixture with
+factors multiply, and we compute the product for 10, 50 and 999 equally
+spaced strides of the DDPM schedule; 999 strides step through its 1,000
+levels one at a time. How much of this error survives on data that are not
+Gaussian? To see, DDIM runs on the standardized mixture with
 its exact noise prediction
 $\hat{\epsilon} = -\sqrt{1 - \bar\alpha_t}\, \nabla \log p_t$, where the
 noised law at level $t$ has modes $\pm\sqrt{\bar\alpha_t}\, m$ and component
 variance $\bar\alpha_t v_0 + 1 - \bar\alpha_t$, with $m = 0.970$ and
-$v_0 = 0.243^2$ the clean values. We compare 10 and 50 strides with 1,000
+$v_0 = 0.243^2$ the clean values. We compare 10 and 50 strides with 999
 from the same initial draws in two ways: by the mean distance between paired
 endpoints, and by the Kolmogorov–Smirnov (KS) statistic of the two samples,
 the largest gap between their empirical distribution functions.
@@ -1160,7 +1161,7 @@ def ks(a, b):                                           # two-sample Kolmogorov-
                   - np.searchsorted(np.sort(b), q, 'right') / len(b)).max()
 def strides(K):                                         # K equal strides from level N to level 1
     return np.linspace(N - 1, 0, K + 1).round().astype(int)
-for K in (10, 50, 1000):                                # the Gaussian corollary
+for K in (10, 50, 999):                                 # the Gaussian corollary
     a = alpha_bar[strides(K)]
     print(f'N(0,1) data, {K:4d} strides: every sample times '
           f'{np.prod(np.sqrt(a[:-1] * a[1:]) + np.sqrt((1 - a[:-1]) * (1 - a[1:]))):.3f}')
@@ -1175,30 +1176,30 @@ def ddim(z, K, eps_fn):                                 # K DDIM strides from no
         xt = np.sqrt(a2) * (xt - np.sqrt(1 - a1) * e) / np.sqrt(a1) + np.sqrt(1 - a2) * e
     return xt
 z = rng.standard_normal(8000)                           # one draw, shared by every stride count
-x_ref = ddim(z, 1000, eps_hat)
+x_ref = ddim(z, 999, eps_hat)
 for K in (10, 50):
     x_K = ddim(z, K, eps_hat)
-    print(f'mixture, {K:3d} strides vs 1000: mean |gap| {np.abs(x_K - x_ref).mean():.3f}, '
+    print(f'mixture, {K:3d} strides vs 999: mean |gap| {np.abs(x_K - x_ref).mean():.3f}, '
           f'KS {ks(x_K, x_ref):.3f}')
 ```
 
 Ten strides shrink unit-variance Gaussian data by the factor $0.832$, fifty
-by $0.964$, and a thousand by $0.998$. These factors are deterministic and
+by $0.964$, and 999 by $0.998$. These factors are deterministic and
 measure the Euler error alone, since the noise prediction is exact. Five
 times as many strides cut the shortfall from $0.17$ to $0.04$, as a
 first-order method should. The mixture behaves the same way. Ten strides
-land on average $0.08$ from the thousand-stride result, on a scale where the
+land on average $0.08$ from the 999-stride result, on a scale where the
 modes sit at $\pm 0.97$, and the KS statistic is $0.08$ as well. Fifty
 strides reduce both numbers to about $0.02$.
 :numref:`fig_mdl-dyn-ddim-strides` draws both experiments.
 
-![(a) Each forward pair $(x_0,\epsilon)$ of the standardized mixture owns one curve; the blue pair crossed the valley. From the same noise end, DDIM with the exact noise prediction follows the probability-flow ODE (10 strides, dots; 1,000 strides, dashed) into the other mode: it never sees the sample's own curve. (b) For unit-variance Gaussian data the exact flow is the identity (dashed); ten DDIM strides with the exact noise prediction shrink every sample by $0.83$, the Euler error of the Gaussian corollary.](../img/mdl-dyn-ddim-strides.svg)
+![(a) Each forward pair $(x_0,\epsilon)$ of the standardized mixture owns one curve; the blue pair crossed the valley. From the same noise end, DDIM with the exact noise prediction follows the probability-flow ODE (10 strides, dots; 999 strides, one per level, dashed) into the other mode: it never sees the sample's own curve. (b) For unit-variance Gaussian data the exact flow is the identity (dashed); ten DDIM strides with the exact noise prediction shrink every sample by $0.83$, the Euler error of the Gaussian corollary.](../img/mdl-dyn-ddim-strides.svg)
 :label:`fig_mdl-dyn-ddim-strides`
 
 Panel (a) answers the literal reading of the update. The sample travels
 along the probability-flow trajectory through its noise end, not along the
 forward curve that produced it. DDIM is the deterministic end of the family
-of reverse processes :eqref:`eq_mdl-dyn-reverse-family`, whose members
+of reverse processes (:numref:`sec_mdl-time-reversal`), whose members
 reinject a chosen amount of noise and share the single-time marginals of the
 forward process, so one trained network serves them all.
 :numref:`sec_diffusion-samplers` chooses among them.
@@ -1257,7 +1258,7 @@ about $0.23$ against $0.243$. With the exact noise prediction the only error
 is Euler's, so this is the error of fifty strides. It has the size the
 Gaussian corollary led us to expect, a shrinkage of a few percent, where
 fifty strides multiplied Gaussian data by $0.964$. The fit adds one visible
-error of its own, a light mode of width $0.26$ to $0.28$ where the exact row
+error of its own, a light mode of width $0.25$ to $0.28$ where the exact row
 has about $0.24$. The two modes differ in nothing but their share of the data, so the
 excess comes from there. Least squares spends its 17 weights where the pairs
 are, and only a fifth of the pairs fall in the light mode. The KS statistics
@@ -1663,12 +1664,12 @@ Denoising Score Matching and Score-Based Diffusion Models<br>**Hyvärinen & Vinc
 ::: {.slide title="How Can We Learn a Score Field We Cannot Evaluate?"}
 [Motivation]{.kicker}
 
-Both generative reverse processes—Anderson's reverse-time SDE and the probability-flow ODE—require only one unknown quantity: the score $\nabla_{\mathbf{x}}\log p_t(\mathbf{x})$ of the noised data distribution.
+Both generative reverse processes, Anderson's reverse-time SDE and the probability-flow ODE, require only one unknown quantity: the score $\nabla_{\mathbf{x}}\log p_t(\mathbf{x})$ of the noised data distribution.
 
 - **Why Maximum Likelihood Stalls on Energy-Based Models:** Parameterizing a flexible density $p_{\boldsymbol{\theta}}(\mathbf{x}) = \frac{e^{-E_{\boldsymbol{\theta}}(\mathbf{x})}}{Z_{\boldsymbol{\theta}}}$ requires the normalizing constant $Z_{\boldsymbol{\theta}} = \int_{\mathbb{R}^d} e^{-E_{\boldsymbol{\theta}}(\mathbf{x})}\,d\mathbf{x}$, which is intractable in high dimensions.
 - **Scores Eliminate the Normalizer:** Differentiating $\log p_{\boldsymbol{\theta}}(\mathbf{x})$ with respect to the **state $\mathbf{x}$** makes $\log Z_{\boldsymbol{\theta}}$ vanish:
   $$\mathbf{s}_{\boldsymbol{\theta}}(\mathbf{x}) = \nabla_{\mathbf{x}}\log p_{\boldsymbol{\theta}}(\mathbf{x}) = -\nabla_{\mathbf{x}}E_{\boldsymbol{\theta}}(\mathbf{x})$$
-- **The Training Paradox:** We want to minimize the **Explicit Score Matching (ESM)** objective $J_{\text{ESM}}(\boldsymbol{\theta}) = \frac{1}{2}\mathbb{E}_{\mathbf{x}\sim p}\big[\|\mathbf{s}_{\boldsymbol{\theta}}(\mathbf{x}) - \nabla\log p(\mathbf{x})\|^2\big]$, but we only have $n = 4{,}096$ data samples $\mathbf{x}_i \sim p$ and cannot evaluate $\nabla\log p(\mathbf{x}_i)$ at even a single point!
+- **The Training Paradox:** We want to minimize the **Explicit Score Matching (ESM)** objective $J_{\text{ESM}}(\boldsymbol{\theta}) = \frac{1}{2}\mathbb{E}_{\mathbf{x}\sim p}\big[\|\mathbf{s}_{\boldsymbol{\theta}}(\mathbf{x}) - \nabla\log p(\mathbf{x})\|^2\big]$, but we only have $n = 4{,}096$ data samples $\mathbf{x}_i \sim p$ and cannot evaluate $\nabla\log p(\mathbf{x}_i)$ at even a single point.
 :::
 
 ::: {.slide title="Implicit Score Matching: Integration by Parts"}
@@ -1699,7 +1700,7 @@ For any pair $(X, Y)$ with conditional expectation $\mathbf{m}(X) = \mathbb{E}[Y
 
 $$\mathbb{E}\!\left[\|\mathbf{v}(X) - Y\|^2\right] = \mathbb{E}\!\left[\|\mathbf{v}(X) - \mathbf{m}(X)\|^2\right] + \mathbb{E}\!\left[\|Y - \mathbf{m}(X)\|^2\right]$$
 
-- **Trace-free consequence:** Regressing $\mathbf{v}(X)$ onto a noisy per-sample target $Y$ has the **exact same gradients and minimizer** as regressing onto the intractable conditional mean $\mathbf{m}(X) = \mathbb{E}[Y \mid X]$!
+- **Trace-free consequence:** Regressing $\mathbf{v}(X)$ onto a noisy per-sample target $Y$ has the **exact same gradients and minimizer** as regressing onto the intractable conditional mean $\mathbf{m}(X) = \mathbb{E}[Y \mid X]$.
 :::
 
 ::: {.col .fig}
@@ -1752,7 +1753,7 @@ For Gaussian data $x \sim \mathcal{N}(0, v)$ with $v = 1$ and noise $\sigma = 0.
 ::: {.d2l-note .rule}
 **Curvature Bound of Any Noised Density:** Differentiating Tweedie's formula once more with respect to $\tilde{\mathbf{x}}$ proves:
 $$\nabla^2\log p_\sigma(\tilde{\mathbf{x}}) = -\frac{\mathbf{I}}{\sigma^2} + \frac{1}{\sigma^4}\operatorname{Cov}[\mathbf{x} \mid \tilde{\mathbf{x}}] \quad \Longrightarrow \quad -\nabla^2\log p_\sigma(\tilde{\mathbf{x}}) \preceq \frac{1}{\sigma^2}\mathbf{I}$$
-No peak of a $\sigma$-blurred density can ever curve more sharply than the Gaussian kernel $\mathcal{N}(\mathbf{0}, \sigma^2\mathbf{I})$ that blurred it!
+No peak of a $\sigma$-blurred density can ever curve more sharply than the Gaussian kernel $\mathcal{N}(\mathbf{0}, \sigma^2\mathbf{I})$ that blurred it.
 :::
 :::
 
@@ -1802,8 +1803,8 @@ What happens when we run $10{,}000$ Langevin chains for $2{,}000$ steps ($h = 0.
 
 @!score-matching-diffusion-flow-langevin
 
-- **Exponential Valley Trapping:** Crossing the low-density valley around $x = 0$ against the restoring pull requires an exponentially rare sequence of noise kicks ($0.5\%$ transition rate out of the heavy mode, $2.5\%$ out of the light mode; mixing relaxation takes $\sim 67{,}000$ steps).
-- **Wrong Mode Proportions ($0.48$ vs. $0.20$):** Chains started from symmetric $\mathcal{N}(0, 3^2)$ simply slide into the nearest mode and stay trapped, preserving the $50/50$ proportions of the initialization instead of the $80/20$ data weights!
+- **Exponential Valley Trapping:** Crossing the low-density valley around $x = 0$ against the restoring pull requires an exponentially rare sequence of noise kicks ($0.5\%$ transition rate out of the heavy mode, $2$–$2.5\%$ out of the light mode; mixing relaxation takes $\sim 67{,}000$ steps).
+- **Wrong Mode Proportions ($0.48$ vs. $0.20$):** Chains started from symmetric $\mathcal{N}(0, 3^2)$ simply slide into the nearest mode and stay trapped, preserving the $50/50$ proportions of the initialization instead of the $80/20$ data weights.
 :::
 
 ::: {.slide title="How Multi-Scale Noise Solves All Three Failures"}
@@ -1905,13 +1906,13 @@ Because DDIM is a first-order Euler solver in the $\bar{\sigma}$ clock, its stri
 :::
 
 ::: {.slide title="Measuring DDIM Stride Contraction and Convergence"}
-[10 vs. 50 vs. 1,000 Strides]{.kicker}
+[10 vs. 50 vs. 999 Strides]{.kicker}
 
-Comparing 10, 50, and 1,000 equally spaced DDIM strides with the exact noise prediction $\hat{\epsilon} = -\sqrt{1-\bar{\alpha}_t}\nabla\log p_t$ on $\mathcal{N}(0, 1)$ data and on the standardized bimodal mixture:
+Comparing 10, 50, and 999 (one per level) equally spaced DDIM strides with the exact noise prediction $\hat{\epsilon} = -\sqrt{1-\bar{\alpha}_t}\nabla\log p_t$ on $\mathcal{N}(0, 1)$ data and on the standardized bimodal mixture:
 
 @!mdl-score-matching-diffusion-flow-ddim-trading-noise-for-speed
 
-- **First-Order Euler Convergence:** Increasing from $10$ to $50$ strides ($5\times$ finer step) cuts the Gaussian shrinkage error by $4.7\times$ ($1 - 0.832 = 0.168 \to 1 - 0.964 = 0.036$) and cuts the mixture endpoint gap from $0.080$ to $0.017$.
+- **First-Order Euler Convergence:** Increasing from $10$ to $50$ strides ($5\times$ finer step) cuts the Gaussian shrinkage error by $4.7\times$ ($1 - 0.832 = 0.168 \to 1 - 0.964 = 0.036$) and cuts the mixture endpoint gap from about $0.08$ to about $0.015$.
 :::
 
 ::: {.slide title="DDIM on Least-Squares Scores Recovers Mode Weights"}
@@ -1922,7 +1923,7 @@ Fitting our 17-feature linear model by ridge least squares at each of the $50$ n
 @!mdl-score-matching-diffusion-flow-denoising-diffusion-implicit-models-1
 
 ::: {.d2l-note .rule}
-**Multi-Level Regression Solves Mode Weighting:** Where single-level Langevin with the *exact* score left $48\%$ of samples in the light mode, 50-stride DDIM on *least-squares fitted* scores recovers the true $20\%$ light-mode mass ($0.197$) and matches the exact-score DDIM trajectory to $\text{KS} = 0.02$.
+**Multi-Level Regression Solves Mode Weighting:** Where single-level Langevin with the *exact* score left $48\%$ of samples in the light mode, 50-stride DDIM on *least-squares fitted* scores recovers the true $20\%$ light-mode mass to within a hundredth or two and matches the exact-score DDIM trajectory to a KS distance of a few hundredths.
 :::
 :::
 
@@ -1935,7 +1936,7 @@ By Bayes' rule, $\nabla\log p_t(y \mid \mathbf{x}) = \mathbf{s}_y - \mathbf{s}_\
 
 $$\tilde{\mathbf{s}}_{\boldsymbol{\theta}}(\mathbf{x}, t, y) = \mathbf{s}_\varnothing + \gamma\big(\mathbf{s}_y - \mathbf{s}_\varnothing\big) = (1 - \gamma)\mathbf{s}_\varnothing + \gamma\mathbf{s}_y$$
 
-- **Broken curvature bound ($\gamma > 1$):** Once $\gamma$ is large, $-\nabla^2\log\tilde{p}_t$ exceeds the universal $1/\sigma_t^2$ bound of any true noised density, sharpening and shifting the terminal mode outward!
+- **Broken curvature bound ($\gamma > 1$):** Once $\gamma$ is large, $-\nabla^2\log\tilde{p}_t$ exceeds the universal $1/\sigma_t^2$ bound of any true noised density, sharpening and shifting the terminal mode outward.
 :::
 
 ::: {.col .fig}
@@ -1968,7 +1969,7 @@ Test your understanding of score matching and diffusion samplers:
 ::: {.d2l-note .fragment .fade-up}
 **Answers:**
 
-1. **No!** By the Regression Lemma, the irreducible Bayes-risk floor is $\frac{d}{\sigma^2} - \mathbb{E}\|\nabla\log p_\sigma\|^2 = \frac{100}{0.01} - \mathbb{E}\|\nabla\log p_\sigma\|^2 = 10{,}000 - \mathbb{E}\|\nabla\log p_\sigma\|^2$. A loss of $9{,}800$ can be a globally optimal fit!
+1. **No.** By the Regression Lemma, the irreducible Bayes-risk floor is $\frac{d}{\sigma^2} - \mathbb{E}\|\nabla\log p_\sigma\|^2 = \frac{100}{0.01} - \mathbb{E}\|\nabla\log p_\sigma\|^2 = 10{,}000 - \mathbb{E}\|\nabla\log p_\sigma\|^2$. A loss of $9{,}800$ can be a globally optimal fit.
 2. By Tweedie's formula, $\hat{\mathbf{x}}_0 = \tilde{\mathbf{x}} + \sigma^2 \mathbf{s}_{\boldsymbol{\theta}}(\tilde{\mathbf{x}}) = \tilde{\mathbf{x}} + 0.25\,(4, -2) = \tilde{\mathbf{x}} + (1, -0.5)$.
 3. $\tilde{\mathbf{s}} = (1 - \gamma)\mathbf{s}_\varnothing + \gamma\mathbf{s}_y = -6.5\,\mathbf{s}_\varnothing + 7.5\,\mathbf{s}_y$ (a linear extrapolation beyond $\mathbf{s}_y$ away from $\mathbf{s}_\varnothing$).
 :::

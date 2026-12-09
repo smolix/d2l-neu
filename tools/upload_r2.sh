@@ -81,13 +81,38 @@ done
 # bucket — the staging pair unsuffixed, and a suffixed set per additional bucket
 # — and the table below is the whole mapping. R2_CRED_SUFFIX is the escape hatch
 # for a bucket not listed here yet.
+#
+# The production language buckets, d2l-<ISO 639-1 code> (d2l-en serves d2l.ai
+# and en.d2l.ai; d2l-zh, d2l-ja, d2l-ru, ... the other languages; the list is
+# d2l-localization's languages.yml), share one token, kept outside the repo in
+# ~/.config/cloudflare/d2l-buckets.env (override with D2L_BUCKETS_ENV). That file
+# uses the standard names (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+# AWS_ENDPOINT_URL_S3), so it is sourced as is.
+CRED_FILE=""
 case "$BUCKET" in
     staging-d2l)   CRED_SUFFIX="" ;;
     temporary-d2l) CRED_SUFFIX="_TEMPORARY" ;;
+    d2l-[a-z][a-z])
+                   CRED_SUFFIX=""
+                   CRED_FILE="${D2L_BUCKETS_ENV:-$HOME/.config/cloudflare/d2l-buckets.env}" ;;
     *)             CRED_SUFFIX="${R2_CRED_SUFFIX-}" ;;
 esac
 
-if [[ -n "$CRED_SUFFIX" ]]; then
+if [[ -n "$CRED_FILE" ]]; then
+    if [[ ! -f "$CRED_FILE" ]]; then
+        echo "Error: bucket '$BUCKET' needs credentials from $CRED_FILE (not found)." >&2
+        exit 1
+    fi
+    set -a
+    # shellcheck disable=SC1090
+    source "$CRED_FILE"
+    set +a
+    if [[ -z "${AWS_ACCESS_KEY_ID-}" || -z "${AWS_SECRET_ACCESS_KEY-}" || -z "${AWS_ENDPOINT_URL_S3-}" ]]; then
+        echo "Error: $CRED_FILE must set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_ENDPOINT_URL_S3." >&2
+        exit 1
+    fi
+    ENDPOINT="$AWS_ENDPOINT_URL_S3"
+elif [[ -n "$CRED_SUFFIX" ]]; then
     # The .env names are imprecise, and deliberately left alone: the variable
     # spelled R2_ACCOUNT_ID_<SUFFIX> actually holds the S3 *Access Key ID*, and
     # CLOUDFLARE_TOKEN_<SUFFIX> the *Secret Access Key* — the pair Cloudflare
@@ -124,6 +149,28 @@ if [[ ! -d "$BOOK_DIR" ]]; then
     echo "Error: $BOOK_DIR not found. Run 'make html' first." >&2
     exit 1
 fi
+
+# ── Book profile ↔ bucket (tools/book_profile.py) ─────────────
+# `make html` records the profile it rendered in $BOOK_DIR/.d2l-profile (not
+# uploaded). The staging site shows the staging book, the production buckets
+# (d2l-<code>) the release book; uploading the other one would hide or expose
+# the Language Models part. Other buckets (temporary-d2l) take either.
+# D2L_ALLOW_PROFILE_MISMATCH=1 overrides.
+BOOK_PROFILE="$(cat "$BOOK_DIR/.d2l-profile" 2>/dev/null || true)"
+case "$BUCKET" in
+    staging-d2l)       WANT_PROFILE=staging ;;
+    d2l-[a-z][a-z])    WANT_PROFILE=release ;;
+    *)                 WANT_PROFILE="" ;;
+esac
+if [[ -n "$WANT_PROFILE" && "$BOOK_PROFILE" != "$WANT_PROFILE" \
+      && "${D2L_ALLOW_PROFILE_MISMATCH:-}" != 1 ]]; then
+    echo "Error: bucket '$BUCKET' serves the $WANT_PROFILE book, but $BOOK_DIR/ holds" >&2
+    echo "       the ${BOOK_PROFILE:-unknown (no $BOOK_DIR/.d2l-profile)} book." >&2
+    echo "       Rebuild with 'make html PROFILE=$WANT_PROFILE' (docs/build-guide.md §4.11)," >&2
+    echo "       or set D2L_ALLOW_PROFILE_MISMATCH=1 if you really mean it." >&2
+    exit 1
+fi
+echo "Book profile: ${BOOK_PROFILE:-unknown} -> s3://${BUCKET}/"
 
 if ! [[ "$UPLOAD_JOBS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: UPLOAD_JOBS must be a positive integer." >&2
@@ -223,7 +270,7 @@ trap 'rm -f "$NEW_MANIFEST"; rm -rf "$WORK_DIR"' EXIT
 # resolves to its content (matches what `aws s3 sync` would upload).
 # Full-line lex sort (not `-k2`) keeps both manifests in the byte-wise
 # order that `comm` expects.
-(cd "$BOOK_DIR" && find -L . -path '*/.quarto/*' -prune -o -type f -print0 \
+(cd "$BOOK_DIR" && find -L . \( -path '*/.quarto/*' -o -path ./.d2l-profile \) -prune -o -type f -print0 \
   | xargs -0 -P "$UPLOAD_JOBS" sha256sum) | LC_ALL=C sort > "$NEW_MANIFEST"
 
 TOTAL=$(wc -l < "$NEW_MANIFEST")
@@ -305,7 +352,7 @@ delete_orphans() {
     fi
     if [[ -n "${DRY_RUN:-}" ]]; then
         echo "  (dry run) would delete $n orphaned object(s):"
-        sed 's/^/    /' "$WORK_DIR/orphans.txt" | head -40
+        head -40 "$WORK_DIR/orphans.txt" | sed 's/^/    /'   # head reads the file: no SIGPIPE under pipefail
         [[ $n -gt 40 ]] && echo "    ... ($((n - 40)) more)"
         return
     fi
@@ -431,6 +478,15 @@ if [[ -z "$DRY_RUN" ]]; then
     # Don't rm-trap a file we just moved.
     trap 'rm -rf "$WORK_DIR"' EXIT
     echo "Manifest written: $MANIFEST_FILE ($TOTAL files)"
+fi
+
+# ── Record this language's pages for the language menu ──────
+# A production language bucket (d2l-<code>) serves <code>.d2l.ai; the menu on
+# every site links to the same page here only if this list has it
+# (tools/update_language_pages.py). A failure here does not fail the upload.
+if [[ -n "$CRED_FILE" ]]; then
+    python3 "$SCRIPT_DIR/update_language_pages.py" "${BUCKET#d2l-}" "$BOOK_DIR" \
+        ${DRY_RUN:+--dry-run} || echo "WARNING: languages.json page list not updated" >&2
 fi
 
 echo "Done."

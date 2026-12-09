@@ -12,3 +12,7 @@ The emphasis throughout is on the practical pipeline: preparing image datasets,
 transferring learned features, and assembling the specialized heads each task
 requires, using the CIFAR-10 and ImageNet-style workflows introduced earlier in
 the book.
+
+For now the part holds the computer vision chapter of the book's first
+edition, :numref:`chap_cv`; new chapters on modern image models are being
+written.

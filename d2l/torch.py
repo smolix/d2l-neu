@@ -27055,6 +27055,9 @@ d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v5'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v5.json.gz',
     '74b6e9a504e33a15d2513e1a1c0643028f215d6a')
+d2l.DATA_HUB['lm-cpt-qwen-manifest-v6'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v6.json.gz',
+    '0c9170e1af76089402a9c178106edc22cb542373')
 d2l.DATA_HUB['lm-traces-12m-v2'] = (
     d2l.LM_DATA_URL + 'lm-traces-12m-v2.tar',
     '980c2433b6ba8eed19a5c20221c3f1602c5c7272')
@@ -27063,7 +27066,7 @@ d2l.DATA_HUB['lm-traces-val-v2'] = (
     'fb99121aa3cc15c9f96012d082f830adb5fdd6fe')
 
 d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'] = (
-    'lm-cpt-qwen-manifest-v5', 'json-table')
+    'lm-cpt-qwen-manifest-v6', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['cpt-traces-12m'] = ('lm-traces-12m-v2', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-traces-val'] = ('lm-traces-val-v2', 'shards')
 d2l.PRETRAIN_ARTIFACTS['cpt-fwedu-replay-12m'] = (
@@ -27071,18 +27074,18 @@ d2l.PRETRAIN_ARTIFACTS['cpt-fwedu-replay-12m'] = (
 d2l.PRETRAIN_ARTIFACTS['cpt-t1'] = (
     'lm-cpt-t1-v3', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['cpt-runs'] = (
-    'lm-cpt-runs-v3', 'json-table')
+    'lm-cpt-runs-v4', 'json-table')
 d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'] = (
-    'lm-smollm3-trajectory-v2', 'json-table')
+    'lm-smollm3-trajectory-v3', 'json-table')
 
 d2l.PRETRAIN_SOURCE_FILES['openthoughts3-all'] = tuple(
     f'data/train-{k:05d}-of-00120.parquet' for k in range(120))
-# registered after its upload (the sha1 printed by gen_cpt_short.py's
-# collect stage):
-# d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1'] = (
-#     d2l.LM_DATA_URL + 'lm-cpt-short-qwen3-8b-v1.jsonl.gz', '<sha1>')
-# d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1-notices'] = (  # licence notices
-#     d2l.LM_DATA_URL + 'lm-cpt-short-qwen3-8b-v1.json', '<sha1>')
+d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-short-qwen3-8b-v1.jsonl.gz',
+    'c6750852ec39a4eed38b1b67d99b165ecc208354')
+d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1-notices'] = (  # licence notices
+    d2l.LM_DATA_URL + 'lm-cpt-short-qwen3-8b-v1.json',
+    '6ddc361c607d47240c46509860eca584f1a75741')
 
 d2l.PRETRAIN_JOBS['cpt-t1'] = ('cpt_arms', lambda: d2l._cpt_t1_call())
 d2l.PRETRAIN_JOBS['cpt-qwen-A'] = ('cpt_arms', lambda: d2l._cpt_qwen_call())

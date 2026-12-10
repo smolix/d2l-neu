@@ -332,12 +332,12 @@ of 2.35 for every token of a 16K window, whatever the window contains.
 Consider what it would contain if we packed it from the reference corpus.
 The mean document there has about a thousand tokens
 (:numref:`sec_lm_data_path`; the median of six hundred is smaller because
-a few pages are very long), so a window holds some sixteen of them, and
-under the document mask none of them sees another. Such a window is
-sixteen short examples laid end to end. It contains no dependency longer
-than a document and teaches nothing about distance, at more than twice the
-cost per token. Without the mask the tokens do attend across documents,
-and what they find there is unrelated text.
+a few pages are very long). A window therefore holds some sixteen
+documents, and under the document mask none of them sees another. Such a
+window is sixteen short examples laid end to end. It contains no
+dependency longer than a document and teaches nothing about distance, at
+more than twice the cost per token. Without the mask the tokens do attend
+across documents, and what they find there is unrelated text.
 
 A long window needs long documents, then, and we take books and long
 scientific papers. Long documents alone are not the answer either.
@@ -776,8 +776,8 @@ between 3.15 and 3.17 nats there, where PI had begun at 4.9 and YaRN at
 3.6. This is below the 3.55 of the unscaled model in its own window, and
 we should not credit the length with the difference. The arms have read
 fifty million tokens of long documents in the meantime, most of them
-books, and their loss in the first quarter of the window, which needs no
-long context at all, has fallen to about 3.2 as well.
+books. Their loss in the first quarter of the window, which needs no long
+context at all, has fallen to about 3.2 as well.
 
 The column that isolates the length is the one we singled out. Context
 beyond the last 2K to 4K tokens now lowers the loss by 0.02 nats, where
@@ -828,9 +828,9 @@ relative to its value at $c = 256$. Its unit is bits per byte
 can be drawn in the same panel. A model that accepts context without using
 it gives a flat line on the right. The legend, in which *zero-shot* means
 without training, has the colours of the right panel. In the left panel
-the models are best told apart by their level: the three sets of points
-near 3.2 nats are the trained arms, the set near 3.6 is YaRN without
-training, and the set near 4.9 is PI without training.
+the models are best told apart by their level: the trained arms lie near
+3.2 nats, YaRN without training near 3.6 and PI without training near
+4.9.
 
 ```{.python .input #long-context-position}
 %%tab pytorch
@@ -1133,9 +1133,9 @@ changes the first in one line, and of the three schemes YaRN alone left
 the reference model intact at 16K without any training. Training at 16K
 costs 2.35 times as much per token as at 4K and, by published experience,
 needs long documents mixed with short ones; a first stage at 8K saved 15%
-of the compute with no measurable difference in the result. We measured
-context by the loss at each position, by the gain on rare repeated words
-and by the recall of planted needles as a function of their gap. After
+of the compute with no measurable difference. We measured context by the
+loss at each position, by the gain on rare repeated words and by the
+recall of planted needles as a function of their gap. After
 100M tokens the loss had recovered first and context beyond the last few
 thousand tokens lowered it by 0.02 nats, but retrieval reached 4K at
 best, and for YaRN it reached less far than before training. A loss that

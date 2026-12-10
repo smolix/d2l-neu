@@ -3080,7 +3080,7 @@ def plot_smollm3(traj):
         t['checkpoint'])
     if m['chat'].notna().any():  # points only where the rung ran
         ys += [m['8-shot'].to_numpy(float), m['chat'].to_numpy(float)]
-        legend += ['MATH-500 8-shot', 'MATH-500 chat']
+        legend += ['MATH-500 4-shot', 'MATH-500 chat']
     d2l.plot(x, ys, None, 'accuracy', legend=legend,
              fmts=('o-', 's--', '^-.', 'x:', '+:'), axes=ax1,
              figsize=(8, 3.2))

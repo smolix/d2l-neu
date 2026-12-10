@@ -1210,12 +1210,12 @@ class SmolLM3Test(unittest.TestCase):
                          dict(page_ns(), traj=traj)).splitlines()
         self.assertEqual(len(lines), 15)  # code-guide 7.2
         self.assertLessEqual(max(map(len, lines)), 80)
-        self.assertEqual(lines[6].split(), ['Δ', 'points', 'MATH', '8-shot',
+        self.assertEqual(lines[6].split(), ['Δ', 'points', 'MATH', '4-shot',
                                             'MATH', 'chat', 'chat,',
                                             'forced'])
         self.assertTrue(lines[7].startswith('S3 → LC64K' + ' ' * 25))
         self.assertTrue(lines[8].startswith('LC64K → mid' + ' ' * 24))
-        self.assertEqual(lines[6].index('MATH 8-shot'),
+        self.assertEqual(lines[6].index('MATH 4-shot'),
                          lines[0].index('GSM8K 8-shot'))
         self.assertEqual(lines[6].index('MATH chat'),
                          lines[0].index('GSM8K chat'))
@@ -1333,14 +1333,14 @@ class SmolLM3Test(unittest.TestCase):
         self.assertEqual(len(lines), 11)
         self.assertLessEqual(max(map(len, lines)), 80)
         self.assertEqual(lines[7].split(), ['MATH-500', '(n', '=', '500)',
-                                            '8-shot', 'chat', 'forced',
+                                            '4-shot', 'chat', 'forced',
                                             'cut'])
         self.assertEqual([r.split()[0] for r in lines[8:]],
                          ['stage', 'LC', 'mid-training'])
         self.assertEqual(lines[10].split()[-4:], ['50', '50', '50', '4'])
         ax = d2l.plt.gcf().axes[0]
         self.assertEqual([t.get_text() for t in ax.get_legend().get_texts()][
-            -2:], ['MATH-500 8-shot', 'MATH-500 chat'])
+            -2:], ['MATH-500 4-shot', 'MATH-500 chat'])
         d2l.plt.close('all')
 
     def test_calibration(self):

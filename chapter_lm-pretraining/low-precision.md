@@ -1,37 +1,42 @@
 # Low-Precision Training
 :label:`sec_lm_low_precision`
 
-Since :numref:`sec_numerics` every model in this book has been trained in
-sixteen bits. The weights are kept in fp32, the matrix products run in bf16,
-and the loss comes out as it did in fp32, with half the bytes moved and twice
-the arithmetic rate (:numref:`sec_memory_precision`). Halving the width of a
-number cost us nothing that we could measure.
+Every run of :numref:`sec_lm_reference_model` computed its matrix products
+in sixteen bits, and we did not give the matter a thought. The recipe was
+that of :numref:`sec_numerics`: the weights are kept in fp32 and the
+products run in bf16, where an operand takes half the bytes and the tensor
+cores multiply at twice the rate (:numref:`sec_memory_precision`).
 
-It is natural to ask whether we can do it again. The GPUs that trained the
-reference model also multiply eight-bit floating-point numbers, fp8 for
-short, and their datasheet lists twice the bf16 rate for it
-(:numref:`tab_gpu_specs`). The generation after them multiplies four-bit
-numbers. Two questions stand between us and that factor of two. An eight-bit
-number has 256 codes and a four-bit number has 16. Can the activations,
-weights and gradients of a transformer be written with so few values without
-harm to the loss? And if they can, how much of the factor arrives at the end
-of a training step, in which the matrix products are one item among several?
+It is natural to ask whether the width of a number can be halved again, and
+the hardware suggests that it can. The GPUs that trained the reference model
+also multiply eight-bit floating-point numbers, fp8 for short, and their
+datasheet lists twice the bf16 rate for them (:numref:`tab_gpu_specs`). The
+generation after them multiplies four-bit numbers. All of this is recent.
+The two fp8 formats were proposed in 2022
+:cite:`Micikevicius.Stosic.Burgess.ea.2022`, and reports of large models
+pretrained in eight and in four bits followed in 2024 and 2025
+:cite:`Liu.Feng.Xue.ea.2024,Abecassis.Agrusa.Ahn.ea.2025`.
 
-Each answer rests on one idea. A format with few values is as good as the
-*scale* that places those values on the data, and a single large entry can
-claim the scale of a whole tensor. Low-precision training therefore chooses
-its scales for small blocks of values, and it keeps the tensors that do not
-tolerate rounding in a wider format. As for speed, a narrow format makes the
-matrix products faster and nothing else, and only after their operands have
-been converted. The gain is bounded by the products' share of the step, and
-the conversions are subtracted from it.
+Two questions stand between us and that factor of two. An eight-bit number
+has 256 codes and a four-bit number has 16. Can the activations, weights
+and gradients of a transformer be written with so few values without harm
+to the loss? And if they can, how much of the factor arrives at the end of
+a training step, in which the matrix products are one item among several?
 
-We begin by rounding a single tensor. Then we say which tensors of a
-training step are rounded and into which format, derive the error of a block
-scale from a grid of eight numbers, and build the four-bit formats as
-simulations, since our GPUs do not have them. At the end we train one model
-in sixteen, in eight and in simulated four bits, and we time it. The format
-and the datasheet will not come out of this equally well.
+Each answer rests on an idea that we have met before. The first is loss
+scaling (:numref:`subsec_loss_scaling`), which multiplied small gradients
+by a constant so that they landed where fp16 has values. A format with
+sixteen values needs such a constant for every tensor that it holds. We
+call it the *scale* of the tensor, and the format is as good as its scale:
+one large entry can stretch the scale so far that the small entries fall
+between zero and the first value of the format. The second is the
+observation behind Amdahl's law (:numref:`sec_multi_gpu`): a faster matrix
+product shortens only the part of the step that is a matrix product.
+
+We begin by rounding a single tensor. We end by training one model in
+sixteen bits, in eight, and in four bits that we have to simulate because
+our GPUs lack them, and by timing it. The format and the datasheet will not
+come out of this equally well.
 
 ```{.python .input #low-precision-imports}
 %%tab pytorch
@@ -48,11 +53,11 @@ input of the feed-forward layer in the middle block of the reference model
 (:numref:`sec_lm_reference_model`) for four validation sequences of 1,024
 tokens. It rounds this tensor into an eight-bit format called E4M3 and into a
 four-bit format called E2M1, each with one scale for the whole tensor and
-again with one scale per small block of values. The two functions that do
-the rounding are written out later in this section. For each case the cell
-prints the share of non-zero entries that come back as zero, and the
-*normalized mean squared error* (NMSE), the squared error of the rounding
-divided by the squared size of the tensor.
+again with a scale of its own for every small block of values. The two
+functions that do the rounding are written out later in this section. For
+each case the cell prints the share of non-zero entries that come back as
+zero, and the *normalized mean squared error* (NMSE), the squared error of
+the rounding divided by the squared size of the tensor.
 
 ```{.python .input #low-precision-opening}
 %%tab pytorch
@@ -77,16 +82,17 @@ for fmt, scale, Q in casts:
     print(f'{fmt:>6} {scale:>15} {zeroed:>7.1%} {nmse:>7.4f}')
 ```
 
-Read the four-bit rows first. With one scale for the tensor, E2M1 returns
-more than half of the entries as zero, and the error is a seventh of the
-tensor's energy. With one scale per block of 16 values, fewer than a tenth of
-the entries are lost and the error is below 1%. Nothing about the format
+The four-bit rows show the problem. With one scale for the tensor, E2M1
+returns more than half of the entries as zero, and its NMSE is 0.14, a
+seventh. With one scale per block of 16 values, fewer than a tenth of the
+entries are lost and the error is below 1%. Nothing about the format
 changed between these two rows, only the places where its few values were
-put. The eight-bit rows look different. E4M3 loses no entry under either
-scale, and its error is below a thousandth. Eight bits have range to spare on
-this tensor, and four bits have none.
+put. The eight-bit rows look different. E4M3 loses almost nothing under
+either scale (the share rounds to 0.0%), and its error is below a
+thousandth. Eight bits have range to spare on this tensor, and four bits
+have none.
 
-## Operands, Formats and What Stays in Higher Precision
+## Operands and Formats
 
 ### Three GEMMs per Linear Layer
 
@@ -119,17 +125,18 @@ bits. It offers eight values per power of two over about 18 powers of two,
 and its largest value is 448. *E5M2* has five exponent bits and two mantissa
 bits, hence four values per power of two over about 32 powers of two, up to
 57,344. The first is the precise format and the second the wide one. The
-recipe that introduced them :cite:`Micikevicius.Stosic.Burgess.ea.2022`
+proposal that introduced them :cite:`Micikevicius.Stosic.Burgess.ea.2022`
 gives E4M3 to $\mathbf{X}$ and $\mathbf{W}$ and E5M2 to
 $\textrm{d}\mathbf{Y}$, on the grounds that the entries of a gradient
 spread over many more orders of magnitude than those of an activation.
-Assigning the two formats the other way round is the classic mistake, and Exercise :exref:`ex_lm_low_precision-formats` asks what it
-costs. The assignment is tied to the scale, however. Recipes that use one
-scale per row or per block give E4M3 to all three operands, because a fine
-scale supplies the range that the format lacks.
+Swapping the two is an easy mistake to make, and Exercise
+:exref:`ex_lm_low_precision-formats` asks what it costs. Not every recipe
+follows this assignment, and we return to it as soon as we have said how a
+scale is chosen.
 
-What is not cast matters as much as what is, and
-:numref:`tab_lm_lowp_where` lists both.
+The operands are not the only tensors of a training step.
+:numref:`tab_lm_lowp_where` lists those that are cast and those that are
+not.
 
 :Formats of the tensors in fp8 training.
 :label:`tab_lm_lowp_where`
@@ -137,19 +144,25 @@ What is not cast matters as much as what is, and
 | Tensor | Format | Reason |
 |---|---|---|
 | $\mathbf{X}$ and $\mathbf{W}$ of the linear layers in the blocks | E4M3 | precision: eight values per power of two |
-| $\textrm{d}\mathbf{Y}$ of the same layers | E5M2 with one scale per tensor, E4M3 with finer scales | range: the entries of a gradient differ by orders of magnitude |
+| $\textrm{d}\mathbf{Y}$ of the same layers | E5M2, or E4M3 under the finer scales of the next subsection | range: the entries of a gradient differ by orders of magnitude |
 | the three products $\mathbf{Y}$, $\textrm{d}\mathbf{X}$, $\textrm{d}\mathbf{W}$ | bf16 | only the operands are narrow |
-| embedding, output head, normalization, attention scores and their softmax | bf16 or fp32 | found sensitive to rounding in the published recipes |
+| embedding, output head, normalization, attention scores and their softmax | bf16 or fp32 | no product with a weight matrix, or found sensitive to rounding |
 | loss | fp32 | as in mixed precision |
-| master weights and the two moments of AdamW | fp32 | an update is smaller than one step of any narrow format |
+| master weights and the two moments of AdamW | fp32 | each accumulates increments far smaller than one step of a narrow format |
 
 The last two rows are the mixed-precision recipe of
 :numref:`sec_memory_precision` with its 16 bytes per parameter, and
 low-precision training changes nothing there. The fourth row holds the
 operators that the published recipes leave alone
-:cite:`Liu.Feng.Xue.ea.2024,Abecassis.Agrusa.Ahn.ea.2025`. Some of them are
-not products with a weight matrix at all, and the output head sits directly
-before the loss.
+:cite:`Liu.Feng.Xue.ea.2024,Abecassis.Agrusa.Ahn.ea.2025`, and most of them
+have a reason that fits into a clause. The embedding is a lookup, and
+normalization and the softmax are sums and elementwise operations: none of
+them contains a product that a narrow format could speed up. The output
+head is a product, and a large one, but its result goes straight into the
+loss. For the attention scores the reports offer experience in place of an
+argument: the operators of this row were found sensitive to rounding, and
+several of them cost so little that nothing would be gained by converting
+them.
 
 One confusion should be cleared away here. A checkpoint that is *stored* in
 eight bits is a compressed file, and a model that computes its forward pass
@@ -170,21 +183,26 @@ comes from somewhere else. And if $|x|/s$ is below half the smallest positive
 value of the format, the entry *underflows* to zero. For E4M3 that threshold
 is $2^{-10}$, so an entry is lost only if it is some 460,000 times smaller
 than the largest entry of its tensor. This is why the opening's tensor lost
-nothing in eight bits.
+next to nothing in eight bits.
 
 Two choices remain. The first is the *granularity* of the scale: one for the
 tensor, one per row, or one per tile. DeepSeek-V3, a large model whose fp8
 training is documented in the open, scales activations in tiles of
 $1 \times 128$ values and weights in blocks of $128 \times 128$
-:cite:`Liu.Feng.Xue.ea.2024`. The second choice is when the largest
-magnitude is measured. *Current scaling* measures it on the tensor that is
-being cast, which costs a pass over the tensor before the pass that rounds
-it. *Delayed scaling*, which NVIDIA's Transformer Engine library offers,
-uses the largest of the maxima of recent steps, 16 of them in our code. That
-saves the extra pass, at the risk that the tensor has grown in the meantime.
-The function `fp8_quant` implements both choices. Its helper
-`d2l._fp8_tiles` reshapes the tensor into one row per tile, and the
-conversion to an fp8 type in the last line rounds to the nearest value.
+:cite:`Liu.Feng.Xue.ea.2024`. Granularity also settles the question of
+formats that we left open above. A scale per row or per tile follows the
+data closely and so supplies the range that E4M3 lacks. Recipes with such
+scales give E4M3 to all three operands, and E5M2 for the gradient is found
+where one scale has to serve a whole tensor.
+
+The second choice is when the largest magnitude is measured. *Current
+scaling* measures it on the tensor that is being cast, which costs a pass
+over the tensor before the pass that rounds it. *Delayed scaling* uses the
+largest of the maxima of recent steps, 16 of them in our code. That saves
+the extra pass, at the risk that the tensor has grown in the meantime. The
+function `fp8_quant` implements both choices. Its helper `d2l._fp8_tiles`
+reshapes the tensor into one row per tile, and the conversion `.to(dtype)`
+in the line before the return rounds to the nearest value.
 
 ```{.python .input #low-precision-fp8-quant}
 %%tab pytorch
@@ -238,16 +256,26 @@ $$\mathbb{E}\bigl[(\hat{x} - x)^2\bigr] \approx \frac{s^2\,\Delta(z)^2}{12}.$$
 :eqlabel:`eq_lm_lowp_uniform`
 
 In words, the error of an entry is set by the spacing of the grid where the
-entry lands, times the scale of its block. Two regimes follow. Above
-$z = 1$ the grid is that of a floating-point number with $m$ mantissa bits,
-whose spacing is $2^{-m}$ times the power of two below $z$. Relative to
-$x^2$ the error :eqref:`eq_lm_lowp_uniform` then lies between $2^{-2m}/48$,
-just below a power of two, and $2^{-2m}/12$, just above one, whatever the
-scale. For E2M1, with $m = 1$, this is the range from 0.005 to 0.021. We call
-it the *relative regime*. Below $z = 1$ the spacing no longer shrinks. It
-stays at $\Delta_s = 0.5$, and the error is $s^2\Delta_s^2/12 = s^2/48$
-however small the entry. This is the *absolute regime*, and it is the only
-place where the scale enters.
+entry lands, times the scale of its block. The grid has two parts, and they
+behave differently.
+
+From $z = 1$ upward the grid is that of a floating-point number with $m$
+mantissa bits, here $m = 1$: between a power of two $2^e$ and the next one,
+the spacing is $\Delta = 2^{-m}\,2^e$. For an entry in that range the ratio
+$\Delta/z$ lies between $2^{-m}/2$, just below the next power of two, and
+$2^{-m}$, at $2^e$ itself. Now $x = sz$, so by :eqref:`eq_lm_lowp_uniform`
+the error is $\Delta^2/(12 z^2)$ times $x^2$, which lies between
+$2^{-2m}/48$ and $2^{-2m}/12$. The scale has cancelled. Every entry is wrong
+by about the same fraction of itself, wherever the scale puts it, and we
+call this the *relative regime*. For E2M1 the fraction of $x^2$ ranges from
+0.005 to 0.021.
+
+Below $z = 1$ the spacing no longer shrinks with the entry. It stays at the
+smallest spacing of the grid, $\Delta_{\min} = 0.5$, and the error is
+$s^2\Delta_{\min}^2/12 = s^2/48$ however small the entry. This is the
+*absolute regime*, and it is the only place where the scale enters. An
+entry far below its scale is charged an error that takes no account of its
+size, and most of what goes wrong with four bits goes wrong here.
 
 The formula can be checked against the opening at once. E4M3 has $m = 3$, so
 its relative regime predicts an NMSE between 0.0003 and 0.0013. The table
@@ -259,11 +287,12 @@ with $K$: on average it is about 2.1 standard deviations for $K = 16$, 2.8
 for $K = 128$ and 3.4 for $K = 1{,}024$. A larger maximum means a larger
 scale, and a larger scale pushes more of the block into the absolute regime
 and charges it more there. The next cell rounds $2^{20}$ Gaussian values in
-blocks of 8 to 1,024 with `fake_quant_fp4`, the simulator of the next
-subsection, here with exact scales. It compares the measured NMSE with the
-model, which charges every entry the error :eqref:`eq_lm_lowp_uniform` for
-the spacing at its place. We expect an error of about 1%, inside the range
-of the relative regime, that rises slowly.
+blocks of 8 to 1,024 with `fake_quant_fp4`, the simulator that we write out
+in the next section, here with exact scales. It compares the measured NMSE
+with the model, which charges every entry the error
+:eqref:`eq_lm_lowp_uniform` for the spacing at its place. We expect an
+error of about 1%, inside the range of the relative regime, that rises
+slowly.
 
 ```{.python .input #low-precision-block-error}
 %%tab pytorch
@@ -293,28 +322,34 @@ d2l.plot(BLOCKS, [measured, modelled], 'block size', 'NMSE',
 
 The error grows from 0.7% for blocks of 8 to 1.3% for blocks of 1,024. It
 does not even double while the block grows 128-fold, so Gaussian data is
-forgiving about the block size. The model is too pessimistic by 58% for the
-smallest blocks and by 5% for the largest, and one entry per block is
-responsible. The block's largest entry is stored exactly, since the scale
-was chosen to put it on 6, whereas the model charges it for the widest
-spacing, $s^2/3$, which is sixteen times the charge of an entry in the
-absolute regime. One entry in 8 makes a difference to the average, and one
-in 1,024 does not.
+forgiving about the block size. The model is too pessimistic, by 58% for
+the smallest blocks and by 5% for the largest. For small blocks one entry
+is responsible. The block's largest entry is stored exactly, since the
+scale was chosen to put it on 6, whereas the model charges it for the
+widest spacing, $s^2/3$, which is sixteen times the charge of an entry in
+the absolute regime. One entry in 8 makes a difference to the average. One
+in 1,024 does not, and the few percent that remain for large blocks come
+from the top of the grid, between 4 and 6. The Gaussian density falls so
+steeply there that the entries are not spread evenly between the two grid
+values, as the model assumes.
 
 ### A Single Outlier
 
 Gaussian blocks are the friendly case. What ruined the four-bit cast of the
 opening was a tensor whose largest entry lay far outside the bulk of the
-others, and the smallest instance of that is a block with one outlier. Let
-the entries of a block have standard deviation $\sigma$, except for one of
-size $\rho\sigma$. The outlier sets the scale, $s = \rho\sigma/Q$. Once
-$\rho$ is 8 or more, almost every other entry lies below $2s$, where the
-spacing is $\Delta_s s$, and by :eqref:`eq_lm_lowp_uniform` each of them has
-a mean squared error of $s^2\Delta_s^2/12$. Divided by their variance
+others. Transformers are known for such entries: in large language models a
+handful of activations exceed the typical one by several orders of
+magnitude :cite:`Sun.Chen.Kolter.ea.2024`. The smallest instance of the
+problem is a block with one outlier. Let the entries of a block have
+standard deviation $\sigma$, except for one of size $\rho\sigma$. The
+outlier sets the scale, $s = \rho\sigma/Q$. Once $\rho$ is 8 or more,
+almost every other entry lies below $2s$, where the spacing is
+$s\Delta_{\min}$, and by :eqref:`eq_lm_lowp_uniform` each of them has a
+mean squared error of $s^2\Delta_{\min}^2/12$. Divided by their variance
 $\sigma^2$ this is
 
 $$
-\textrm{NMSE} \approx \frac{\rho^2\,\Delta_s^2}{12\,Q^2} = \frac{\rho^2}{1728}.
+\textrm{NMSE} \approx \frac{\rho^2\,\Delta_{\min}^2}{12\,Q^2} = \frac{\rho^2}{1728}.
 $$
 :eqlabel:`eq_lm_lowp_outlier`
 
@@ -353,18 +388,18 @@ Formula and measurement agree to within 2% up to $\rho = 24$. The zeroed
 shares of 26%, 49%, 68% and 82% are the probabilities that a standard normal
 variable lies within $\rho/24$ of zero. At $\rho = 32$ the formula
 overshoots by 8%, because an entry that has been rounded to zero is wrong by
-its own size and by no more, which the uniform model does not know. Note
-that $\rho = 24$ is no limit of the error. Typical entries begin to vanish
-there, and the error keeps growing beyond it, towards 1.
+its own size and by no more, which the uniform model does not know.
+Nothing special happens to the error at $\rho = 24$. Typical entries begin
+to vanish there, and the error keeps growing beyond it, towards 1.
 
 We can now read the opening's four-bit rows. An NMSE of 0.143 under one
 scale is what :eqref:`eq_lm_lowp_outlier` gives for $\rho \approx 16$: seen
 through a single scale, that activation tensor behaved like one block with
 an outlier of sixteen standard deviations. In blocks of 16 its NMSE was
-0.0087, close to the 0.0089 of Gaussian blocks of that size. Few blocks
-contain a large entry, and where one does, it harms its fifteen neighbours
-and nobody else. A block scale does not remove the damage that an outlier
-does. It confines it.
+0.0087, no worse than that of the Gaussian blocks of 16 in the table above.
+Few blocks contain a large entry, and where one does, it harms its fifteen
+neighbours and nobody else. A block scale does not remove the damage that
+an outlier does. It confines it.
 
 ## Four-Bit Formats
 
@@ -374,15 +409,21 @@ Two four-bit formats are in use. Both store E2M1 values with one scale per
 block (:numref:`sec_hardware`), and they differ in the size of the block and
 in the format of the scale. *MXFP4*, from the microscaling formats of the
 Open Compute Project :cite:`Rouhani.Zhao.More.ea.2023`, uses blocks of 32 and
-a scale that is a power of two, stored in eight bits, which comes to 4.25
-bits per value. *NVFP4* uses blocks of 16 and a scale in E4M3, under one
-further fp32 scale for the whole tensor that brings the block scales into
-E4M3's range, which comes to 4.5 bits per value. A power of two is the
-cheapest scale to apply, since it only shifts an exponent, and it is a coarse
-one. The usual rule, which our simulator follows, sets it to
-$2^{\lfloor\log_2 \textrm{amax}\rfloor - 2}$, so the largest entry of a
-block lands anywhere between 4 and 8 on the grid, and above 6 it is
-clipped. An E4M3 scale misses the intended one by 6% at most.
+a scale that is a power of two, stored in eight bits. With the scale shared
+among 32 values, that comes to 4.25 bits per value. *NVFP4* uses blocks of
+16 and a scale in E4M3, under one further fp32 scale for the whole tensor
+that brings the block scales into E4M3's range. That comes to 4.5 bits per
+value.
+
+The format of the scale matters more than one might expect. A power of two
+is the cheapest scale to apply, since it only shifts an exponent, but it is
+a coarse one. The usual rule, which our simulator follows, sets it to
+$2^{\lfloor\log_2 \textrm{amax}\rfloor - 2}$. The formula can be forgotten.
+Its consequence should not be: the largest entry of a block lands anywhere
+between 4 and 8 on a grid that ends at 6, so in some blocks the largest
+entry, of all entries, is clipped. An E4M3 scale has three mantissa bits
+and misses the intended scale by at most one part in sixteen. We measure
+below what the difference costs.
 
 Our GPUs multiply neither format. What any machine can do is *fake
 quantization*: round a tensor onto the grid of the format and write the
@@ -472,12 +513,13 @@ print(f'power-of-two vs E4M3: ×{n_pow2 / n_e4m3:.1f}')
 
 The checks pass, and the mean of 100,000 stochastic roundings is off by a
 small fraction of a percent. An E4M3 scale costs about 2% in error against
-an exact scale, so eight bits per block are enough for the scale. The
-power-of-two scale makes the error 1.5 times larger. All three were measured
-with blocks of 16, so this is the effect of the scale alone, and the larger
-blocks of MXFP4 come on top of it. In their own training runs, the authors
-of the NVFP4 recipe found that MXFP4 needed about a third more tokens to
-reach the loss of NVFP4 :cite:`Abecassis.Agrusa.Ahn.ea.2025`.
+an exact scale, 0.0091 against 0.0089, so eight bits per block are enough
+for the scale. The power-of-two scale makes the error 1.5 times larger. All
+three were measured with blocks of 16, so this is the effect of the scale
+alone, and the larger blocks of MXFP4 come on top of it. In their own
+training runs, the authors of the NVFP4 recipe found that MXFP4 needed
+about a third more tokens to reach the loss of NVFP4
+:cite:`Abecassis.Agrusa.Ahn.ea.2025`.
 
 ### Hadamard Rotation
 
@@ -489,10 +531,14 @@ $(\mathbf{A}\mathbf{H})(\mathbf{B}\mathbf{H})^\top =
 \mathbf{A}\mathbf{B}^\top$. And a rotation that mixes all coordinates
 equally spreads one large entry over all of them. The *Hadamard matrix* of
 size $n$, whose entries are all $\pm 1/\sqrt{n}$, is such a rotation, and
-applying it takes additions and subtractions only. With random signs on its
-columns it is called a random Hadamard transform. The NVFP4 recipe applies
-one of size 16 to the two operands of the weight-gradient GEMM, whose sum
-runs over the tokens :cite:`Abecassis.Agrusa.Ahn.ea.2025`.
+apart from the factor $1/\sqrt{n}$ applying it takes additions and
+subtractions only. It has one weakness. An input that happens to line up
+with one of its rows, a constant vector for instance, is turned into a
+single spike, the opposite of what we want. Flipping the signs of its
+columns at random makes such an accident unlikely, and the result is called
+a *random Hadamard transform*. The NVFP4 recipe applies one of size 16 to
+the two operands of the weight-gradient GEMM, whose sum runs over the
+tokens :cite:`Abecassis.Agrusa.Ahn.ea.2025`.
 
 Let us try the idea on the case that we understand, the block of 16 with one
 outlier of 16 standard deviations. The cell quantizes the block as it is,
@@ -500,9 +546,9 @@ and again after a rotation, which it undoes afterwards. It reports the NMSE
 of the outlier, of the other 15 entries and of the whole block. What should
 we expect? The rotation turns the outlier into sixteen entries of size
 $4\sigma$, to which the rotated small entries add noise of standard
-deviation $\sigma$. No entry is near zero any more, so nothing is rounded to
-zero. But every entry now sits in the upper half of the grid, where the
-spacing of E2M1 is widest.
+deviation $\sigma$. No entry is near zero any more, so nothing should be
+rounded to zero. But every entry now sits in the upper half of the grid,
+where the spacing of E2M1 is widest.
 
 ```{.python .input #low-precision-hadamard}
 %%tab pytorch
@@ -532,35 +578,48 @@ quarter, and the outlier, which the block scale had stored exactly, now
 carries an error of its own. The scale per block had already confined the
 outlier to its block. Inside that block the rotation exchanges fifteen
 entries in the finely spaced bottom of the grid for sixteen entries in its
-coarsely spaced top. What it does remove, by the arithmetic above, is the
+coarsely spaced top. What it should remove, by the arithmetic above, is the
 zeros, which were half of the small entries of such a block in the previous
-table. Whether an error that is spread evenly over a block harms training
-less than small entries that are set to zero again and again, this cell
-does not measure.
+table. The cell does not print that share. Nor does it measure whether an
+error that is spread evenly over a block harms training less than small
+entries that are set to zero again and again.
 
 One block is therefore no evidence for the recipe, and we do not offer it as
-any. The evidence is its authors' ablation. On their model of 12 billion
-parameters the loss becomes worse when the transform is removed from the
-weight-gradient GEMM. On the other two GEMMs the transform degrades the
-model, and the authors suspect that it adds rounding error which offsets the
-removal of outliers, the effect that our block shows. They add that smaller
-models, trained on fewer tokens, may not need every part of the recipe
-:cite:`Abecassis.Agrusa.Ahn.ea.2025`. Our four-bit layer includes the
-rotation because the recipe does.
+any. The test also leaves out two things that the recipe has: the rotated
+gradient is rounded stochastically there, and what counts in training is
+the error of the product $\textrm{d}\mathbf{W}$, to which both operands
+contribute, not the error of one operand. The evidence for the rotation is
+its authors' ablation. On their model of 12 billion parameters the loss
+becomes worse when the transform is removed from the weight-gradient GEMM.
+On the other two GEMMs the transform degraded a model of 1.2 billion
+parameters, and the authors suspect that it adds rounding error which
+offsets the removal of outliers, the effect that our block shows. They add
+that smaller models, trained on fewer tokens, may not need every part of
+the recipe :cite:`Abecassis.Agrusa.Ahn.ea.2025`. Our four-bit layer
+includes the rotation because the recipe does.
 
 ### Stochastic Rounding for Gradients
 
-Rounding to nearest has a blind spot, which we met in :numref:`sec_numerics`
+Rounding to nearest has a blind spot. We met it in :numref:`sec_numerics`
 as the reason for fp32 master weights: an update smaller than half a grid
-step leaves a value where it was, every time. Gradients in four bits have
-the same problem from the other side. A contribution that is small against
-the scale of its block is rounded to zero in every step, however often it
-recurs, and training is a sum over thousands of steps that never sees it.
-Stochastic rounding exchanges this bias for noise. A value that lies a
-fraction $f$ of the way from one grid value to the next is rounded up with
-probability $f$, so each rounded value is right on average and the sum
-arrives. The cell adds 10,000 updates of 0.2 grid steps to a value that is
-kept on the grid, once with each rule. The exact sum is 2,000 steps.
+step leaves a value where it was, every time. The master weights are safe
+in fp32, but in four-bit training the blind spot returns one stage
+earlier, in the gradient. A contribution to $\textrm{d}\mathbf{Y}$ that is
+small against the scale of its block is rounded to zero before the
+products are computed, and it is rounded to zero again in every later step
+in which it recurs. The fp32 weights add up faithfully whatever they are
+given, and this contribution they are never given. Rounding to nearest
+makes the same error every time, and equal errors add up.
+
+Stochastic rounding exchanges this bias for noise. Since a value that lies
+a fraction $f$ of the way from one grid value to the next is rounded up
+with probability $f$, each rounded value is right on average, the errors of
+different steps largely cancel, and the sum arrives. The cell keeps a running sum
+on the grid and adds 10,000 contributions of 0.2 grid steps to it, rounding
+after every addition, once with each rule. Because the sum is a grid value
+at all times, this is the same as rounding each contribution and adding
+the results without error, which is what fp32 weights do with a rounded
+gradient. The exact sum is 2,000 steps.
 
 ```{.python .input #low-precision-sr-sum}
 %%tab pytorch
@@ -581,20 +640,21 @@ d2l.plot(list(range(1, N_UPDATES + 1)), [exact, sr, rtn], 'updates',
          fmts=('k:', '-', '--'), figsize=(4.5, 3))
 ```
 
-Rounding to nearest ends where it started, after ten thousand updates.
-Stochastic rounding arrives within a few steps of 2,000, and in the plot its
-line cannot be told from the exact one. What it adds is noise: Exercise
-:exref:`ex_lm_low_precision-sr` shows that a deviation of about 40 steps
-would have been unremarkable here. This is why the recipe rounds gradients
-stochastically and everything in the forward pass to nearest. The forward
-pass has no sum over steps in which the noise could average out, stochastic
-rounding doubles its squared error, and the recipe's authors report that
-training diverges when activations or weights are rounded this way
-:cite:`Abecassis.Agrusa.Ahn.ea.2025`.
+Rounding to nearest ends where it started, after ten thousand
+contributions. Stochastic rounding arrives within a few steps of 2,000, and
+in the plot its line cannot be told from the exact one. What it adds is
+noise: Exercise :exref:`ex_lm_low_precision-sr` shows that a deviation of
+about 40 steps would have been unremarkable here. This is why the recipe
+rounds gradients stochastically and everything in the forward pass to
+nearest. A gradient is summed over thousands of steps, in which noise
+averages out and a bias does not. The forward pass has no such sum,
+stochastic rounding doubles its squared error on average, and the recipe's
+authors report that training diverges when activations or weights are
+rounded this way :cite:`Abecassis.Agrusa.Ahn.ea.2025`.
 
-## The Cost Model and the Training Runs
+## Low-Precision Linear Layers
 
-### fp8 and NVFP4 Linear Layers
+### The fp8 Layer
 
 We have casts, and we need layers that use them. `Fp8Linear` is an
 `nn.Linear` whose three GEMMs run on fp8 operands. Automatic
@@ -673,8 +733,9 @@ class Fp8Linear(nn.Linear):
 The layer can be checked without training anything, and the checks are
 predictions. In the relative regime a cast to E4M3 has an NMSE of about
 $2^{-6}/24$, the middle of the range derived above and the value that the
-opening measured. The forward product has two rounded operands whose
-relative errors add, so its relative error should be about
+opening measured. The forward product has two rounded operands. Their
+errors are independent, so their squared relative errors add, and the
+relative error of the product should be about
 $\sqrt{2 \cdot 2^{-6}/24} = 0.036$. In the two gradient products one operand
 is in E5M2, with two mantissa bits, and the same argument gives
 $\sqrt{(2^{-4} + 2^{-6})/24} = 0.057$. The cell compares the simulated layer
@@ -733,6 +794,8 @@ thousand, so what we simulate is what the hardware computes. And five
 entries in six were clipped, without an error or a warning. This is the
 hazard of delayed scaling: when a tensor grows faster than its history the
 cast clips it silently, and the only way to know is to count.
+
+### The Four-Bit Layer
 
 The four-bit layer `Fp4Linear` follows the training recipe of the NVFP4
 paper :cite:`Abecassis.Agrusa.Ahn.ea.2025`. In the forward pass
@@ -806,18 +869,19 @@ The next cell asks the library which path this machine takes.
 print(d2l.fp4_backend(d2l.try_gpu()))
 ```
 
-It is the simulated path, as on every machine that this chapter had. Every
+It is the simulated path, as on every GPU that this chapter ran on. Every
 four-bit number in this section is therefore a statement about numerics. The
 native path has been tested on a CPU with the hardware call replaced by a
 stand-in, where the codes and scales that it hands over reproduce the
 simulator's operands exactly. It has not run on a Blackwell GPU. What should
 happen there can be stated in advance. Each of the three products should
-match the simulated one up to the rounding of a bf16 output, and the final
-loss of a native run should differ from that of the simulated run with the
-same seed by less than the half-width of the interval for one more seed
-that we compute below. Until somebody runs that test this is a prediction,
-and we quote no speed for four bits. :numref:`tab_lm_lowp_hardware`
-summarizes what runs where.
+match the simulated one to a relative difference below $4 \times 10^{-3}$,
+which is bf16 rounding: the simulator rounds its operands to bf16 and the
+hardware does not. And the final loss of a native run should differ from
+that of the simulated run with the same seed by less than the half-width of
+the interval for one more seed that we compute below. Until somebody runs
+both tests on a Blackwell GPU this is a prediction, and we quote no speed
+for four bits. :numref:`tab_lm_lowp_hardware` summarizes what runs where.
 
 :Where the formats of this section are multiplied natively. The GPUs of this chapter are of the Ada generation.
 :label:`tab_lm_lowp_hardware`
@@ -827,6 +891,8 @@ summarizes what runs where.
 | Ampere (A100) | native | simulated | simulated |
 | Ada (RTX 40 series) and Hopper (H100) | native | native | simulated |
 | Blackwell (B200, RTX 50 series) | native | native | native; the path is written and has not run |
+
+## The Cost Model and the Training Runs
 
 ### The GEMM Crossover and Amdahl's Bound
 
@@ -842,16 +908,23 @@ tensor cores. It is a pass over memory that reads two bytes per value and
 writes one. In the language of :numref:`sec_perf_model`, fp8 saves time in a
 compute-bound kernel and spends time in bandwidth-bound ones. Let us count
 both for a layer with a weight matrix of $n \times n$ and a step of $M$
-tokens, where $M$ is much larger than $n$. The three GEMMs take $6Mn^2$
-FLOPs. If bf16 reaches a fraction $\eta$ of its peak rate $P$ and fp8 is $r$
-times as fast, fp8 saves the time $(6Mn^2/\eta P)(1 - 1/r)$. The casts of
-$\mathbf{X}$ and $\textrm{d}\mathbf{Y}$ move $6Mn$ bytes, next to which the
-$3n^2$ bytes of the weight are few, and take the time
-$\kappa \cdot 6Mn/\beta_{\textrm{mem}}$. Here $\beta_{\textrm{mem}}$ is the
-memory bandwidth, the $\beta$ of :numref:`sec_perf_model`, and the factor
-$\kappa \geq 1$ says how much slower a cast is than a plain pass over its
-bytes at full bandwidth. fp8 wins when it saves more than it spends, which
-is the case for
+tokens, where $M$ is much larger than $n$.
+
+First the time saved. Each of the three GEMMs runs over $M$ tokens and two
+dimensions of size $n$, which takes $2Mn^2$ FLOPs, so the three take
+$6Mn^2$. If bf16 reaches a fraction $\eta$ of its peak rate $P$ and fp8 is
+$r$ times as fast, fp8 saves the time $(6Mn^2/\eta P)(1 - 1/r)$.
+
+Then the time spent. The casts of $\mathbf{X}$ and $\textrm{d}\mathbf{Y}$
+each read $Mn$ values of two bytes and write them in one byte, $6Mn$ bytes
+for the two tensors. The weight adds $3n^2$ bytes, which is little as long
+as $M$ is much larger than $n$, and we drop it. At a memory bandwidth of
+$\beta_{\textrm{mem}}$, the $\beta$ of :numref:`sec_perf_model`, a plain
+pass over these bytes would take $6Mn/\beta_{\textrm{mem}}$. Real casts are
+slower, and we write $\kappa \geq 1$ for the factor by which they are.
+
+fp8 wins when it saves more than it spends. Dividing both times by $6Mn$
+leaves a condition on the width alone:
 
 $$n > n^* = \kappa\,\eta\,\frac{P}{\beta_{\textrm{mem}}}\,\frac{r}{r-1}.$$
 :eqlabel:`eq_lm_lowp_crossover`
@@ -872,8 +945,8 @@ The cell times the training step of one linear layer, the forward product
 and both backward products, for $M = 16{,}384$ tokens, as many as one step
 of the runs below has, and for widths from 512 to 4,096. It does so in bf16,
 in fp8 with the casts that a step needs, and in fp8 with operands that were
-cast beforehand, which is the GEMM alone. Each timing was taken in a process
-of its own on a GPU that did nothing else, and the notebook loads the stored
+cast beforehand, which is the GEMM alone. The sweep ran in a process of its
+own on a GPU that did nothing else, and the notebook loads its stored
 result.
 
 ```{.python .input #low-precision-gemm-sweep}
@@ -904,14 +977,22 @@ Without the casts, fp8 runs at 1.99 times the rate of bf16 for the widest
 layer. The datasheet tells the truth about the GEMM. With the casts, fp8 is
 slower than bf16 up to $n = 2{,}048$ and faster from $n = 3{,}072$, and at
 $n = 4{,}096$ it is ahead by 16%, where the datasheet had promised a factor
-of two. A crossover between 2,048 and 3,072 corresponds to a $\kappa$ of
-about 5 in :eqref:`eq_lm_lowp_crossover`: the casts and copies of this sweep
-took about five times as long as their bytes would need at full bandwidth.
-They are not plain passes over memory. A cast under current scaling reads
-its tensor twice, once to find the largest magnitude and once to round, and
-a transposed copy does not walk through memory in order. For the model that
-we are about to train this is unwelcome news. Its linear layers have widths
-of 768, 2,048 and 256, and all of them lie below the crossover.
+of two. If we take $\eta = 1$, a crossover between 2,048 and 3,072
+corresponds to a $\kappa$ of four to five in
+:eqref:`eq_lm_lowp_crossover`: the casts and copies of this sweep took four
+to five times as long as their bytes would need at the bandwidth of the
+datasheet. A bf16 product that runs below its peak rate would make $\kappa$
+larger still. Three things contribute, and the sweep does not separate
+them. A cast under current scaling reads its tensor twice, once to find the
+largest magnitude and once to round. A transposed copy does not walk
+through memory in order. And the sweep ran under a workaround for a
+compiler fault, to which we come below, that sends every transposed fp8
+copy through a kernel of its own, so a part of the factor belongs to our
+tools and not to the format.
+
+For the model that we are about to train this is unwelcome news. Its linear
+layers have widths of 768, 2,048 and 256, and all of them lie below the
+crossover.
 
 The second reason would remain even if casts cost nothing. It is Amdahl's
 law, which we met in :numref:`sec_multi_gpu` for GPUs that are added and
@@ -932,10 +1013,10 @@ time. Both must come from the profile of a run.
 ### Five Arms on One Model
 
 The question about the loss needs runs as well, and more than one per
-format: a difference between two runs means nothing until we know how much
-two runs differ that have only their seed to tell them apart
-(:numref:`sec_lm_reference_model`). The model for the comparison is a
-decoder of the same family as the reference model, at a preset of its own.
+format: a difference between two runs means nothing until we know how far
+apart two runs end that differ only in their seed
+(:numref:`subsec_lm_ref_noise`). The model for the comparison is a decoder
+of the same family as the reference model, at a preset of its own.
 
 ```{.python .input #low-precision-preset}
 %%tab pytorch
@@ -953,11 +1034,14 @@ print(f'WSD: warmup {cfg.warmup}, decay from step {cfg.steps - cfg.decay:,} '
       f'over {cfg.decay}; peak learning rate {cfg.peak_lr:g}')
 ```
 
-The model has 75.5 million parameters in 8 blocks of width 768, with a
-feed-forward width of 2,048, key and value projections of width 256, and
-QK-norm switched on. All widths are multiples of 16, which the fp8 kernels
-require of every dimension. It is trained on 20 million tokens in the manner
-of the reference run: AdamW with fp32 master weights, a learning rate that
+The model has 75.5 million parameters in 8 blocks. Its widths are the three
+that the sweep placed below the crossover: 768 for the blocks,
+2,048 inside the feed-forward layers and 256 for the key and value
+projections. All are multiples of 16, which the fp8 kernels require of
+every dimension. The model uses QK-norm
+(:numref:`subsec_lm_ref_instabilities`), so the attention logits are
+bounded in every arm. It is trained on 20 million tokens in the manner of
+the reference run: AdamW with fp32 master weights, a learning rate that
 warms up, stays constant and decays, and a compiled training step.
 
 An *arm* is one of a set of runs that differ in a single setting. There are
@@ -969,11 +1053,11 @@ five here.
   :cite:`Or.Jain.Vega-Myhre.ea.2025` with one current scale per tensor,
   E4M3 for $\mathbf{X}$ and $\mathbf{W}$ and E5M2 for
   $\textrm{d}\mathbf{Y}$, native and inside the compiled step. It has two
-  seeds. A seed fixes the initialization and the order of the data, so each
-  of the two has a bf16 run with the same start and the same batches.
-- `rowwise` is the same library's recipe with one scale per row, E4M3 for
-  all three operands and scales rounded down to powers of two, with one
-  seed.
+  seeds.
+- `rowwise` is the same library's recipe with one scale per row and E4M3
+  for all three operands, with one seed. Its scales are rounded to powers
+  of two, upward in our convention $s = \textrm{amax}/Q$, so that no entry
+  saturates.
 - `delayed` uses our `Fp8Linear` with delayed scales and records the operand
   statistics at every tenth step. Its products are native but run outside
   the compiled step (`eager` in the table), so no speed is shown for it.
@@ -1003,16 +1087,16 @@ print(runs.table.to_string(index=False, na_rep='—', formatters={
     'GiB': '{:.1f}'.format}))
 ```
 
-Read the loss column first. The three fp8 arms end within 0.006 nats of
-bf16, and the four-bit arm ends about 0.04 nats above it. Whether 0.006 nats
-is the same loss depends on the seeds, to which we come in a moment. The
-column that divides the throughput by bf16's holds the surprise: fp8 with
-one scale per tensor is 7% *slower* than bf16, and with one scale per row it
-is 30% slower. The interquartile ranges are below 1% of the medians, so this
-is not noise in the measurement. Peak memory, the last column, is about a
-tenth lower in these two arms. A format whose products run twice as fast has
-made the step slower. Before we blame anything, let us compute what was
-possible.
+The loss column is quickly read. The three fp8 arms end within 0.006 nats
+of bf16, and the four-bit arm ends about 0.04 nats above it. Whether 0.006
+nats is the same loss depends on the seeds, to which we come in a moment.
+The column that divides the throughput by bf16's holds the surprise: fp8
+with one scale per tensor is 7% *slower* than bf16, and with one scale per
+row it is 30% slower. The interquartile ranges are below 1% of the medians,
+so this is not noise in the measurement. Peak memory, the last column, is
+about a tenth lower in these two arms, a saving whose source we did not
+trace. A format whose products run twice as fast has made the step slower.
+Before we blame anything, let us compute what was possible.
 
 The first bf16 run was profiled for ten steps. The profile sorts the time of
 the kernels into the GEMMs of the linear layers in the blocks, which are the
@@ -1021,8 +1105,8 @@ The share $\phi$ is the first of these divided by the whole step. For $r$ we
 take the best case, the sweep's speedup without casts at the shapes of this
 model's layers. The cell prints the bound :eqref:`eq_lm_lowp_amdahl` and
 the profiles of the bf16 step and the `tensorwise` step side by side. Its
-plot shows the validation losses relative to the mean of the bf16 seeds, and
-the three throughputs.
+plot shows the validation losses relative to the mean of the bf16 seeds,
+with the range of the four seeds shaded, and the three throughputs.
 
 ```{.python .input #low-precision-amdahl}
 %%tab pytorch
@@ -1041,29 +1125,41 @@ d2l.plot_lowp_runs(runs, bound)
 ```
 
 The GEMMs that fp8 can reach are one fifth of this model's step. At a width
-of 768 and windows of 1,024 tokens, more than half of the step is spent in
-kernels that are not GEMMs at all, among them attention, normalization and
-the elementwise operations. The best speedup of the block GEMMs at these
-shapes is 1.86, so by :eqref:`eq_lm_lowp_amdahl` the step could have gained
-10% at most, with casts that cost nothing. That is the ceiling, and the
-dashed line in the plot.
+of 768 and windows of 1,024 tokens, more than half of the step falls into
+the row of other kernels. The profile does not break this row down. It
+must contain the scores and weighted sums of attention, which are matrix
+products that fp8 does not convert, together with normalization, the
+elementwise operations and the optimizer. The best speedup of the block
+GEMMs at these shapes is 1.86, so by :eqref:`eq_lm_lowp_amdahl` the step
+could have gained 10% at most, with casts that cost nothing. That is the
+ceiling, and the dashed line in the plot.
 
 The table of milliseconds shows what happened below it. The GEMMs in the
 blocks did become faster, from 31 to 17 ms per step, which is nearly the
 whole of what the sweep promised. But the fp8 step also contains 18 ms of
-fp8 copies, 8 ms more in the other kernels, into which the compiler fuses
-the casts, and 2 ms more on the host. Fourteen milliseconds were saved and
-twenty-eight spent, and a step of 157 ms became one of 171 ms.
+fp8 copies, 8 ms more in the other kernels, which now include the casts
+that the compiler fuses into them, and 2 ms more on the host. Fourteen
+milliseconds were saved and twenty-eight spent, and a step of 157 ms became
+one of 171 ms.
 
 The row of fp8 copies needs an explanation, because it is a fault of our
 tools and not a property of the format. The compiler that this book is
 built with (PyTorch 2.11 with Triton 3.6) produces a wrong kernel when it
-fuses an fp8 cast with stores in two memory layouts. Our runs therefore
-send every fp8 copy through a kernel of its own, and these copies are the
-18 ms. Without them the step would take about 153 ms and be level with bf16
-to within a few percent, which is arithmetic on the table and not a
-measurement. Even a faultless compiler would leave the casts, and above
-them the ceiling of 10%.
+fuses an fp8 cast with stores in two memory layouts. Our runs, like the
+sweep above, therefore send every fp8 copy through a kernel of its own, and
+in the training step these copies are the 18 ms. Without them the step
+would take about 153 ms and be level with bf16 to within a few percent,
+which is arithmetic on the table and not a measurement. Even a faultless
+compiler would leave the casts, and above them the ceiling of 10%.
+
+The `rowwise` arm fared worse, and for it we can offer a mechanism but no
+measurement. A scale can be taken out of a matrix product only if it is
+constant along the dimension that the product sums over. Each operand
+enters two products that sum over different dimensions, so with one scale
+per row it has to be cast twice, once with scales along each dimension.
+That makes six casts per layer and step where one scale per tensor needs
+three. The profile on this page covers the `tensorwise` arm only, and how
+the 30% divide among casts, copies and products we cannot say.
 
 The throughput gains that have been reported for fp8 belong to much larger
 models; one group measured up to about a third for a model of 7 billion
@@ -1108,18 +1204,18 @@ This agrees with what is reported at scale: under DeepSeek-V3's recipe the
 loss stayed within 0.25% of the bf16 loss on two models trained for about a
 trillion tokens :cite:`Liu.Feng.Xue.ea.2024`. Note what our test cannot do.
 A quarter of a percent of our loss is 0.01 nats, and four seeds would not
-have noticed a difference of that size. They exclude one several times
-larger.
+have noticed a difference of that size. They exclude one about three times
+larger. (The band in the plot above is the range of the four seeds, which
+is narrower than this interval.)
 
 The `delayed` arm lets us compare the two ways of choosing a scale on the
 same tensors. At every tenth step it recorded, for each operand, the share
 of entries that saturated and the share that underflowed under its delayed
 scale, together with the share that would have underflowed under a current
-scale, which cannot saturate. A scale from the past is most likely to be
-wrong while the tensors change fastest, and in this schedule that is at the
-end of warmup and at the start of the decay. The cell averages over 50
-steps on either side of each. Shares are in parts per million (ppm), and
-the last column divides the delayed underflow by the current one.
+scale, which cannot saturate. The cell averages these shares over 50 steps
+on either side of the two points at which the schedule changes, the end of
+warmup and the start of the decay. Shares are in parts per million (ppm),
+and the last column divides the delayed underflow by the current one.
 
 ```{.python .input #low-precision-scaling-stats}
 %%tab pytorch
@@ -1143,19 +1239,20 @@ Everything in this table is small. About one entry in a million saturates,
 or fewer, and at most a few hundred in a million underflow. Within that, the
 operands differ. For the weights the two scales give the same underflow,
 since weights change slowly and their history is a good guide. For the
-activations the delayed scale loses 5% to 13% more entries, and for the
-gradient about twice as many at the end of warmup and 1.6 times as many at
-the start of the decay. The construction of the scale suggests the reason.
-The largest of sixteen recent maxima lies above a typical maximum whenever
-the maximum fluctuates from batch to batch, as that of a gradient does. The
-scale is then too large, and more small entries fall below the grid.
+activations the two scales agree at the end of warmup, and the delayed
+scale loses about an eighth more entries at the start of the decay. For the
+gradient it loses about twice as many at the end of warmup and 1.6 times as
+many at the start of the decay. The construction of the scale suggests the
+reason. The largest of sixteen recent maxima lies above a typical maximum
+whenever the maximum fluctuates from batch to batch, as that of a gradient
+does. The scale is then too large, and more small entries fall below the
+grid.
 
 The plot shows the same order throughout the run, and a short burst of
 saturated activations early in warmup. None of this harmed the run, whose
 loss lies inside the interval. The danger of delayed scaling is the jump
-that we staged above, which this run did not contain. A run that uses
-delayed scales should log its saturation, because the cast will not
-complain.
+that we staged above, which this run did not contain, and a run that uses
+delayed scales should log its saturation for that reason.
 
 The four-bit arm remains. The cell expresses its distance from the bf16 mean
 in standard deviations of the seeds, and names the path on which it ran.
@@ -1170,31 +1267,33 @@ print(f'NVFP4 ({path}, MLP) − bf16 mean: {gap:+.3f} = {gap / sd:.1f} '
       f'seed SDs, {where} the 95% interval')
 ```
 
-The simulated four-bit run ends 0.035 nats above bf16, more than four
-standard deviations and outside the interval. This gap is no accident of
-the seed, and it is under 1% of the loss. It is also the size of gap that
-the recipe's authors report. For a model of 12 billion parameters trained on 10 trillion tokens,
-their NVFP4 loss stays within 1% of an fp8 baseline during the stable phase
-of the schedule and drifts to about 1.5% during the decay, with comparable
-accuracy on downstream tasks, and they recover most of the gap by finishing
-the run in higher precision :cite:`Abecassis.Agrusa.Ahn.ea.2025`. Models of
-the Nemotron 3 family were pretrained with the recipe on native four-bit
-hardware for up to 25 trillion tokens, with a loss within 1% of bf16
-:cite:`Blakeman.Grattafiori.Basant.ea.2025`. A later refinement scales some
-blocks so that their largest entry lands on 4 and not on 6, which avoids the
-wide gap between the grid's top two values and brings the loss closer to
-bf16 :cite:`Cook.Guo.Xiao.ea.2025`.
-
-Our own run has 75 million parameters and 20 million tokens, four bits in
-its feed-forward layers only, and no four-bit hardware. It shows that the
-simulated recipe trains stably and what it costs here. It cannot show what
-the gap does as models grow.
+The simulated four-bit run ends 0.035 nats above bf16. That is more than
+four standard deviations of the seeds and outside the interval: one more
+bf16 seed would rarely end so high. It is also under 1% of the loss, and it
+is the size of gap that the recipe's authors report. For a model of 12
+billion parameters trained on 10 trillion tokens, their NVFP4 loss stays
+within 1% of an fp8 baseline during the stable phase of the schedule and
+drifts to about 1.5% during the decay, with comparable accuracy on
+downstream tasks. They recover most of the gap by finishing the run in
+higher precision :cite:`Abecassis.Agrusa.Ahn.ea.2025`. The larger models of
+the Nemotron 3 family were pretrained in NVFP4 on native four-bit hardware
+for up to 25 trillion tokens, and in their authors' ablations the loss
+stayed within 1% of bf16 :cite:`Blakeman.Grattafiori.Basant.ea.2025`. A
+later refinement goes back to the widest gap of the grid, the one between 4
+and 6 that our rotated block ran into. It scales some blocks so that their
+largest entry lands on 4, and reports a loss closer to bf16
+:cite:`Cook.Guo.Xiao.ea.2025`.
 
 :numref:`tab_lm_lowp_recipes` sets the recipes of this section next to those
-of the published runs. Every entry of the last three rows was read from the
-cited report. DeepSeek-V3 and the NVFP4 paper both state that master
-weights stay in fp32, and DeepSeek-V3 stores the two moments of AdamW in
-bf16.
+of the published runs, whose rows were read from the cited reports. Three
+things are worth seeing in it. The embedding, the output head and
+normalization are left alone by DeepSeek-V3 and by the NVFP4 recipe alike,
+in eight bits as in four. The published four-bit recipes also keep whole
+blocks at one or both ends of the network in bf16, which neither fp8 recipe
+does. And only DeepSeek-V3 guards the sum inside a product, by moving
+partial sums to fp32. DeepSeek-V3 and the NVFP4 paper both state that
+master weights stay in fp32, and DeepSeek-V3 stores the two moments of
+AdamW in bf16.
 
 :Low-precision training recipes of this section and of three published runs.
 :label:`tab_lm_lowp_recipes`
@@ -1203,19 +1302,22 @@ bf16.
 |---|---|---|---|
 | `tensorwise` (this section) | $\mathbf{X}$, $\mathbf{W}$ in E4M3, $\textrm{d}\mathbf{Y}$ in E5M2; one current scale per tensor | to nearest | embedding, output head, normalization, attention scores |
 | `nvfp4-mlp` (this section, simulated) | NVFP4 in the feed-forward layers: blocks of 16, weights in $16 \times 16$ tiles | to nearest forward, stochastic for gradients; Hadamard rotation of size 16 on the weight-gradient operands | all of the above and the projections of attention |
-| DeepSeek-V3 :cite:`Liu.Feng.Xue.ea.2024` | E4M3 for all operands; current scales per $1 \times 128$ tile of activations and per $128 \times 128$ block of weights | to nearest; partial sums moved to fp32 every 128 elements | embedding, output head, expert gating, normalization, attention operators |
+| DeepSeek-V3 :cite:`Liu.Feng.Xue.ea.2024` | E4M3 for all operands; current scales per $1 \times 128$ tile of activations and per $128 \times 128$ block of weights | rounding mode not stated; partial sums moved to fp32 every 128 elements | embedding, output head, expert gating, normalization, attention operators |
 | NVFP4 pretraining :cite:`Abecassis.Agrusa.Ahn.ea.2025` | NVFP4 for all operands; weights in $16 \times 16$ tiles | as `nvfp4-mlp` | the first two and the last eight blocks (16% of the linear layers), embedding, output head, normalization, attention scores and softmax |
 | Nemotron 3 :cite:`Blakeman.Grattafiori.Basant.ea.2025` | as the row above, on native four-bit products | as the row above | the last 15% of the network and the projections of attention in bf16; the output projections of its state-space layers in an eight-bit block format |
 
-Two questions are left open, and our GPUs cannot close either. One is
-whether the four-bit gap in the loss stays below a percent as models grow,
-as its authors report, or needs their remedy of a final phase in higher
-precision. The other is what four-bit products gain in time, since none ran
-here, and this section has given reasons not to take that number from a
-datasheet. Both are questions about training. Once training is over the
-weights no longer change and can be rounded once, with more care than a
-training step can afford, and :numref:`chap_lm_compression` takes the same
-formats up from there.
+Our own four-bit run has 75 million parameters and 20 million tokens, four
+bits in its feed-forward layers only, and no four-bit hardware. It shows
+that the simulated recipe trains stably and what it costs here. It leaves
+two questions open, and our GPUs cannot close either. One is whether the
+gap in the loss stays below a percent as models grow, as the recipe's
+authors report, or needs their remedy of a final phase in higher precision.
+The other is what four-bit products gain in time, since none ran here, and
+this section has given reasons not to take that number from a datasheet.
+Both are questions about training. Once training is over the weights no
+longer change and can be rounded once, with more care than a training step
+can afford, and :numref:`chap_lm_compression` takes the same formats up
+from there.
 
 ## Summary
 
@@ -1226,16 +1328,17 @@ deviations leaves the rest of its block with a normalized error of
 $\rho^2/1728$; a scale per block of 16 confines that damage to fifteen
 neighbours. Only the operands of the three GEMMs of each linear layer are
 cast, while master weights, optimizer state, the loss, normalization, the
-embedding, the output head and attention scores stay in higher precision,
-and gradients in four bits are rounded stochastically so that small
-contributions survive in the sum over steps. In our runs fp8 training ended
-with a loss that could not be told from another bf16 seed, and simulated
-NVFP4 in the feed-forward layers cost under 1% of the loss. In speed fp8
-gained nothing on a model of 75 million parameters: its GEMMs ran 1.8 times
-faster, but they were a fifth of the step, which bounds the gain at 10%, and
-the casts cost more than the products saved. A ratio of peak rates becomes a
-speedup only for layers wider than a crossover and for steps that consist
-mostly of products, and both conditions are checked with a profile.
+embedding, the output head and attention scores stay in higher precision.
+With gradients rounded stochastically, so that small contributions survive
+in the sum over steps, simulated NVFP4 in the feed-forward layers cost
+under 1% of the loss, and fp8 training ended with a loss that could not be
+told from another bf16 seed. In speed, fp8 made the step of our model of 75
+million parameters 7% slower: its GEMMs ran 1.8 times faster, but they were
+a fifth of the step, which bounds the gain at 10%, and the casts, together
+with the copies of a compiler workaround, cost more than the products
+saved. A ratio of peak rates becomes a speedup only for layers wider than a
+crossover and for steps that consist mostly of products, and both
+conditions are checked with a profile.
 
 ## Exercises
 
@@ -1243,22 +1346,23 @@ mostly of products, and both conditions are checked with a profile.
    block is about $2.1\sigma$ for $K = 16$ and $2.8\sigma$ for $K = 128$.
     1. Suppose that every entry were in the absolute regime. By what factor
        would the NMSE of E2M1 grow from $K = 16$ to $K = 128$? Compare with
-       the table of this section, and explain the difference with the two
-       regimes.
+       the measured column of the block-size table, and explain the
+       difference with the two regimes.
     1. For a block of 16 with a maximum of $2.1\sigma$, which share of
        Gaussian entries lies in the absolute regime, and which share is
        rounded to zero?
     1. NVFP4 spends 8 bits on the scale of 16 values. How many bits per value
-       would blocks of 8 and of 128 cost? Use the table to argue whether the
-       halving from 16 to 8 would be worth its bits.
+       would blocks of 8 and of 128 cost? Use the same table to argue
+       whether the halving from 16 to 8 would be worth its bits.
    :exlabel:`ex_lm_low_precision-blocks`
 
 1. **Range and precision.**
-    1. An entry underflows when it lies below half the smallest positive
-       value of the format, which is $2^{-9}$ for E4M3, $2^{-16}$ for E5M2
-       and 0.5 for E2M1. For each format compute the ratio between the
-       largest entry of a tensor and the smallest entry that survives a cast
-       with one scale.
+    1. The smallest positive value is $2^{-9}$ for E4M3, $2^{-16}$ for E5M2
+       and 0.5 for E2M1, and an entry underflows when it lies below half of
+       that value. The text found that an E4M3 cast with one scale keeps
+       entries down to 460,000 times below the largest entry of the tensor.
+       Compute this ratio for E5M2 and for E2M1, and express all three in
+       decimal orders of magnitude.
     1. In one batch the gradient $\textrm{d}\mathbf{Y}$ of a layer has rows
        whose norms differ by a factor of $10^4$ between tokens. What happens
        to the small rows in E4M3 and in E5M2 with one scale per tensor? What
@@ -1276,9 +1380,9 @@ mostly of products, and both conditions are checked with a profile.
        $\min(f, 1 - f)^2$. Average both over a uniformly distributed $f$.
        By what factor does stochastic rounding increase the mean squared
        error of a single cast?
-    1. The cell of this section added 10,000 updates with $f = 0.2$. Compute
-       the standard deviation of the stochastic sum. Was the result that the
-       cell printed a typical one?
+    1. The cell of this section added 10,000 contributions with $f = 0.2$.
+       Compute the standard deviation of the stochastic sum. Was the result
+       that the cell printed a typical one?
     1. Use both results to explain why the NVFP4 recipe rounds gradients
        stochastically and activations to nearest.
    :exlabel:`ex_lm_low_precision-sr`
@@ -1298,11 +1402,11 @@ mostly of products, and both conditions are checked with a profile.
    :exlabel:`ex_lm_low_precision-crossover`
 
 1. **Amdahl in reverse.** Use the profile of the bf16 step.
-    1. Which share $\phi$ would a step need for a bound of 1.5 at $r = 1.86$?
     1. Suppose that at a fixed number of tokens the time of the GEMMs grows
-       with $d^2$ and the time of everything else with $d$. Estimate from
-       $\phi = 0.2$ at $d = 768$ the width at which the bound reaches 1.5.
-       Name one row of the profile for which the assumption is doubtful.
+       with $d^2$ and the time of everything else with $d$. Which share
+       $\phi$ does a bound of 1.5 need at $r = 1.86$, and at which width is
+       it reached, starting from $\phi = 0.2$ at $d = 768$? Name one row of
+       the profile for which the assumption is doubtful.
     1. The output head takes 20 ms of the step and was not converted. What
        would the bound be if it were? Give a reason from this section for
        leaving it in bf16.
@@ -1311,8 +1415,9 @@ mostly of products, and both conditions are checked with a profile.
 1. [code] **Delayed scales after a jump.** Runs on a CPU.
     1. A delayed scale with a history of maxima near 1 meets a tensor with
        entries spread evenly between $-a$ and $a$. Predict the saturated
-       share as a function of $a$ and check it with `fp8_quant` for
-       $a = 2, 6, 20$.
+       share as a function of $a$. The cell of this section measured it for
+       $a = 6$; check your formula with `fp8_quant` for $a = 2$ and
+       $a = 20$.
     1. After a single large tensor the history holds its maximum for 16
        calls. Feed the cast one tensor with $a = 100$ and then Gaussian
        tensors of unit variance. Measure the underflow share in E4M3 and in
@@ -1361,8 +1466,8 @@ Eight and four bits in the matrix products of a training step<br>**scales · blo
 ::: {.slide title="Can We Halve the Width of a Number Again?"}
 [The question]{.kicker}
 
-Training in bf16 with fp32 master weights halved the bytes and doubled the
-arithmetic rate at no measurable cost in loss. Narrower formats exist.
+Training in bf16 with fp32 master weights halves the bytes of every operand
+and doubles the rate of the tensor cores. Narrower formats exist.
 
 ::: {.d2l-note .rule}
 Two questions. Can activations, weights and gradients be written with so few
@@ -1390,8 +1495,8 @@ the end of a training step?
   over the squared size of the tensor.
 - **E2M1, one scale:** more than half of the entries vanish. With a scale
   per 16 values, fewer than a tenth do, and the error is below 1%.
-- **E4M3** loses nothing either way: eight bits have range to spare here,
-  four bits have none.
+- **E4M3** loses almost nothing either way (the share rounds to 0.0%):
+  eight bits have range to spare here, four bits have none.
 :::
 
 ::: {.col .fig}
@@ -1432,9 +1537,9 @@ else.
 | $\mathbf{X}$, $\mathbf{W}$ of the linear layers in the blocks | E4M3 | precision |
 | $\textrm{d}\mathbf{Y}$ of the same layers | E5M2, or E4M3 with fine scales | range |
 | $\mathbf{Y}$, $\textrm{d}\mathbf{X}$, $\textrm{d}\mathbf{W}$ | bf16 | only operands are narrow |
-| embedding, output head, normalization, attention scores | bf16 or fp32 | sensitive in the published recipes |
+| embedding, output head, normalization, attention scores | bf16 or fp32 | no weight product, or sensitive to rounding |
 | loss | fp32 | as in mixed precision |
-| master weights, AdamW moments | fp32 | an update is smaller than a step of any narrow format |
+| master weights, AdamW moments | fp32 | they accumulate increments smaller than a step of a narrow format |
 :::
 
 ::: {.slide title="A Cast: Scale, Saturation, Underflow"}
@@ -1447,10 +1552,11 @@ value $Q$ of the format, 448 for E4M3.
 @-low-precision-fp8-quant[11-19]
 
 ::: {.d2l-note}
-An entry **saturates** above $Qs$, which needs a scale from elsewhere:
-*delayed* scaling takes the largest of the last 16 maxima and saves a pass.
-An entry **underflows** to zero below half the smallest positive value:
-460,000 times below the maximum in E4M3, 24 times in E2M1.
+*Current* scaling measures the maximum on the tensor being cast, in an
+extra pass. *Delayed* scaling takes the largest of the last 16 maxima and
+saves the pass; an entry above $Qs$ then **saturates**. An entry
+**underflows** to zero below half the smallest positive value: 460,000
+times below the maximum in E4M3, 24 times in E2M1.
 :::
 :::
 
@@ -1464,14 +1570,16 @@ uniform over one spacing:
 
 $$\mathbb{E}\bigl[(\hat{x} - x)^2\bigr] \approx \frac{s^2\,\Delta(z)^2}{12}$$
 
-In the relative regime one mantissa bit ($m = 1$) gives 0.005 to 0.021 of
-$x^2$. For E4M3 ($m = 3$) the range is 0.0003 to 0.0013, and the opening
-measured 0.0007.
-
 | regime | where | error | depends on the scale |
 |---|---|---|---|
 | relative | $z \geq 1$: spacing $2^{-m}$ times the power of two below $z$ | between $2^{-2m}/48$ and $2^{-2m}/12$ of $x^2$ | no |
-| absolute | $z < 1$: spacing fixed at $\Delta_s = 0.5$ | $s^2/48$ for every entry | yes |
+| absolute | $z < 1$: spacing fixed at $\Delta_{\min} = 0.5$ | $s^2/48$ for every entry | yes |
+
+::: {.d2l-note}
+One mantissa bit ($m = 1$) gives 0.005 to 0.021 of $x^2$ in the relative
+regime. For E4M3 ($m = 3$) the range is 0.0003 to 0.0013, and the opening
+measured 0.0007.
+:::
 :::
 
 ::: {.slide title="Error against Block Size for Gaussian Values"}
@@ -1484,9 +1592,10 @@ measured 0.0007.
   more entries fall into the absolute regime.
 - **Measured on $2^{20}$ values:** NMSE 0.7% for blocks of 8 and 1.3% for
   blocks of 1,024. Gaussian data is forgiving about block size.
-- **The model overshoots** by 58% at $K = 8$ and 5% at $K = 1{,}024$: the
-  block's largest entry is stored exactly, but is charged the widest
-  spacing, $s^2/3$.
+- **The model overshoots** by 58% at $K = 8$: the block's largest entry is
+  stored exactly, but is charged the widest spacing, $s^2/3$. The 5% left
+  at $K = 1{,}024$ come from the top of the grid, where Gaussian values are
+  not spread evenly between 4 and 6.
 :::
 
 ::: {.col .fig}
@@ -1502,9 +1611,9 @@ measured 0.0007.
 ::: {.col}
 - One entry of $\rho\sigma$ among entries of standard deviation $\sigma$
   sets $s = \rho\sigma/Q$. The others land where the spacing is
-  $\Delta_s s$:
+  $s\Delta_{\min}$, with $\Delta_{\min} = 0.5$:
 
-$$\textrm{NMSE} \approx \frac{\rho^2\Delta_s^2}{12\,Q^2} = \frac{\rho^2}{1728}$$
+$$\textrm{NMSE} \approx \frac{\rho^2\Delta_{\min}^2}{12\,Q^2} = \frac{\rho^2}{1728}$$
 
 - **Zeroing:** an entry below $s/4 = \rho\sigma/24$ becomes zero. The
   zeroed shares are the Gaussian probabilities of $|x| < \rho\sigma/24$.
@@ -1526,7 +1635,8 @@ $$\textrm{NMSE} \approx \frac{\rho^2\Delta_s^2}{12\,Q^2} = \frac{\rho^2}{1728}$$
   per value. The block maximum lands between 4 and 8 on the grid and is
   clipped above 6.
 - **NVFP4:** blocks of 16 with an E4M3 scale under one fp32 scale per
-  tensor, 4.5 bits per value. The scale is off by 6% at most.
+  tensor, 4.5 bits per value. The scale is off by at most one part in
+  sixteen.
 - **Fake quantization:** `fake_quant_fp4` rounds onto the grid and returns
   a wide type. It measures numerics, never speed or memory.
 
@@ -1545,13 +1655,13 @@ Its checks, and the three kinds of scale on Gaussian blocks of 16:
   and a Hadamard matrix (entries $\pm 1/\sqrt{n}$) spreads one large entry
   over all coordinates.
 - **Test:** a block of 16 with one outlier of $16\sigma$ becomes sixteen
-  entries near $\pm 4\sigma$. None is zeroed, but all sit in the coarse top
-  of the grid.
+  entries near $\pm 4\sigma$. None should be zeroed, but all sit in the
+  coarse top of the grid.
 - **Result:** the block's NMSE rises by a third. The block scale had already
   confined the outlier.
 - **Evidence for the recipe** is its authors' ablation at 12B parameters,
   on the weight-gradient product only; on the other two products they
-  report harm.
+  report harm, at 1.2B.
 :::
 
 ::: {.col .fig}
@@ -1560,19 +1670,19 @@ Its checks, and the three kinds of scale on Gaussian blocks of 16:
 :::
 :::
 
-::: {.slide title="Stochastic Rounding Keeps Small Updates"}
+::: {.slide title="Stochastic Rounding Keeps Small Contributions"}
 [Four-bit formats]{.kicker}
 
 ::: {.cols .vc}
 ::: {.col}
-- **Blind spot of rounding to nearest:** a contribution below half a grid
-  step is lost every time, so a sum of 10,000 updates of 0.2 steps stays at
-  zero.
+- **Blind spot of rounding to nearest:** a gradient entry below half a
+  grid step becomes zero in every step. The fp32 weights never receive it:
+  10,000 contributions of 0.2 steps sum to zero.
 - **Stochastic rounding** rounds up with probability equal to the fraction
-  $f$ between two grid values. Its mean is exact, and the sum arrives near
-  2,000.
-- **Its cost is noise:** variance $f(1-f)$ per rounding, twice the mean
-  squared error of rounding to nearest.
+  $f$ between two grid values. Each rounding is right on average, the
+  errors largely cancel, and the sum arrives near 2,000.
+- **Its cost is noise:** variance $f(1-f)$ per rounding. On average over
+  $f$ this is twice the mean squared error of rounding to nearest.
 - **Hence the recipe:** stochastic for gradients, which are summed over
   steps; to nearest in the forward pass.
 :::
@@ -1587,17 +1697,36 @@ Its checks, and the three kinds of scale on Gaussian blocks of 16:
 [Linear layers]{.kicker}
 
 `Fp8Linear` casts $\mathbf{X}$, $\mathbf{W}$ to E4M3 and
-$\textrm{d}\mathbf{Y}$ to E5M2 in a custom backward pass. Relative errors of
-two rounded operands add: $\sqrt{2 \cdot 2^{-6}/24} = 0.036$ forward and
-$\sqrt{(2^{-4} + 2^{-6})/24} = 0.057$ for the gradients.
+$\textrm{d}\mathbf{Y}$ to E5M2 in a custom backward pass. An E4M3 cast has
+an NMSE near $2^{-6}/24$, an E5M2 cast near $2^{-4}/24$, and the squared
+relative errors of two independently rounded operands add:
+
+$$\sqrt{2 \cdot 2^{-6}/24} = 0.036 \textrm{ forward}, \qquad \sqrt{(2^{-4} + 2^{-6})/24} = 0.057 \textrm{ for the gradients}$$
 
 @!low-precision-fp8-checks
 
-*Simulated* products multiply the rounded operands in fp32; *native* ones
-run on fp8 tensor cores. A delayed scale with a history near 1 then meets
-entries spread evenly between $-6$ and 6:
+::: {.d2l-note}
+Both predictions hold to within a few percent, before any training run.
+:::
+:::
+
+::: {.slide title="Native Products and a Staged Jump"}
+[Linear layers]{.kicker}
+
+- **Simulated** products multiply the rounded operands in fp32: the
+  numerics of fp8 on any device, and never a speedup.
+- **Native** products run on fp8 tensor cores. They should agree with the
+  simulation up to the rounding of a bf16 output.
+- **A jump:** a delayed scale has seen sixteen tensors with maxima near 1
+  and then meets entries spread evenly between $-6$ and 6. Every entry
+  beyond 1 should saturate, five sixths of the tensor.
 
 @!low-precision-fp8-native
+
+::: {.d2l-note .warn}
+The cast clips without an error or a warning. A run with delayed scales
+has to count its saturated entries.
+:::
 :::
 
 ::: {.slide title="The Four-Bit Layer and Where Formats Run Natively"}
@@ -1655,7 +1784,8 @@ $$n > n^* = \kappa\,\eta\,\frac{P}{\beta_{\textrm{mem}}}\,\frac{r}{r-1}$$
 - **GEMM alone:** 1.99 times bf16 at $n = 4{,}096$. The datasheet is right
   about the GEMM.
 - **With casts:** slower up to $n = 2{,}048$, faster from 3,072, ahead by
-  16% at 4,096. This corresponds to $\kappa \approx 5$.
+  16% at 4,096. With $\eta = 1$ this corresponds to a $\kappa$ of 4 to 5,
+  part of which is a compiler workaround in this build.
 - **The model below** has widths 768, 2,048 and 256, all under the
   crossover.
 :::
@@ -1678,8 +1808,8 @@ $1/((1-\phi) + \phi/r)$. Both inputs come from a profile:
 ::: {.d2l-note}
 The ceiling is 10%, with casts that cost nothing. In fact 14 ms were saved
 in the GEMMs and 28 ms spent: 18 ms of fp8 copies (a workaround for a
-compiler fault in this build), 8 ms of casts in other kernels, 2 ms on the
-host.
+compiler fault in this build), 8 ms more in other kernels (where the
+compiled casts run), 2 ms on the host.
 :::
 :::
 
@@ -1708,8 +1838,10 @@ shaded. Right: throughput relative to bf16, with the bound of 1.10 dashed.
 @!low-precision-amdahl[out=2]
 
 ::: {.d2l-note}
-fp8 is 7% slower with one scale per tensor and 30% slower with one per row.
-The simulated four-bit run leaves the band of the seeds and stays above it.
+fp8 is 7% slower with one scale per tensor and 30% slower with one per row,
+which needs six casts per layer where a scale per tensor needs three (its
+profile is not shown). The simulated four-bit run leaves the band of the
+seeds and stays above it.
 :::
 :::
 
@@ -1742,17 +1874,19 @@ start of the decay.
 
 ::: {.d2l-note}
 Saturation is about one in a million or less. The delayed scale underflows
-as often as the current one for weights, 5% to 13% more for activations and
-1.6 to 2.2 times as often for the gradient, whose maximum fluctuates from
-batch to batch. Harmless here; the danger is a jump, so log the saturation.
+as often as the current one for weights, up to an eighth more for
+activations and 1.6 to 2.2 times as often for the gradient, whose maximum
+fluctuates from batch to batch. Harmless here; the danger is a jump, so log
+the saturation.
 :::
 :::
 
 ::: {.slide title="Published Recipes at Scale"}
 [Recipes]{.kicker}
 
-Reported loss gaps: DeepSeek-V3's fp8 within 0.25% of bf16; NVFP4 within 1%
-to 1.5% of fp8 at 12B parameters and 10T tokens.
+Reported loss gaps: DeepSeek-V3's fp8 within 0.25% of bf16; NVFP4 below 1%
+of fp8 in the stable phase and about 1.5% in the decay, at 12B parameters
+and 10T tokens.
 
 | recipe | operands and scales | additions | kept in higher precision |
 |---|---|---|---|
@@ -1786,9 +1920,9 @@ quarters.
 | question | rule | measured here |
 |---|---|---|
 | error of a cast | set by the scale: relative regime up to $2^{-2m}/12$, absolute regime $s^2/48$ | E4M3 0.0007; E2M1 0.143 with one scale, 0.009 in blocks of 16 |
-| an outlier of $\rho\sigma$ | NMSE $\rho^2/1728$ on its block | within 2% up to $\rho = 24$ |
-| gradients in four bits | round stochastically | sum of 10,000 small updates: 0 to nearest, about 2,000 stochastic |
+| an outlier of $\rho\sigma$ | NMSE $\rho^2/1728$ on the rest of its block | within 2% up to $\rho = 24$ |
+| gradients in four bits | round stochastically | sum of 10,000 small contributions: 0 to nearest, about 2,000 stochastic |
 | loss in fp8 | E4M3 operands, E5M2 or fine scales for $\textrm{d}\mathbf{Y}$ | inside the interval of four bf16 seeds |
 | loss in NVFP4 | blocks of 16, parts of the model in bf16 | simulated: under 1% above bf16 |
-| speed of fp8 | layers wider than $n^*$ and a large GEMM share $\phi$ | faster only from $n = 3{,}072$; $\phi = 0.20$, bound 1.10, measured 0.93 |
+| speed of fp8 | needs layers wider than $n^*$ and a large GEMM share $\phi$ | faster only from $n = 3{,}072$; $\phi = 0.20$, bound 1.10, measured 0.93 |
 :::

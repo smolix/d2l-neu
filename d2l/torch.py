@@ -38344,12 +38344,12 @@ def regen_moe(config='box'):
 d2l.DATA_HUB['lm-hw-tiers-v1'] = (
     d2l.LM_DATA_URL + 'lm-hw-tiers-v1.csv',
     '039aaa0d909e4d22fe1a6be28dd7cb00f2b2f050')
-d2l.DATA_HUB['lm-hw-buildbox-storage-v3'] = (  # bound threads, spread
-    d2l.LM_DATA_URL + 'lm-hw-buildbox-storage-v3.tar',  # offloaded run too
-    '0862032247325ec50ab7aa01bdc633cc13f3a497')
+d2l.DATA_HUB['lm-hw-buildbox-storage-v4'] = (  # host buffers evicted from
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-storage-v4.tar',  # L3 before timing
+    '33ae190c07c7acda580114a1deb9837244e3013f')
 
 d2l.HW_STATIC['hw-tiers'] = ('lm-hw-tiers-v1', 'csv')
-d2l.HW_ARTIFACTS['box-storage'] = ('lm-hw-buildbox-storage-v3', 'tar')
+d2l.HW_ARTIFACTS['box-storage'] = ('lm-hw-buildbox-storage-v4', 'tar')
 d2l.HW_CAMPAIGNS['node-storage'] = (
     'lm-hw-node-storage-v1', 'tar', 'C-T3', 'one 8 x A100 40 GB node')
 
@@ -38678,12 +38678,124 @@ def _huge_fraction(t):
             return min(1.0, int(m.group(1)) * 1024 / t.numel()) if m else 0.0
     return 0.0
 
+def _allowed_cpus():
+    """The CPUs this process may run on (every CPU where the OS cannot
+    say).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    affinity = getattr(os, 'sched_getaffinity', None)
+    return (sorted(affinity(0)) if affinity
+            else list(range(os.cpu_count() or 1)))
+
+def _llc_bytes():
+    """Total last-level cache of the CPUs this process may use: the highest
+    cache level sysfs lists for them (data or unified), each shared cache
+    counted once; 256 MiB if sysfs does not say.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    units = {'': 1, 'K': 2**10, 'M': 2**20, 'G': 2**30}
+    caches = {}
+    for cpu in _allowed_cpus():
+        base = f'/sys/devices/system/cpu/cpu{cpu}/cache'
+        try:
+            names = [n for n in os.listdir(base) if n.startswith('index')]
+        except OSError:
+            continue
+        for name in names:
+            def read(field):
+                with open(os.path.join(base, name, field)) as f:
+                    return f.read().strip()
+            try:
+                level, kind = int(read('level')), read('type')
+                key = read('shared_cpu_list')
+                m = re.fullmatch(r'(\d+)([KMG]?)', read('size'))
+                size = int(m[1]) * units[m[2]]
+            except (OSError, ValueError, TypeError):
+                continue
+            if kind != 'Instruction':
+                caches[(level, key)] = size
+    if not caches:
+        return 2**28
+    top = max(level for level, _ in caches)
+    return sum(size for (level, _), size in caches.items() if level == top)
+
+def _evict_cpu_caches():
+    """Write a fresh scratch array of twice the last-level cache, one slice
+    per CPU this process may use, each by a thread pinned to its CPU
+    (os.sched_setaffinity acts on the calling thread), so every core
+    complex streams twice its own cache whatever the scheduler would do,
+    and a buffer just filled is (very nearly) out of the CPU caches. The
+    copy engine's reads of lines still dirty in a cache are served via a
+    probe of that cache, slower than from DRAM, and how much of a fresh
+    buffer is cached depends on where the filling threads ran (run 4 of
+    the live-check record). The scratch is freed on return.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import threading
+    cpus = _allowed_cpus()
+    pin = getattr(os, 'sched_setaffinity', None)
+    scratch = torch.empty(2 * _llc_bytes() // 4, dtype=torch.float32)
+
+    def write(cpu, part):
+        if pin:
+            pin(0, {cpu})
+        torch.set_num_threads(1)  # this thread's fill_ runs inline
+        part.fill_(0.5)  # regular stores: zero_() may become a memset whose
+        # non-temporal stores bypass the cache and evict nothing
+    threads = torch.get_num_threads()
+    try:
+        workers = [threading.Thread(target=write, args=(cpu, part))
+                   for cpu, part in zip(cpus, scratch.chunk(len(cpus)))]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+    finally:
+        torch.set_num_threads(threads)
+
+def _h2d_rate(host, gpu, repeats=5):
+    """Pinned h2d GB/s of copies from host to gpu as hw_h2d_bench times
+    them (one warm-up round, median of the rest), on buffers given.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    copies = d2l._copies_per_timing(host.numel())
+    start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    ms = []
+    for _ in range(repeats + 1):
+        start.record()
+        for _ in range(copies):
+            gpu.copy_(host, non_blocking=True)
+        stop.record()
+        stop.synchronize()
+        ms.append(start.elapsed_time(stop) / copies)
+    return host.numel() / float(np.median(ms[1:])) / 1e6
+
+def _evict_check(nbytes=2**28, tol=0.02):
+    """Pinned h2d GB/s of one buffer of nbytes after each of two
+    independent rounds of filling it (dirty in the CPU caches) and
+    _evict_cpu_caches; raises when the two differ by more than tol (an
+    eviction that missed a core complex leaves dirty lines, which copy
+    slower). Returns dict(nbytes, gbs, spread).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    host, gpu = _copy_buffers(nbytes)
+    gbs = []
+    for _ in range(2):
+        host.fill_(1)
+        _evict_cpu_caches()
+        gbs.append(_h2d_rate(host, gpu))
+    spread = max(gbs) / min(gbs) - 1  # d2l binds abs to torch.abs
+    if spread > tol:
+        raise RuntimeError(f'two evictions disagree: {gbs[0]:.2f} vs '
+                           f'{gbs[1]:.2f} GB/s ({spread:.1%} > {tol:.0%})')
+    return dict(nbytes=nbytes, gbs=gbs, spread=spread)
+
 def _copy_buffers(nbytes, pinned=True, numa=None, device=None,
                   huge_pages=False):
     """(host, gpu) uint8 buffers of nbytes for hw_h2d_bench: the host one
     pinned or pageable, allocated and first touched on NUMA node numa if
-    given, in 2 MiB pages if huge_pages (pinned only); the GPU one on
-    device.
+    given, in 2 MiB pages if huge_pages (pinned only), and out of the CPU
+    caches (_evict_cpu_caches); the GPU one on device.
 
     Defined in :numref:`sec_lm_memory_tiers`"""
     if huge_pages and not pinned:
@@ -38692,7 +38804,9 @@ def _copy_buffers(nbytes, pinned=True, numa=None, device=None,
     with _numa_bind(numa):
         host = (_huge_pinned(nbytes) if huge_pages else
                 torch.ones(nbytes, dtype=torch.uint8, pin_memory=pinned))
-    return host, torch.empty(nbytes, dtype=torch.uint8, device=device)
+    gpu = torch.empty(nbytes, dtype=torch.uint8, device=device)
+    _evict_cpu_caches()
+    return host, gpu
 
 _H2D_MODES = {'pinned': dict(pinned=True),
               'pinned-2M': dict(pinned=True, huge_pages=True),
@@ -38718,14 +38832,18 @@ def _h2d_plateau(r, direction, plateau_from=_H2D_PLATEAU_FROM):
 def _h2d_live(r, same):
     """One standalone pinned copy of 256 MiB per direction. h2d is compared
     with the committed plateau (the median of the sweep's copies of 256 MiB
-    and more), not with the sweep's own 256 MiB point: inside the sweep the
-    pinned h2d rate still climbs past 256 MiB (the buffers and copies
-    before a point lower it: 20.8 at 256 MiB, 24.1 GB/s at 1 GiB), while a
-    standalone copy reads the plateau (fix pass, entry 5 of the live-check
-    record; author ruling 2026-11-29). d2h, which does not climb there, is
-    compared with its 256 MiB point.
+    and more), not with the sweep's own 256 MiB point: a 4 KiB-page pinned
+    buffer's rate depends on its allocation (23 to 26 GB/s at the same
+    size, set by the allocations before it, run 4 of the live-check record),
+    and the plateau pools three of them (author ruling 2026-11-29); with
+    the caches evicted the live 256 MiB copy is expected near the top of
+    the plateau's range. d2h is compared with its 256 MiB point. A
+    committed sweep without attrs['evicted'] timed buffers still in the
+    CPU caches: not comparable.
 
     Defined in :numref:`sec_lm_memory_tiers`"""
+    if not r.attrs.get('evicted'):
+        return 'not comparable: run predates cache eviction'
     plateau = _h2d_plateau(r, 'h2d')
     if plateau is None:
         return 'not comparable: no pinned h2d copies of 256 MiB or more'
@@ -38743,8 +38861,10 @@ def hw_h2d_sweep(sizes, modes=('pinned', 'pinned-2M', 'pageable'),
     """hw_h2d_bench at every size (bytes) for each mode (pinned in 4 KiB
     pages, pinned in 2 MiB pages, pageable) and direction, on this
     process's first GPU; attrs hold the PCIe generation and width at rest
-    (sysfs, before the first copy) and under load (nvidia-smi), and the
-    fraction of the 2 MiB-page buffer the kernel mapped in huge pages.
+    (sysfs, before the first copy) and under load (nvidia-smi), the
+    fraction of the 2 MiB-page buffer the kernel mapped in huge pages,
+    evicted=True (host buffers out of the CPU caches before timing) and
+    evict_check (_evict_check, run before the sweep).
 
     Defined in :numref:`sec_lm_memory_tiers`"""
     sizes, modes = [int(s) for s in sizes], list(modes)
@@ -38752,13 +38872,15 @@ def hw_h2d_sweep(sizes, modes=('pinned', 'pinned-2M', 'pageable'),
 
     def compute():
         idle = _pcie_at_rest()
+        check = _evict_check()
         rows = [dict(mode=m, direction=d, bytes=s,
                      **d2l.hw_h2d_bench(s, direction=d, **_H2D_MODES[m]))
                 for m in modes for d in directions for s in sizes]
         df = d2l._hw_frame(rows)
         busy = _pcie_under_load()
         df.attrs.update(pcie_gen_idle=idle[0], pcie_width_idle=idle[1],
-                        pcie_gen=busy[0], pcie_width=busy[1])
+                        pcie_gen=busy[0], pcie_width=busy[1], evicted=True,
+                        evict_check=check)
         if 'pinned-2M' in modes:
             probe = _huge_pinned(2**26)
             df.attrs['huge_fraction'] = _huge_fraction(probe)
@@ -38898,6 +39020,7 @@ def _concurrent_compute(nbytes=2**28, copies=8, repeats=5):
     bufs = {i: (torch.ones(nbytes, dtype=torch.uint8, pin_memory=True),
                 torch.empty(nbytes, dtype=torch.uint8, device=i))
             for i in range(n)}
+    _evict_cpu_caches()
     rows = []
     for label, devices in groups:
         for d in ('h2d', 'd2h'):
@@ -38907,7 +39030,8 @@ def _concurrent_compute(nbytes=2**28, copies=8, repeats=5):
             rows.append(dict(group=label, n_cards=len(devices), direction=d,
                              gbs=med, mad_gbs=mad))
     df = d2l._hw_frame(rows)
-    df.attrs.update(nbytes=nbytes, nvbandwidth=_nvbandwidth_cards(),
+    df.attrs.update(nbytes=nbytes, evicted=True,
+                    nvbandwidth=_nvbandwidth_cards(),
                     bridge_cards=_bridge_cards(n, relations))
     return df
 
@@ -38970,13 +39094,18 @@ def _per_bridge(agg):
 
 def _concurrent_live(r, same):
     """One card again, measured as the committed run measured it (eight
-    back-to-back copies of the same size, wall clock, median of five).
+    back-to-back copies of the same size, wall clock, median of five, host
+    buffer out of the CPU caches); not comparable with a committed run
+    that predates the eviction (no attrs['evicted']).
 
     Defined in :numref:`sec_lm_memory_tiers`"""
+    if not r.attrs.get('evicted'):
+        return 'not comparable: run predates cache eviction'
     i = _row(r, n_cards=1, direction='h2d')
     nbytes = int(r.attrs.get('nbytes', 2**28))
     bufs = {0: (torch.ones(nbytes, dtype=torch.uint8, pin_memory=True),
                 torch.empty(nbytes, dtype=torch.uint8, device=0))}
+    _evict_cpu_caches()
     live, _ = d2l._hw_stats([_concurrent_once(bufs, (0,), 'h2d', 8)
                              for _ in range(5)])
     return d2l._hw_agreement([('one card h2d', r.gbs.iloc[i], live,

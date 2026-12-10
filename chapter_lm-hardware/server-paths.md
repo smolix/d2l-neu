@@ -159,10 +159,11 @@ assert np.nanmax(mat['gbs']) < host  # every copy crosses two host links
 <!-- Placeholder (prose): fix pass F11 (claim S1, as restated): peer access
 is refused, so every GPU-to-GPU copy is staged through host memory, at
 about the pinned host-link rate, not "a small fraction" of it: NODE pairs
-22 GB/s, PHB pairs 20, against pinned h2d 23 of sec_lm_memory_tiers. The
+22 GB/s, PHB pairs 20, against pinned h2d 25 of sec_lm_memory_tiers. The
 fraction is not printed by any cell: it is the unrounded medians divided by
-memory-tiers' pinned h2d beta (23.0 GB/s), PHB 0.85 and NODE 0.95, computed
-and tested (TestCommittedClaims.test_s1_fraction); quote it as 0.85-0.95 or
+memory-tiers' pinned h2d beta (24.75 GB/s, box-storage v4), PHB 0.79 and
+NODE 0.89, computed and tested (TestCommittedClaims.test_s1_fraction);
+quote it as 0.79-0.89 or
 as "about the host-link rate", never by dividing the rounded printed values;
 a 4-byte copy takes 18-19 us on every pair. The assert compares with the 31.5 GB/s line rate; the text compares
 with the measured link. -->
@@ -249,7 +250,7 @@ and behind one bridge (PHB, 2.4 GB/s): 1.5x, 95% intervals disjoint. Fix
 pass F11: S2 holds as its fallback (measured): NODE 3.52 GB/s [3.51-3.53],
 PHB 2.42 [2.40-2.44], four cards 2.36 [2.35-2.36]; the pair behind one host
 bridge is slower, the same order as sec_lm_memory_tiers' concurrent copies
-(two cards on one bridge at 77% of twice one card) and as the copy-engine
+(two cards on one bridge at 69% of twice one card) and as the copy-engine
 arm below (PHB 11.5 against NODE 19.8 GB/s). The "smoke run" figures in the
 placeholder above (2.4 against 3.6) are superseded by the committed ones. -->
 

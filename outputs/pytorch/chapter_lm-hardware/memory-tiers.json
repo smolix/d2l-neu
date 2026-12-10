@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:50c30e3313ffc7ff264fa3dc17ec743151ebb1ccaf08166dc401022eb5e92d3e",
+    "d2l_lib_fingerprint": "sha256:5882b44395ecdff97bb920add38c1a8aa9eb271ee4fe55b6659fc3a4d6c9e91a",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -61,14 +61,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (host link) on RTX 4090: 2 points, largest difference 6%\nplateau beta: the median of the copies of 256 MiB and more, and their range\npinned h2d: alpha 5 us, beta 23 GB/s (range 21-24), 73% of 31.5\npinned d2h: alpha 5 us, beta 20 GB/s (range 20-22), 65% of 31.5\npinned, 2 MiB pages: h2d 25 GB/s (80%), d2h 26 GB/s (84%)\npageable h2d: alpha 9 us, beta 15 GB/s (range 15.0-15.3), 48% of 31.5\nlink: Gen 4 x16 during the sweep, Gen 1 x16 at rest\n"
+          "text": "live check (host link) on RTX 4090: 2 points, largest difference 4%\nplateau beta: the median of the copies of 256 MiB and more, and their range\npinned h2d: alpha 5 us, beta 25 GB/s (range 24-26), 79% of 31.5\npinned d2h: alpha 5 us, beta 20 GB/s (range 20-23), 65% of 31.5\npinned, 2 MiB pages: h2d 26 GB/s (84%), d2h 26 GB/s (84%)\npageable h2d: alpha 9 us, beta 15 GB/s (range 15.0-15.1), 48% of 31.5\nlink: Gen 4 x16 during the sweep, Gen 1 x16 at rest\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "memory-tiers/memory-tiers-host-link-1.svg",
-          "bytes": 46076,
-          "sha256": "sha256:32c8912ddcbbad855a591a574d8da74ff5ba51f7024200418d28b9680f6eebbf"
+          "bytes": 46086,
+          "sha256": "sha256:ea490cb9d914fe435b76862ef0a3e4067dffcff1452a07bef1452511ce905551"
         }
       ]
     },
@@ -79,17 +79,17 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "one card: h2d 23, d2h 20 GB/s\ntwo cards, one host bridge: h2d 36, d2h 29 GB/s (78% of 2 x one card)\ntwo cards, two host bridges: h2d 47, d2h 42 GB/s (100% of 2 x one card)\nall 4 cards: h2d 70, d2h 54 GB/s (76% of 4 x one card)\nper host bridge: about 36 GB/s h2d (two cards behind it); all 4: 98% of 2 x 36\nnvbandwidth, each card alone (copy engines, 512 MiB): h2d 25, d2h 21 GB/s\n"
+          "text": "one card: h2d 26, d2h 25 GB/s\ntwo cards, one host bridge: h2d 36, d2h 27 GB/s (69% of 2 x one card)\ntwo cards, two host bridges: h2d 50, d2h 45 GB/s (96% of 2 x one card)\nall 4 cards: h2d 71, d2h 52 GB/s (68% of 4 x one card)\nper host bridge: about 36 GB/s h2d (two cards behind it); all 4: 98% of 2 x 36\nnvbandwidth, each card alone (copy engines, 512 MiB): h2d 25, d2h 21 GB/s\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (one card) on RTX 4090: 1 point, largest difference 1%\nhost DRAM, torch bench: read 124, copy 83, triad 91 GB/s (triad at 8 threads)\n8 x DDR4-3200, read: 204.8 GB/s; triad 44%, with write-allocate 121 (59%)\n"
+          "text": "live check (one card) on RTX 4090: 1 point, largest difference 2%\nhost DRAM, torch bench: read 124, copy 82, triad 90 GB/s (triad at 8 threads)\n8 x DDR4-3200, read: 204.8 GB/s; triad 44%, with write-allocate 120 (58%)\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (host DRAM) on RTX 4090: 1 point, largest difference 1%\n"
+          "text": "live check (host DRAM) on RTX 4090: 1 point, largest difference 0%\n"
         }
       ]
     },
@@ -100,19 +100,19 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "sequential read, 4 MiB at QD 64 x 4: 7.6 GB/s, 92% of 2 x 4.12 (RAID 1)\nRAID 1: the less busy drive read 49% of the bytes\nknee: beta / IOPS = 7.6 GB/s / 347K reads/s = 22 KB\n"
+          "text": "sequential read, 256 KiB at QD 64 x 4: 7.3 GB/s, 88% of 2 x 4.12 (RAID 1)\nRAID 1: the less busy drive read 47% of the bytes\nknee: beta / IOPS = 7.3 GB/s / 333K reads/s = 22 KB\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (fio) on RTX 4090: 2 points, largest difference 7%\n"
+          "text": "live check (fio) on RTX 4090: 2 points, largest difference 9%\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "memory-tiers/memory-tiers-nvme-1.svg",
-          "bytes": 59833,
-          "sha256": "sha256:8418b88483456dc136f0a36a666b6d2eb5372dc32d12e170104530ce80ec5b0c"
+          "bytes": 60036,
+          "sha256": "sha256:7d7b1546a9349ea7e5c1f61958c6c20e5b582030ab7e524f67c5aae680650bc1"
         }
       ]
     },
@@ -123,12 +123,12 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "first byte: 74 ms measured, alpha 99 ms fitted\nbandwidth: 75 MB/s one stream, 92 MB/s over 8 streams\n"
+          "text": "first byte: 81 ms measured, alpha 97 ms fitted\nbandwidth: 83 MB/s one stream, 95 MB/s over 8 streams\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (object store) on RTX 4090: 2 points, largest difference 20%\n"
+          "text": "live check (object store) on RTX 4090: 2 points, largest difference 46%\n"
         }
       ]
     },
@@ -139,14 +139,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "                              datasheet measured fraction             note\nGDDR                            1,008.0    952.4     0.94                 \nhost DRAM, read (torch bench)     204.8    123.6     0.60  DDR4-3200, read\nhost link (PCIe)                   31.5     23.0     0.73                 \nlocal NVMe, 2 in RAID 1             8.2      7.6     0.92                 \n"
+          "text": "                              datasheet measured fraction             note\nGDDR                            1,008.0    952.4     0.94                 \nhost DRAM, read (torch bench)     204.8    123.5     0.60  DDR4-3200, read\nhost link (PCIe)                   31.5     24.8     0.79                 \nlocal NVMe, 2 in RAID 1             8.2      7.3     0.88                 \n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "memory-tiers/memory-tiers-tiers-measured-1.svg",
-          "bytes": 60310,
-          "sha256": "sha256:1a62282b092dd755df2bfd3e227bca374c8ce16ed51fce9d1b67396c52b4fdb3"
+          "bytes": 60312,
+          "sha256": "sha256:620175a8a3b593cf66eb353bef1e8a95fee1921bbe9dd11976e4961d4e8f7e4c"
         }
       ]
     },
@@ -157,7 +157,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "                           alpha beta (GB/s)    s_90\nhost link, pinned         5.2 us          23  1.1 MB\nNVMe, one reader           43 us         2.4  940 KB\nobject store, one stream   99 ms       0.075   67 MB\n"
+          "text": "                           alpha beta (GB/s)    s_90\nhost link, pinned         5.5 us          25  1.2 MB\nNVMe, one reader           41 us         2.5  940 KB\nobject store, one stream   97 ms       0.083   73 MB\n"
         }
       ]
     },
@@ -173,7 +173,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (CPU AdamW) on RTX 4090: 1 point, largest difference 3%\nCPU update: 0.34 ns per parameter; q / B_triad = 40 B / 91 GB/s = 0.44 ns\nat P_eff = 172 TFLOP/s: T_link = P_eff / (3 beta_l) = 2,500 tokens per GPU\nT_cpu = P_eff s_adam / 6 = 9,900 tokens per GPU: the CPU binds\n"
+          "text": "live check (CPU AdamW) on RTX 4090: 1 point, largest difference 1%\nCPU update: 0.34 ns per parameter; q / B_triad = 40 B / 90 GB/s = 0.45 ns\nat P_eff = 172 TFLOP/s: T_link = P_eff / (3 beta_l) = 2,300 tokens per GPU\nT_cpu = P_eff s_adam / 6 = 9,700 tokens per GPU: the CPU binds\n"
         }
       ]
     },
@@ -184,14 +184,14 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (offloaded run) on RTX 4090: 2 points, largest difference 10%\nthe run trains at 88 TFLOP/s; the link alone takes 0.09 s per step\nCPU update: 0.33 s alone, 0.38 s during the offloaded steps\ncrossover: predicted 6,800, measured 6,400 tokens (0.9x)\nabove 2x the crossover the offloaded step exceeds compute only by 0.02 s\nGPU busy at 8,192 tokens: 0.45 s alone, 0.46 s (8 CPU threads), 0.65 s (32)\n"
+          "text": "live check (offloaded run) on RTX 4090: 2 points, largest difference 3%\nthe run trains at 88 TFLOP/s; the link alone takes 0.09 s per step\nCPU update: 0.31 s alone, 0.38 s during the offloaded steps\ncrossover: predicted 6,700, measured 6,600 tokens (1.0x)\nabove 2x the crossover the offloaded step exceeds compute only by 0.02 s\nGPU busy at 8,192 tokens: 0.45 s alone, 0.46 s (8 CPU threads), 0.65 s (32)\n"
         },
         {
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "memory-tiers/memory-tiers-offload-run-1.svg",
-          "bytes": 47291,
-          "sha256": "sha256:332b6820c9f3ebdd696dbc23d314255ef11fc439fd0035ce43e9a37544927c81"
+          "bytes": 47092,
+          "sha256": "sha256:18857a56ad46c4b03eb34aa82ec4dc2387c777bdc16224f66fe599964b6a3c5d"
         }
       ]
     },
@@ -207,7 +207,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "                         load 8K (ms) recompute 8K (ms)       load wins from\nhost link, pinned                52.5               775                  any\nNVMe, one reader                  494               775                  any\nobject store, one stream       16,100               775  never within 40,960\n"
+          "text": "                         load 8K (ms) recompute 8K (ms)       load wins from\nhost link, pinned                48.8               775                  any\nNVMe, one reader                  481               775                  any\nobject store, one stream       14,600               775  never within 40,960\n"
         }
       ]
     },
@@ -218,12 +218,12 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "O_DIRECT read of the shard (134 MB, 8 MiB requests): 2.7 GB/s\nPackedStream on one core: 53M tokens/s (windows of 2,048 tokens, 2 bytes each)\n"
+          "text": "O_DIRECT read of the shard (134 MB, 8 MiB requests): 2.7 GB/s\nPackedStream on one core: 54M tokens/s (windows of 2,048 tokens, 2 bytes each)\n"
         },
         {
           "type": "stream",
           "name": "stdout",
-          "text": "live check (shards) on RTX 4090: 2 points, largest difference 21%\nneeded at 1M tokens/s: 2 MB/s, 1,400x below the drive\n"
+          "text": "live check (shards) on RTX 4090: 2 points, largest difference 19%\nneeded at 1M tokens/s: 2 MB/s, 1,300x below the drive\n"
         }
       ]
     },

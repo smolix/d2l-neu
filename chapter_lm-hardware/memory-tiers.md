@@ -170,11 +170,19 @@ def fit_alpha_beta(sizes, times, weights=None):  #@save
 
 <!-- Placeholder (prose): the sweep, 4 KiB to 1 GiB in factors of 2,
 pinned (4 KiB pages, what pin_memory gives), pinned in 2 MiB pages and
-pageable, both directions. The data are not alpha-beta shaped: pinned h2d
-sits near 19 GB/s from 1 to 64 MiB and climbs only for the largest copies,
-and pinned d2h in 4 KiB pages falls off at 1 GiB while the 2 MiB-page
-buffer holds about 26 GB/s both ways (this box's IOMMU translates every
-DMA, DMA-FQ: fewer, larger pages miss its translation cache less). So beta
+pageable, both directions, each host buffer out of the CPU caches before
+timing (run 4, box-storage v4). The data are not alpha-beta shaped: pinned
+h2d reaches 25-26 GB/s from 1 MiB and stays there, except that each 4 KiB-page
+allocation has its own level (64-128 MiB about 23, 512 MiB-1 GiB about 25,
+reproducible between processes); pinned d2h in 4 KiB pages falls to about
+20 from 128 MiB, while the 2 MiB-page buffer holds about 26 GB/s both ways
+at every size (this box's IOMMU translates every DMA, DMA-FQ: fewer, larger
+pages miss its translation cache less, likely, not confirmed). Teach the
+run-4 finding in one sentence: a buffer the CPU has just written copies
+more slowly, 18 against 26 GB/s at 16 MiB on this box, because the copy
+engine reads lines still dirty in the CPU's caches; a loader that fills a
+pinned buffer and copies at once pays that, and the sweep shows the
+buffer already in DRAM. So beta
 is the plateau of the copies of 256 MiB and more (median and range), alpha
 the fit of fit_alpha_beta on the copies up to 1 MiB (claim M1: pinned h2d
 against the per-direction ceiling, quoted at 2 digits; pageable markedly
@@ -193,14 +201,16 @@ d2l.plot_h2d(h2d, links, pcie_gen=4, lanes=16)
 assert links.loc[('pageable', 'h2d'), 'beta'] < beta_pinned  # staging costs
 ```
 
-<!-- Placeholder (prose): fix pass F11 (claim M1, as measured): pinned h2d
-reaches 23 GB/s (range 21-24 over the copies of 256 MiB and more) = 73% of
-the 31.5 GB/s per-direction line rate, not "within 20%"; in 2 MiB pages 25
-(79%); NVIDIA's nvbandwidth, copy engines alone, 25 (79%); d2h 20 (65%);
-pageable h2d 15 (48%), markedly slower. The link ran at Gen 4 x16 during
-the sweep, so it is not link training. The 2 MiB-page gain is the GPU's
-translation of 4 KiB host pages; PCIe packet overhead explains most of
-the rest, as a short derivation labelled an estimate (no quoted source):
+<!-- Placeholder (prose): fix pass F11 (claim M1, as measured; numbers of
+box-storage v4, run 4): pinned h2d reaches 25 GB/s (range 24-26 over the
+copies of 256 MiB and more) = 79% of the 31.5 GB/s per-direction line rate,
+not "within 20%"; in 2 MiB pages 26 (84%); NVIDIA's nvbandwidth, copy
+engines alone, 25 (79%); d2h 20 (65%); pageable h2d 15 (48%), markedly
+slower (pageable rows unchanged from v3). The link ran at Gen 4 x16 during
+the sweep, so it is not link training. The 2 MiB-page gain (now 26 against
+25, the size of the 4 KiB allocations' levels) is likely the IOMMU's
+translation of 4 KiB host pages (not confirmed); PCIe packet overhead
+explains most of the rest, as a short derivation labelled an estimate (no quoted source):
 each TLP carries about 24 B beyond its payload (12-16 B header, 2 B
 sequence number, 4 B LCRC, 4 B framing token), so 256 B payloads give at
 most 256/280 = 91% and 128 B payloads 84%, and ACK and flow-control DLLPs
@@ -231,17 +241,18 @@ below uses it. -->
 
 <!-- Placeholder (prose): fix pass F2: the host-link lines now label the
 plateau as "the median of the copies of 256 MiB and more, and their range"
-(M1: pinned h2d 23 GB/s, range 21-24, is not a confidence interval), and
+(M1: pinned h2d 25 GB/s, range 24-26, is not a confidence interval), and
 the four-card output gains a per-bridge line (M2: about 36 GB/s h2d per host
 bridge, two cards behind it; all four cards 98% of 2 x 36: the bridge
 binds, not DRAM). -->
 
 <!-- Placeholder (prose): fix pass F11 (claim M2, the question's answer):
-four cards do not reach four times one link: 70 GB/s h2d = 76% of 4 x one
-card (d2h 54). Two cards behind one host bridge reach 36 GB/s (77% of 2 x
-one card), two cards on two bridges 47 (100%), so each host bridge carries
-about 36 GB/s and four cards are 2 x 36; host DRAM (torch bench, box-storage
-v3: triad 91, read 124 GB/s) is not the limit. The host bridge binds: state that as the
+four cards do not reach four times one link: 71 GB/s h2d = 68% of 4 x one
+card (one card 26, buffers out of the CPU caches; d2h 52). Two cards behind
+one host bridge reach 36 GB/s (69% of 2 x one card), two cards on two
+bridges 50 (96%), so each host bridge carries about 36 GB/s and four cards
+are 2 x 36 (98%); host DRAM (torch bench, box-storage v4: triad 90, read
+124 GB/s) is not the limit. The host bridge binds: state that as the
 measured outcome of the question the opening asks. -->
 
 <!-- Placeholder (prose): fix pass F5: host DRAM is measured by a torch
@@ -454,8 +465,8 @@ that. The overlap window is the whole step, and the step time is predicted
 by max(t_compute, t_link, t_cpu). The toy does not train at P_eff: the
 prediction uses its own rate (the compute-only arm, about half of P_eff),
 the link alone, and the CPU update's time during the offloaded steps (the
-worker times it; box-storage v3: 0.38 s there against 0.33 s alone, about
-15% slower, with the update's threads bound one per core and the thread
+worker times it; box-storage v4: 0.38 s there against 0.31 s alone, about
+20% slower, with the update's threads bound one per core and the thread
 feeding the GPU on a core of its own; unbound, v2, the update ran 30-50%
 slower and the step at 1,024 tokens varied 0.35-0.47 s between runs),
 so T_link and T_cpu of the previous cell are what the GPU could reach, not

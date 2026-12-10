@@ -161,6 +161,7 @@ against the rate of the path that the byte has to take.
 - compute the intensity of a tile, and read a fused attention kernel;
 - find the batch and context limits of decoding, and calibrate a model of
   a step with a known error;
+- decide which bytes of a job may live in host memory or on a drive;
 - read a server as a graph, and fit a latency and a bandwidth to a link;
 - place each parallel axis by its ratio of communication to computation,
   and test a collective library's choice of algorithm;

@@ -10,17 +10,19 @@ elementwise operations into one kernel, and read that tiled kernels such as
 FlashAttention are still written by hand. The previous section gave us a
 reason to look inside at last. One large matrix product, it found, runs at
 97% of the rate on the card's datasheet. Attention is two matrix products
-with a softmax between them. Does it keep the 97%? And what does the code
-look like that does?
+with a softmax between them. Does it keep the 97%? And what does code that
+keeps it look like?
 
 Let us take one attention layer of the reference model of
-:numref:`sec_lm_reference_model` on sequences of 4,096 tokens and compute it
-three ways: with our loop, with the same loop handed to `torch.compile`, and
-with the library's fused kernel. All three perform the same arithmetic and
-return the same numbers up to rounding. They do not take the same time. The
-gap between the slowest and the fastest is larger than the gap in 16-bit
-arithmetic rate between our consumer card and the fastest chip in the table
-of the previous section.
+:numref:`sec_lm_reference_model`, a decoder with 138 million parameters, on
+sequences of 4,096 tokens, and compute it three ways: with our loop, with
+the same loop handed to `torch.compile`, and with the library's fused
+kernel. All three perform the same arithmetic and return the same numbers up
+to rounding. They do not take the same time. The slowest takes about 75
+times as long as the fastest. The fastest chip in the chip table of the
+previous section, NVIDIA's Rubin GPU, is 24 times faster than our consumer
+card in 16-bit arithmetic. Three programs on one card differ by three times
+as much as those two chips.
 
 The idea that explains the difference is the *tile*. A fast kernel cuts its
 operands into tiles small enough to sit in the chip's own memory, and its
@@ -55,14 +57,14 @@ import triton.language as tl
 We need two attention shapes. The reference model has 18 layers of width
 768. Each layer has 12 query heads of dimension 64, and every three of them
 share one of 4 key–value heads. This is the grouped-query attention of
-:numref:`sec_kv-cache`, and we give the model a batch of 8 sequences.
+:numref:`sec_kv-cache-reduction`, and we give the model a batch of 8
+sequences.
+
 Qwen3-8B, the open model of the previous section, has 32 query heads and 8
 key–value heads of dimension 128, and one sequence of it is enough to keep a
-card busy. Both run at 4,096 tokens. `attention_shapes` prints the two
-shapes. Its last two columns count the keys and values of one key–value
-head, in bytes and as a fraction of the L2 cache of the GPU the cell runs
-on. Keep them in mind: they will decide where the fast kernel gets its
-bytes.
+card busy. Both shapes run at 4,096 tokens. `attention_shapes` prints them.
+Its last two columns count the keys and values of one key–value head, in
+bytes and as a fraction of the L2 cache of the GPU the cell runs on.
 
 ```{.python .input #kernels-shapes}
 %%tab pytorch
@@ -137,18 +139,23 @@ def chunked_causal_attention(q, k, v, chunk=512):  #@save
 Now the race. `time_attention` times each version on the reference shape and
 counts the kernels that one call launches. The library's kernel is reached
 through `F.scaled_dot_product_attention`, which the tables abbreviate as
-SDPA; `sdpa_causal` restricts it to its FlashAttention backend and raises an
-error if that backend declines a shape, so that we never time a fallback by
-mistake. The rate counts *useful* FLOPs. For a sequence of $L$ tokens and
-heads of dimension $d_h$, the two products of a full score matrix cost
-$4 L^2 d_h$ FLOPs per head, and a causal query needs only the half below the
-diagonal, so we credit $2 L^2 d_h$ per head and sequence. (The footnote of
-the table writes $N$ for the number of tokens, as the code does.) A version
-that computes masked scores and throws them away gets no credit for them.
-As everywhere in this chapter, the table is a recorded run on *the box*, the
-machine with four RTX 4090 cards that this book is built on, and the last
-line repeats two of the timings on your GPU as a live check
-(:numref:`subsec_lm_hw_measure` describes the protocol).
+SDPA, and `sdpa_causal` makes sure that it is the FlashAttention kernel that
+answers and not a fallback.
+
+The rate counts *useful* FLOPs. For a sequence of $L$ tokens and heads of
+dimension $d_h$, the two products of a full score matrix cost $4 L^2 d_h$
+FLOPs per head, and a causal query needs only the half below the diagonal,
+so we credit $2 L^2 d_h$ per head and sequence (the footnote of the table
+writes $N$ for $L$). A version that computes masked scores and throws them
+away gets no credit for them. For 8 sequences and 12 heads of dimension 64,
+one call does $2 \cdot 8 \cdot 12 \cdot 4{,}096^2 \cdot 64$ FLOPs of useful
+work, about 206 GFLOP, so a call that took 1 ms would run at 206 TFLOP/s.
+Every rate in this section can be checked in this way.
+
+As everywhere in this chapter, the table is a recorded run on one RTX 4090
+of the machine this book is built on, and the last line repeats two of the
+timings on your GPU as a live check (:numref:`subsec_lm_hw_measure`
+describes the protocol).
 
 ```{.python .input #kernels-three-ways}
 %%tab pytorch
@@ -182,7 +189,7 @@ This was the diagnosis of :numref:`sec_attention-at-scale`: chunking bounds
 the memory that the loop allocates and leaves its traffic unchanged. The
 fused kernel computes the same scores and sends none of them to memory. How
 does it arrange that? Can we write such a kernel ourselves? And if we can,
-what keeps it at 146 TFLOP/s on a card that can do 165?
+what keeps it at 146 TFLOP/s on a card whose datasheet says 165?
 
 ## Tiles and Reuse
 :label:`subsec_lm_hw_tiles`
@@ -194,33 +201,35 @@ threads in warps of 32, and that its tensor cores multiply small tiles of
 numbers in one instruction. A program is a handful of warps on one SM. It
 owns one piece of the output, a tile, and it does three things. It loads the
 operands that its tile needs from memory into the registers of the SM,
-often by way of the SM's shared memory. It computes. And it stores the tile.
-Between the load and the store the numbers are on the chip, and arithmetic
-on them moves no bytes. This makes the tile the unit of reuse: the more
-arithmetic a program does with each number it has loaded, the less the
-kernel depends on the bandwidth of memory.
+often by way of *shared memory*, the scratch space of an SM that a kernel
+manages itself. It computes. And it stores the tile. Between the load and
+the store the numbers are on the chip, and arithmetic on them moves no
+bytes. This makes the tile the unit of reuse: the more arithmetic a program
+does with each number it has loaded, the less the kernel depends on the
+bandwidth of memory.
 
-Three properties of this arrangement will show up in the measurements. The
-first is how many programs an SM can hold at once, its *occupancy*. The
+How many programs an SM can hold at once is called its *occupancy*, and the
 limit is on-chip memory. An SM has a register file of 256 KiB, which is
 65,536 registers of 32 bits, and a thread may use at most 255 of them. A
 program of eight warps whose threads use all they may takes
 $8 \cdot 32 \cdot 255 = 65{,}280$ registers and has the SM to itself. A
 program of four warps that needs half as many registers per thread leaves
-room for three more. Small programs keep an SM busy while some of them wait
+room for three more. Shared memory is a second limit of the same kind. The
+previous section met it as part of the 128 KB of SRAM that an SM of this
+card divides between shared memory and its L1 cache, and the programs on an
+SM have to split it. Small programs keep an SM busy while some of them wait
 for memory. Large programs hold large tiles.
 
-The second property is that a kernel usually has more tiles than the chip
-can run at once. The programs are then dealt to the SMs in rounds, which are
-called *waves*. If the last wave is nearly empty, most of the chip idles
-while it runs, and a kernel with one tile too many takes as long as a kernel
-with a whole wave more.
+A kernel usually has more tiles than the chip can run at once. The programs
+are then dealt to the SMs in rounds, which are called *waves*. If the last
+wave is nearly empty, most of the chip idles while it runs, and a kernel
+with one tile too many takes as long as a kernel with a whole wave more.
 
-The third is the launch. Starting a kernel takes a few microseconds on the
-device and tens of microseconds of host time in an eager framework. A fused
-kernel incurs this once. We have just seen that for large tensors this is
-the lesser saving, and that the greater one is the traffic between kernels,
-which fusion removes.
+The launch, finally, has a fixed cost: a few microseconds on the device and
+tens of microseconds of host time in an eager framework. A fused kernel
+incurs it once. We have just seen that for large tensors this is the lesser
+saving, and that the greater one is the traffic between kernels, which
+fusion removes.
 
 ### The Roof Condition for a Tile
 :label:`subsec_lm_hw_tile_roof`
@@ -253,18 +262,20 @@ dimensions. A tile is a small matrix product, and it obeys the same rule
 with the sides of the tile in place of those of the matrix: every number
 that enters the registers meets $T$ partners there.
 
-The tensor cores stay busy only if the bytes arrive fast enough, that is, if
-the intensity of the tile reaches the ridge point $R = P / \beta$ of the
-chip (:numref:`subsec_lm_hw_ratios`). For a square tile this requires
+The tensor cores stay busy only if the bytes arrive fast enough. The measure
+is the *ridge point* of the chip (:numref:`subsec_lm_hw_ratios`), the
+arithmetic that it can do in the time it reads one byte: $R = P / \beta$ for
+a peak rate $P$ and a memory bandwidth $\beta$. A tile that is fed from DRAM
+keeps the tensor cores busy if its intensity reaches $R$, which for a square
+tile requires
 
 $$
-T \;\ge\; b_\textrm{el} R,
-\qquad\textrm{and its accumulators then occupy}\qquad
-4\,T^2 \;\ge\; 4\, b_\textrm{el}^2 R^2 \ \textrm{bytes},
+T \;\ge\; b_\textrm{el} R.
 $$
 :eqlabel:`eq_lm_hw_tile_roof`
 
-because the $T^2$ accumulators are kept in fp32, at 4 bytes each. The second
+The $T^2$ accumulators of the tile are kept in fp32, at 4 bytes each, so
+they occupy $4 T^2 \ge 4\, b_\textrm{el}^2 R^2$ bytes. This second
 inequality is the one to remember. The on-chip memory that a tile needs
 grows with the *square* of the ridge point. A chip generation that adds
 arithmetic faster than bandwidth asks its kernels for quadratically more
@@ -293,8 +304,8 @@ def tile_roof(rows, b=2, rf_kib=256):  #@save
 
 We print the intensity of four square bf16 tiles, and then the tile that
 :eqref:`eq_lm_hw_tile_roof` demands on two chips: the RTX 4090 that we
-measure, and the A100 whose datasheet we have quoted. The header of the
-table writes $b$ for $b_\textrm{el}$.
+measure, and the A100 whose datasheet we have quoted. (The table heads this
+column "T >= bR", with $b$ for $b_\textrm{el}$.)
 
 ```{.python .input #kernels-tile-roof}
 %%tab pytorch
@@ -307,12 +318,12 @@ d2l.show_table(d2l.tile_roof(specs.loc[['RTX 4090', 'A100 PCIe 40 GB']]),
                    'rf_kib': 'register KiB/SM'})
 ```
 
-A 128 × 128 tile does 64 FLOPs with every byte it loads. The ridge of the
-RTX 4090 is at 164 FLOP/byte, so a tile that the card's memory could keep
-busy would need a side of 328, and its accumulators would occupy 420 KiB. An
-SM has 256 KiB of registers for everything. On the A100 the tile would be
-402 wide with 631 KiB of accumulators. On neither chip does a single tile
-reach the roof from DRAM.
+A 128 × 128 tile does 64 FLOPs with every byte it loads. By its datasheet
+the ridge of the RTX 4090 is at 164 FLOP/byte, so a tile that the card's
+memory could keep busy would need a side of 328, and its accumulators would
+occupy 420 KiB. An SM has 256 KiB of registers for everything. On the A100
+the tile would be 402 wide with 631 KiB of accumulators. On neither chip
+does a single tile reach the roof from DRAM.
 
 And yet products do run at the roof: the previous section measured one at
 97% of it. Something faster than DRAM must be feeding the tiles, and the
@@ -326,14 +337,23 @@ side in a row of $\mathbf{C}$ need the same rows of $\mathbf{A}$, and two
 tiles in a column need the same columns of $\mathbf{B}$. If the cache holds
 a slab from its first use to its last, DRAM supplies every operand byte
 once, which is the count behind the intensity of the whole product, and the
-reads of the individual tiles are served by the cache. A fast kernel
-therefore lives on two levels of reuse. The registers must hold a tile that
-is large enough for the rate of the L2, and the L2 must hold what the tiles
-share. On this chip the first condition is easy to meet. The second depends
-on the sizes of the operands, and it is the one to check for every new
-kernel. Below we test the argument with a kernel whose tile we control: at
-128 × 128, DRAM alone could feed it at $64 \times 0.95$ TB/s, which is 61
-TFLOP/s.
+reads of the individual tiles are served by the cache.
+
+There is a condition hidden in this "if". A cache keeps what was used
+recently. The tiles that share a slab must therefore run at about the same
+time, and what the programs of one wave read must fit into the cache
+together. Kernels arrange this by the order in which they number their
+programs: the matrix product in Triton's own tutorial renumbers its
+programs in groups for no other reason.
+
+A fast kernel therefore lives on two levels of reuse. The registers must
+hold a tile that is large enough for the rate of the L2, and the L2 must
+hold what the tiles that run together share. On this chip the first
+condition is easy to meet. The second depends on the sizes of the operands
+and on the order of the programs, and it is the one to check for every new
+kernel. Below we test the argument with a kernel whose tile we control. At
+128 × 128, DRAM alone could feed it at 64 FLOP/byte times the 0.95 TB/s that
+the previous section measured for this card's memory, which is 61 TFLOP/s.
 
 <!-- Figure slot: fig_lm_hw_tile_reuse: one output tile of a matrix
 product, the two operand slabs it loads at each step along K, and the bytes
@@ -389,15 +409,18 @@ d2l.show_table(table[['N', 'K', 'gflop', 1, seq]], digits={1: 1, seq: 0},
 print(f'* all layers (the head once), M = {seq:,} tokens')
 ```
 
-At 4,096 rows every product lies far above the ridge of 164: between 350 and
-630 FLOP/byte for the reference model, and between 1,400 and 2,000 for
+At 4,096 rows every product lies far above the ridge of 164: from 350 to 630
+FLOP/byte for the reference model, and from about 1,400 to 2,000 for
 Qwen3-8B, whose matrices are wider. At one row every product stands at 1.0.
 No kernel can change that. A tile cannot have more rows than the product, so
 with $M = 1$ each weight that is loaded takes part in one multiplication and
 one addition, and is gone. This column is the reason why decoding and
-training behave like two different machines, and the next section is about
-it. The FLOP column says where a forward pass does its arithmetic: the two
-products of the feed-forward layer carry 60 to 70% of it.
+training behave like two different machines. The FLOP column says where the
+weight products do their arithmetic: the two products of the feed-forward
+layer carry about 60% of it in the reference model and about 70% in
+Qwen3-8B. (The attention scores, which the table leaves out, are not small
+at this length. In useful FLOPs they cost the reference model as much as its
+gate-up product.)
 
 Do the products above the ridge run at the roof? The previous section timed
 one cubic product. `hw_shape_sweep` times each of the five products of
@@ -412,11 +435,11 @@ d2l.plot_shape_sweep(sweep, specs,
                      reference=d2l.hw_campaign_log('a100-microbench'))
 ```
 
-Most points lie within a few percent of the dashed line, and the median of
-the sweep is 166 TFLOP/s against the 165 of the datasheet. The points above
-the line are no error. The datasheet assumes a clock of 2.52 GHz, and during
-the sweep the card chose clocks between 2.49 and 2.79 GHz, as the last line
-but one reports.
+The median of the sweep is 166 TFLOP/s against the 165 of the datasheet:
+the typical product of a real model runs at the roof. Points above the
+dashed line are no error. The datasheet assumes a clock of 2.52 GHz, and
+during the sweep the card chose clocks between 2.49 and 2.79 GHz, as the
+last line but one reports.
 
 One point is far off. The head product at 4,096 rows runs at 109 TFLOP/s, a
 third below the median. This is not noise, since it repeats, and the kernel
@@ -425,14 +448,19 @@ NVIDIA's library of matrix routines, which chooses one of many precompiled
 kernels for every shape. At 2,048 rows it picks a 128 × 128 tile in a
 variant whose name carries `stages_32x1`. At 4,096 rows it picks the same
 tile in a variant whose name lacks that part. The library is closed, so the
-names are all we have. They are enough to say that the choice of a kernel is a
-heuristic, and that for this shape the heuristic is wrong by a third. The
-advice that follows is short: measure the shapes your model runs, at the
+names are all we have, and we could not run the other variant at this shape
+to see whether it would have been faster. What the names and the rates do
+say is that the library picks a kernel for each shape, and that at this
+shape its pick runs a third slower than its picks at the neighboring sizes.
+The advice that follows is short: measure the shapes your model runs, at the
 token counts at which it runs them, and do not conclude from a cubic
-product. The last line of the output says that the same sweep on an A100 has
-not been run; "C-T2" is our name for that set of measurements, and the end
-of the section says what we expect of it.
+product. The last line of the output says that the same sweep has not been
+run on an A100 (C-T2 is the code of that planned run). The end of the
+section says what we expect of that chip.
 <!-- campaign: lm-hw-a100-microbench-v1 -->
+
+### Wave Quantization
+:label:`subsec_lm_hw_waves`
 
 A library hides a second effect, the wave. Take a product with
 $M = K = 4{,}096$ and let the number of columns $N$ grow in steps of 64. A
@@ -442,11 +470,17 @@ is four columns of tiles, or 512 columns of the matrix. In general a wave
 covers $n_\textrm{SM} T_m T_n / M$ columns. Just past each multiple of 512 a
 new wave begins with a quarter of the SMs at work and the others idle, so
 the rate should drop there and then climb back: a saw-tooth with a period of
-512 columns, deepest where the waves are few. We test this with two
-kernels. One is cuBLAS. The other is `d2l.tile_matmul`, a matrix product
-with one fixed 128 × 128 tile on eight warps, which the library of this book
-writes in a dozen lines of Triton. It is also the kernel that we promised to
-hold against the 61 TFLOP/s that DRAM could feed.
+512 columns, deepest where the waves are few.
+
+We test this with two kernels. One is cuBLAS. The other is
+`d2l.tile_matmul`, a matrix product with one fixed 128 × 128 tile on eight
+warps, which the library of this book writes in a dozen lines of Triton, the
+language that we take up below. It is also the kernel that we promised to
+hold against the 61 TFLOP/s that DRAM could feed. That an SM runs one of its
+programs at a time is an assumption, though not a bold one. A program of
+this kernel keeps up to three pairs of operand slabs in shared memory, each
+pair 32 KiB in bf16, and an SM has 128 KB of SRAM for shared memory and L1
+cache together. A second program would find no room.
 
 ```{.python .input #kernels-sawtooth}
 %%tab pytorch
@@ -455,18 +489,23 @@ d2l.plot_wave(wave)
 ```
 
 The fixed tile produces the saw-tooth, between 115 and 163 TFLOP/s, and the
-measured period is 512 columns, as predicted. The teeth are deepest at the
-left of the plot, where two or three waves make up the product, and shallow
-at the right, where there are sixteen. The period also confirms the
-assumption behind the prediction, that an SM holds one of these programs at
-a time. At the top of each tooth the kernel runs at 163 TFLOP/s, with a tile
-that DRAM could feed at 61. This is the L2 at work, and it settles the
-argument of the previous subsection. cuBLAS stays between 159 and 178
-TFLOP/s over the whole range, and its kernel names show how: it switches
-among three tiles, 128 × 128, 128 × 64 and 64 × 128, so that the last wave
-is never nearly empty. Wave quantization is real, then, and a library hides
-it by choosing a tile for each shape. A kernel written by hand has one tile,
-unless its author provides more.
+measured period is 512 columns, as predicted, which confirms one program per
+SM. The teeth are deepest at the left of the plot, where two or three waves
+make up the product, and shallow at the right, where there are sixteen.
+cuBLAS stays between 159 and 178 TFLOP/s over the whole range, and its
+kernel names show three tiles across it: 128 × 128, 128 × 64 and 64 × 128. A
+choice of tile for each shape is how a library can avoid a nearly empty last
+wave. Wave quantization is real, then, and a kernel written by hand feels
+all of it, because it has one tile unless its author provides more.
+
+The top of each tooth settles the argument about the two levels of reuse.
+There the kernel runs at 163 TFLOP/s with a tile that DRAM could feed at 61.
+The other bytes come from the L2, and we can say which. Suppose that the
+chip works through the launch grid in order, which CUDA does not promise. A
+wave of this kernel is then four columns of tiles. Its programs read all of
+$\mathbf{A}$, which is 32 MiB, and 4 MiB of $\mathbf{B}$, and together that
+fits into the cache of 72 MiB. $\mathbf{A}$ stays there from wave to wave,
+and each slab of $\mathbf{B}$ comes from DRAM once.
 
 ## Kernels in Triton
 :label:`subsec_lm_hw_triton`
@@ -477,7 +516,7 @@ numbers that live in registers; the compiler distributes every tile over the
 threads of the program and emits the instructions for the tensor cores.
 Triton ships with PyTorch, whose own compiler generates Triton code for the
 kernels it fuses (:numref:`sec_compilation`). Six notions are enough to read
-every kernel in this book.
+every kernel in this chapter.
 
 - **Program.** A kernel is launched on a grid of programs,
   `kernel[grid](...)`. `tl.program_id` tells a program its place in the
@@ -493,9 +532,9 @@ every kernel in this book.
 - **Product.** `tl.dot` multiplies two tiles on the tensor cores.
 - **Warp.** `num_warps` sets how many warps, and hence how many threads,
   share the tiles of one program.
-- **Stage.** `num_stages` sets how many iterations ahead of the arithmetic
-  the compiler issues the loads of a loop, so that the next tiles are on
-  their way while the current ones are multiplied.
+- **Stage.** `num_stages` sets how many tiles of a loop the compiler keeps
+  in flight, so that the next tiles are on their way from memory while the
+  current ones are multiplied.
 
 The last two are not part of a kernel's code. They are passed when the
 kernel is launched, and one kernel can be compiled for any combination of
@@ -503,6 +542,9 @@ them. Triton can also choose for us: the decorator `triton.autotune` takes a
 list of configurations, times each of them at the first call and keeps the
 fastest. We will search by hand instead, because the configurations that
 lose are the instructive ones.
+
+### An RMSNorm Kernel
+:label:`subsec_lm_hw_rmsnorm`
 
 Our first kernel is RMSNorm, the normalization of
 :numref:`sec_transformer-block`: every row $\mathbf{x}$ of $d$ numbers is
@@ -591,7 +633,8 @@ rate as ours within noise. For a chain of elementwise operations around one
 reduction, the compiler writes the kernel that we wrote. We wrote ours to
 learn the language, and nobody should write this one again. The last row is
 a surprise. PyTorch's own fused kernel reaches 660 GB/s, about 70% of the
-read rate, well below both. We have not measured why.
+read rate, well below both. We have not measured why. The first thing to
+check would be whether it passes over the array a third time.
 
 ### A Fused Attention Kernel
 :label:`subsec_lm_hw_flash_kernel`
@@ -600,7 +643,7 @@ For attention the compiler will not write the kernel, as the last part of
 this section shows, so here the work is worth doing. The design is that of
 FlashAttention-2 :cite:`Dao.2024`, and it needs one change to the tiled
 matrix product. There, the accumulators of a program stayed in registers
-while slabs of the operands passed through. Here, a program owns a tile of
+while slabs of both operands passed through. Here, a program owns a tile of
 queries, `block_q` consecutive rows of one head. It keeps in registers the
 queries themselves and the three running statistics of the online softmax
 for its rows, and tiles of `block_k` keys and values pass through. For each
@@ -610,6 +653,17 @@ times the tile of values to the accumulator with a second `tl.dot`. A score
 exists only in a register, and only until the next tile of keys arrives.
 When the keys are exhausted, the program divides the accumulator by the sum,
 stores its tile of the output, and ends.
+
+The order of the two loops is what this design changed. The first
+FlashAttention :cite:`Dao.Fu.Ermon.ea.2022` put the loop over the tiles of
+keys outside and the loop over the tiles of queries inside, so the partial
+output and the statistics of a query tile went to memory and came back once
+for every tile of keys. :citet:`Dao.2024` exchanged the two loops. A query
+tile then belongs to one program from start to finish, its statistics stay
+in registers, and the query tiles of one head run in parallel on different
+SMs with nothing to tell each other. The division by $s$ is also postponed
+to the end. By its author's measurement, the result reaches 50 to 73% of the
+peak rate of an A100.
 
 Four details complete the kernel. First, the grid has two axes, the query
 tiles along the sequence and the pairs of sequence and head. Programs never
@@ -624,14 +678,13 @@ switches the mask, so that the loop without a mask contains no trace of one.
 Third, grouped heads cost one line: query head $h$ reads the keys and values
 of head $\lfloor h / g \rfloor$ when $g$ query heads share a key–value head.
 Fourth, the exponentials are computed as powers of two, with the factor
-$\log_2 e$ folded into the scale of the scores, because `exp2` is the
-cheaper instruction.
+$\log_2 e$ folded into the scale of the scores. The exponential of the
+hardware computes powers of two, so this saves one multiplication per score.
 
-The next cell is the one code cell of this chapter that is longer than
-thirty lines. A kernel is read as a whole, the way one reads a proof, and
-cutting it into three cells would hide the two loops that are its point.
-Read `_attend` against the recurrence at the start of the section: `m`, `s`
-and `acc` are $m$, $s$ and $\mathbf{o}$.
+The next cell is long. A kernel is read as a whole, the way one reads a
+proof, and cutting it into three cells would hide the two loops that are its
+point. Read `_attend` against the recurrence at the start of the section:
+`m`, `s` and `acc` are $m$, $s$ and $\mathbf{o}$.
 
 <!-- Figure slot: fig_lm_hw_flash_tiles: a query tile sweeping the tiles of
 keys and values with the running maximum, sum and accumulator in registers;
@@ -749,15 +802,25 @@ $$
 
 The sequence length, the head dimension and the size of the key tile have
 all dropped out, and the causal skip halves the FLOPs and the bytes alike.
-For 128-row tiles in bf16 the intensity is 128 FLOP/byte, below the ridge of
+This is the one change to the tile formula that we announced. In a matrix
+product both operands stream past the accumulators, and a square tile of
+side $T$ reaches $T / b_\textrm{el}$. Here the queries are loaded once and
+stay. Only keys and values stream, and every byte of them meets all $T_q$
+rows of the tile, which gives twice the intensity for the same side.
+
+For 128-row tiles in bf16 that is 128 FLOP/byte, still below the ridge of
 164. If every re-read came from DRAM, the roofline would hold the kernel to
 $128 \times 0.95$ TB/s, about 122 TFLOP/s, and with 64-row tiles to 61. Now
 recall the first table of the section. One head's keys and values are 1 or 2
-MiB, a few percent of the L2. They enter the cache from DRAM once, and the
-32 query tiles of the head read them from there. The condition that we met
-for the matrix product, that the L2 holds what the tiles share, is satisfied
-with room to spare. The kernel should therefore run near the compute roof,
-and the height of its tile should matter little.
+MiB. They enter the cache from DRAM once, and every query tile that attends
+to this head reads them from there: 32 tiles of 128 rows for each of the
+three or four query heads that share it. The condition that we met for the
+matrix product, that the L2 holds what the tiles that run together share,
+is satisfied whatever the order of the programs. All the keys and values of
+one call, 32 MiB for the reference batch and 16 MiB for Qwen3-8B, are
+smaller than the cache. (Exercise :exref:`ex_lm_hw_kernels-long-context`
+takes up a case where they are not.) The kernel should therefore run near
+the compute roof, and the height of its tile should matter little.
 
 ### Tile Size, Warps and the Library Kernel
 :label:`subsec_lm_hw_kernel_sweep`
@@ -777,22 +840,28 @@ flash = d2l.flash_sweep(shapes, seq, block_q=(64, 128), block_k=(32, 64, 128),
 This is the result of the section. At the reference shape our best
 configuration runs at 148 TFLOP/s and the library's kernel at 146: fewer
 than sixty lines of Triton match the kernel that ships with PyTorch. The two
-percentage points between them are within the noise of the sweep and are no
-victory. At
-the shape of Qwen3-8B the best configuration reaches 133 against 144, a
-little over nine tenths. The compiled loop is an order of magnitude behind,
-at 8% and 14% of the library's kernel. And the prediction held: with 64-row
-tiles, which DRAM could feed at 61 TFLOP/s, the kernel runs at 146. The keys
-and values are coming from the L2.
+percentage points between them are no victory. They are within the noise of
+the sweep, and the best of twelve timings is flattered by its selection when
+it is held against a single one. At the shape of Qwen3-8B the best
+configuration reaches 133 against 144, a little over nine tenths. The
+compiled loop is seven to thirteen times slower than the library's kernel.
+And the prediction held: with 64-row tiles, which DRAM could feed at 61
+TFLOP/s, the kernel runs at 146. The keys and values are coming from the L2.
 
-We asked at the start what keeps a fused kernel at 146 TFLOP/s on a card
-whose plain products reach 160. We can name two parts of the answer, and we
-have not measured them apart. The tiles on the diagonal compute scores that
-the mask then discards, and the useful count gives no credit for them; for
-128-row tiles at this length they are 3% of the arithmetic. The rest is the
-softmax. Between the two products of every pair of tiles the program takes
-maxima, exponentials and sums, and these run on ordinary arithmetic units
-while the tensor cores wait.
+So does attention keep the 97%? It does not. In useful FLOPs the library's
+kernel runs a little under nine tenths of the datasheet rate at both shapes,
+at 146 and 144 of 165 TFLOP/s, and ours does the same at the reference
+shape, while plain products came within a few percent of that rate. Where
+does the tenth go? One part we can compute. The tiles on the diagonal
+produce scores that the mask then discards, and the useful count gives no
+credit for them; for 128-row tiles at this length they are 3% of the
+arithmetic. The rest we have not taken apart. The likeliest part is the
+softmax: between the two products of every pair of tiles a program takes
+maxima, exponentials and sums on the ordinary arithmetic units, and within
+one warp these instructions do not overlap with its products. The causal
+skip and the recurrence add two costs of their own. The programs differ
+greatly in length, since the first query tile reads 128 keys and the last
+all 4,096, and every step rescales the whole accumulator.
 
 The table also carries a warning. The slowest configurations run at less
 than half the speed of the fastest, and they are not exotic: a 64-row tile
@@ -809,45 +878,52 @@ for Qwen3-8B and "w4" for 4 warps.
 d2l.triton_spills(d2l.flash_attention_triton, flash)
 ```
 
-Three things can be read from this table.
+A tile has to fit its threads, as it has to fit its SM. Where the register
+count stands at 255, a thread has used all that it may have, and the
+arithmetic of :eqref:`eq_lm_hw_tile_roof` returns in miniature. At head
+dimension 128, the accumulator of a 128-row query tile holds 16,384 fp32
+numbers and the scores of a 128 × 128 tile as many again. Together they take
+128 KiB, half of the register file of an SM, before any operand is counted.
+Four warps are 128 threads, so each thread would have to hold 256 of these
+numbers in its 255 registers. The compiler spills 248 words per thread, and
+the configuration runs at 75 TFLOP/s. On 8 warps the same tile is spread
+over twice as many threads, spills 22 words, and is the fastest
+configuration of its column at 133.
 
-The first concerns registers. Where the count stands at 255, a thread has
-used all that it may have, and the arithmetic of
-:eqref:`eq_lm_hw_tile_roof` returns in miniature. At head dimension 128, the
-accumulator of a 128-row query tile holds 16,384 fp32 numbers and the scores
-of a 128 × 128 tile as many again. Together they take 128 KiB, half of the
-register file of an SM, before any operand is counted. Four warps are 128
-threads, so each thread would have to hold 256 of these numbers in its 255
-registers. The compiler spills 248 words per thread, and the configuration
-runs at 75 TFLOP/s. On 8 warps the same tile is spread over twice as many
-threads, spills 22 words, and is the fastest configuration of its column at
-133. A tile has to fit its threads, as it has to fit its SM.
+A few spilled words are harmless and a hundred are not, as far as this table
+can tell. Among the configurations with 128-row query tiles, those that
+spill between 1 and 99 words run at 98 to 100% of the best one at both
+shapes, and the best ones themselves spill 10 and 22 words. Those that spill
+100 words or more run at 84% of the best at the reference shape and at 57 to
+80% for Qwen3-8B. The rule runs in one direction only. A configuration
+without a spill is not thereby fast: at the reference shape the 128-row
+tiles on 8 warps spill nothing and run at 84 and 87% of the best. The
+configurations also differ in tile and warps as well as in spills, so the
+percentages do not isolate the effect of a spill. They are a rule of thumb
+for reading the compiler's report.
 
-The second concerns spills. A few spilled words are harmless and a hundred
-are not, as far as this table can tell. Among the configurations with
-128-row query tiles, those that spill fewer than 100 words run at 98 to 100%
-of the best one at both shapes, and the best ones themselves spill 10 and 22
-words. Those that spill 100 words or more run at 84% of the best at the
-reference shape and at 57 to 80% for Qwen3-8B. These configurations differ
-in tile and warps as well as in spills, so the percentages do not isolate
-the effect of a spill. They are a rule of thumb for reading the compiler's
-report.
+The height of the query tile matters little at the reference shape, as the
+byte count said it would once the keys and values sit in the L2. Five of the
+six configurations on 4 warps lie within 3% of each other, from 64 × 32 to
+128 × 64. A reader who expects a taller query tile to be faster until the
+registers run out will not find that here.
 
-The third concerns the height of the tile. Our byte count said that it
-should matter little once the keys and values sit in the L2, and at the
-reference shape it does not: five of the six configurations on 4 warps lie
-within 3% of each other, from 64 × 32 to 128 × 64. A reader who expects a
-taller query tile to be faster until the registers run out will not find
-that here. At head dimension 128 the taller tile is the better one wherever
-it does not spill heavily, for example 132 against 116 TFLOP/s for a key
-tile of 32 on 4 warps, and we have not isolated why. The strongest effect in
-the table is a different one: too many warps for a small tile. At the
-reference shape a 64-row tile on 8 warps runs at about half the speed of the
-same tile on 4, without a single spill. For Qwen3-8B only the smallest tile
-is halved. We have not measured the cause of this either. What the table
-supports as advice is modest: give a 64-row tile 4 warps, give a 128-row
-tile at head dimension 128 its 8, and run the sweep before trusting either
-rule on another chip.
+The table also holds results that we cannot explain, and we list them in one
+place so that nobody takes them for understood. The strongest effect of the
+whole table is among them: at the reference shape a 64-row tile on 8 warps
+runs at about half the speed of the same tile on 4, without a single spill,
+and for Qwen3-8B only the smallest tile is halved. The spill-free 128-row
+tiles on 8 warps that we have just met lose an eighth to a sixth at the
+reference shape, and the compiler's report shows no reason. At head
+dimension 128 the taller tile is the better one wherever it does not spill
+heavily, for example 132 against 116 TFLOP/s for a key tile of 32 on 4
+warps, although the byte count gives it no advantage. And the kernel that
+matches the library's at the reference shape stops at nine tenths of it at
+head dimension 128, where every 128-row configuration has its threads at 255
+registers. Registers and spills are not the whole account of a kernel's
+speed. What the table supports as advice is modest: give a 64-row tile 4
+warps, give a 128-row tile at head dimension 128 its 8, and run the sweep
+before trusting either rule on another chip.
 
 ## Limits of the Compiler
 :label:`subsec_lm_hw_compiler_limits`
@@ -895,33 +971,23 @@ kernel is worth writing by hand where a large intermediate result lies
 between two matrix products and the algorithm allows it to be consumed tile
 by tile.
 
-The kernel we wrote is the forward pass of FlashAttention-2, and we should
-say what that design changed. The first FlashAttention
-:cite:`Dao.Fu.Ermon.ea.2022` put the loop over the tiles of keys outside and
-the loop over the tiles of queries inside, so the statistics of a query tile
-went to memory and came back once for every tile of keys.
-:citet:`Dao.2024` exchanged the two loops. A query tile then belongs to one
-program from start to finish, its statistics stay in registers, and the
-query tiles of one head run in parallel on different SMs with nothing to
-tell each other. The division by $s$ is also postponed to the end, as in our
-kernel. By its author's measurement, the result reaches 50 to 73% of the
-peak rate of an A100.
-
-FlashAttention-3 :cite:`Shah.Bikshandi.Zhang.ea.2024` is the same schedule
-adapted to a faster chip. The ridge of the H100 lies at 295 FLOP/byte,
+Our kernel is a forward pass for a chip of 2022, and two lines of work go
+beyond it. FlashAttention-3 :cite:`Shah.Bikshandi.Zhang.ea.2024` adapts the
+same schedule to a faster chip. The ridge of the H100 lies at 295 FLOP/byte,
 nearly twice ours, and by its authors' measurement FlashAttention-2 uses
 only about 35% of that chip. The H100 has a unit that copies tiles from
 memory into shared memory on its own, the Tensor Memory Accelerator. The new
 kernel specializes its warps: some only issue such copies and the others
 only compute, so that loading and arithmetic overlap, and the softmax of one
-tile runs while the tensor cores multiply the next, which removes the wait
-that we met in our own kernel. A variant in an 8-bit format is added. The paper reports up to 75% of the peak rate of the H100.
-Neither the RTX 4090 nor the A100 has the copy unit, so this kernel stays
-prose here.
+tile runs while the tensor cores multiply the next. The softmax, the
+likeliest cause of the gap that we could not close, is hidden behind the
+products. The paper reports up to 75% of the peak rate of the H100. Neither
+the RTX 4090 nor the A100 has the copy unit, so this kernel stays prose
+here.
 
-The idea carries over to the rest of a training step, and the clearest case
-is the loss. The head product writes one logit for every token and every
-entry of the vocabulary. For 4,096 tokens of Qwen3-8B that is
+The other line carries the idea to the rest of a training step, and the
+clearest case is the loss. The head product writes one logit for every token
+and every entry of the vocabulary. For 4,096 tokens of Qwen3-8B that is
 $4{,}096 \times 151{,}936$ numbers, 2.5 GB in fp32, which the cross-entropy
 then reads back several times. A fused implementation computes the logits
 for a chunk of tokens, takes from them the loss and the gradient, and
@@ -935,23 +1001,36 @@ result is consumed where it is produced.
 :label:`subsec_lm_hw_kernels_a100`
 
 Everything measured in this section was measured on one RTX 4090. The A100
-PCIe 40 GB of the previous section has 108 SMs instead of 128, an L2 of 40
-MB instead of 72 MiB, a higher ridge point of 201 FLOP/byte, and the same
-256 KiB of registers in each SM. The sweeps of this section have not been
-run on it, and the cell below prints one status line in place of a table.
-What we can offer are three predictions that follow from the arithmetic
-above. One run of this notebook on one A100 PCIe 40 GB settles all of them.
+PCIe 40 GB of the previous section has 108 SMs instead of 128, an L2 cache
+of 40 MB, a little more than half of ours, a higher ridge point of 201
+FLOP/byte, and the same 256 KiB of registers in each SM. The measurements of
+this section have not been repeated on it, and the cell below prints one
+status line in place of a table. One thing we know about that chip without a
+run. Its roof tile of 402, with 631 KiB of accumulators, fits the registers
+even less than ours does, so its kernels depend on its L2 as ours do. That
+is arithmetic on a datasheet, and it has three consequences that a run can
+contradict.
 
-First, the roof tile of 402 with its 631 KiB of accumulators exceeds the
-register file by more than on our card, so kernels on the A100 depend on its
-L2 as ours do. Second, one head's keys and values, 1 or 2 MiB, are about 5%
-of that L2 at most, so our attention kernel should again run within a factor
-of two of the library's at both shapes, and at least ten times faster than
-the eager loop. A ratio outside these bounds would send us back to the kernel.
-Third, the fixed 128 × 128 tile should show a saw-tooth with a period of
-$108 \cdot 128 \cdot 128 / 4{,}096 = 432$ columns, provided that an SM again
-holds one such program at a time. A period of 864 columns would mean that it
-holds two. Until that run exists, no number of this section stands in for an
+The fixed 128 × 128 tile, which DRAM alone could feed at $64 \times 1.555$
+TB/s, about 100 TFLOP/s, should run well above that rate. If it does not,
+the L2 of the A100 is not doing for this kernel what ours does. The
+saw-tooth of the same kernel should have teeth 384 or 512 columns apart and
+432 columns apart on average, which is $108 \cdot 128 \cdot 128 / 4{,}096$.
+The spacing is uneven because the tiles come 32 at a time, one column of
+tiles for every 128 columns of the matrix, while a wave takes 108 of them,
+so that a new wave begins after three or four columns of tiles. On our card
+a wave is four columns of tiles, and the period is a clean 512. An average
+of 864 columns would mean that an SM of the A100 holds two of these
+programs. Finally, one head's keys and values, 1 or 2 MiB, are about 5% of
+that L2 at most, so we expect our attention kernel near the library's
+again. The bar that we set before any run is wider: within a factor of two
+of the library's kernel at both shapes, and at least ten times faster than
+the eager loop. A ratio outside these bounds would send us back to the
+kernel. We make no prediction for the dip of the head product at 4,096 rows.
+It belongs to one library's choice for one shape on one chip.
+
+The measurements of this section, repeated on one A100 PCIe 40 GB, settle
+all three. Until that run exists, no number of this section stands in for an
 A100's.
 <!-- campaign: lm-hw-a100-microbench-v1 -->
 
@@ -960,35 +1039,39 @@ A100's.
 d2l.flash_sweep_table(d2l.hw_campaign_log('a100-microbench'))
 ```
 
-Every product in this section had thousands of rows, and with thousands of
-rows the roof is within reach: for a library's matrix routines on most
-shapes, and for sixty lines of Triton on attention, which no matrix routine
-covers. Take the rows away and all of it is gone. A decode step
-multiplies every weight matrix with one row per user, at 1 FLOP per byte,
-and no tile, cache or compiler can add reuse that the workload does not
-contain. What sets the speed then is the subject of
-:numref:`sec_lm_workload_hardware`, and the kernels that serve decoding,
-which :numref:`sec_lm_decode_kernels` writes in the vocabulary of this
-section, start from that fact.
+An A100 will change the numbers of this section. It will not change what
+they rest on: every product here had thousands of rows, and with thousands
+of rows the roof is within reach, for a library's matrix routines on most
+shapes and for sixty lines of Triton on attention, which no matrix routine
+covers. Take the rows away and all of it is gone. A decode step multiplies
+every weight matrix with one row for each user. For one user that is 1 FLOP
+per byte, and for 64 users it is about 64: the only reuse in a decode step
+is the reuse across users, and no tile, cache or compiler can add reuse that
+the workload does not contain. What sets the speed then is the subject of
+the next section, and the kernels that serve decoding, which
+:numref:`sec_lm_decode_kernels` writes in the vocabulary of this section,
+start from that fact.
 
 ## Summary
 
 A kernel is a schedule of tiles through the memory hierarchy, and its speed
-is set by how many FLOPs each byte takes part in while it is on the chip. A
-square tile of a matrix product does $T / b_\textrm{el}$ FLOPs per byte
-loaded, so a tile that DRAM alone could keep busy needs a side of
-$b_\textrm{el} R$ and accumulators that grow with the square of the ridge
-point, more than the registers of an SM hold on both chips we computed.
-Kernels reach the roof because the L2 cache keeps what neighboring tiles
-share: a fixed 128 × 128 tile runs at up to 163 TFLOP/s on the RTX 4090,
-where DRAM could feed it at 61. In Triton, fewer than sixty lines that keep
-a tile of queries and the statistics of the online softmax in registers match
-PyTorch's FlashAttention kernel at the reference shape and reach nine tenths
-of it at the shape of Qwen3-8B, about 75 times faster than the same
-algorithm as a loop of framework operations. A compiler fuses elementwise
-chains and reductions as well as we do by hand, and it does not tile a chain
-of matrix products across a softmax. All of this requires products with
-many rows; at one row every weight product does 1 FLOP per byte.
+is set by how many FLOPs each byte takes part in while it is on the chip:
+$T / b_\textrm{el}$ for a square tile of a matrix product. A tile that DRAM
+alone could keep busy needs a side of $b_\textrm{el} R$ and accumulators
+that grow with the square of the ridge point, more than the registers of an
+SM hold on the RTX 4090 and on the A100. Kernels reach the roof because the
+L2 cache keeps what the tiles that run together share: a fixed 128 × 128
+tile runs at up to 163 TFLOP/s where DRAM could feed it at 61, and at 115
+when its last wave is nearly empty. In Triton, fewer than sixty lines that
+keep a tile of queries and the statistics of the online softmax in registers
+match PyTorch's FlashAttention kernel at the reference shape and reach nine
+tenths of it at the shape of Qwen3-8B. Attention does not keep the 97% of a
+plain product: the library's kernel runs a little under nine tenths of the
+datasheet rate, which at the reference shape is still about 75 times faster
+than the same algorithm as a loop of framework operations. A compiler fuses
+elementwise chains and reductions as well as we do by hand, it does not tile
+a chain of matrix products across a softmax, and neither we nor the compiler
+can help a product with one row.
 
 ## Exercises
 
@@ -1045,6 +1128,11 @@ many rows; at one row every weight product does 1 FLOP per byte.
     1. Run the larger product with `tile=(128, 64)`. How many tiles are
        there now, and what do you measure? State what a kernel with a
        choice of tiles should do at this shape.
+    1. In the wave experiment of this section, every 128 columns of
+       $\mathbf{B}$ add 32 tiles. For a chip with 108 SMs that holds one
+       program per SM, at which numbers of columns does a new wave begin?
+       Show that the teeth of the saw-tooth are 384 or 512 columns apart
+       and 432 apart on average. Which of the first five is the deepest?
    :exlabel:`ex_lm_hw_kernels-wave`
 
 1. **Occupancy of the attention kernel.** Use the register counts of the
@@ -1075,8 +1163,11 @@ many rows; at one row every weight product does 1 FLOP per byte.
        finishes its own tile, and how many kernels does a backward pass
        need?
     1. [code] The fused-attention tutorial of the Triton documentation
-       contains a backward pass. Time its forward and backward kernels at
-       the reference shape and compare the ratio with your prediction.
+       contains a backward pass. Its kernels expect as many key–value
+       heads as query heads, so expand the keys and values of the
+       reference shape first (`repeat_interleave(3, dim=1)`). Time the
+       forward and the backward kernel and compare the ratio with your
+       prediction.
    :exlabel:`ex_lm_hw_kernels-backward`
 
 1. [code] **Autotuning the compiled loop.** Compile
@@ -1101,9 +1192,12 @@ many rows; at one row every weight product does 1 FLOP per byte.
        now?
     1. The norm of a row is a sum over all $K$ columns, while a tile of the
        product walks along $K$ in slabs. Describe a fused kernel that is
-       correct. What does every program have to compute before its first
-       slab, how often is that computation repeated across the tiles of one
-       row, and from which level of memory are its bytes served?
+       correct. Must a program compute the norms of its rows before its
+       first slab, or can it gather them during the walk and apply them at
+       the end? (The gains multiply columns and the norms divide rows.) In
+       either design, how often is the norm of one row computed across the
+       tiles of that row, and from which level of memory are its bytes
+       served?
     1. [code] Write the kernel, starting from the kernel behind
        `d2l.tile_matmul`, and measure it against the two separate kernels.
    :exlabel:`ex_lm_hw_kernels-fused-norm`
@@ -1123,13 +1217,15 @@ Kernels, Tiles and Fusion<br>**tiles and reuse · the roof condition · wave qua
 
 Attention of the reference model (12 query heads, 4 key–value heads, head
 dimension 64) on 8 sequences of 4,096 tokens. The arithmetic is the same in
-all three rows.
+all three rows. Rates count useful FLOPs: only scores below the diagonal get
+credit.
 
 @!kernels-three-ways
 
 ::: {.d2l-note}
-A loop of framework operations, the same loop compiled, and the library's
-fused kernel. What does the fused kernel do differently, and can we write it?
+A loop of framework operations, the same loop compiled, and SDPA: PyTorch's
+`scaled_dot_product_attention`, a fused kernel. What does the fused kernel
+do differently, and can we write it?
 :::
 :::
 
@@ -1159,7 +1255,7 @@ arithmetic on them moves no bytes. The tile is the unit of reuse.
 |---|---|---|
 | program | one instance of the kernel, a few warps on one SM (a thread block in CUDA) | 128 SMs, 32 threads per warp |
 | tile | the piece of the output a program owns; its operands pass through registers | tensor cores multiply tiles |
-| occupancy | programs an SM holds at once, limited by its registers | 65,536 registers per SM, at most 255 per thread |
+| occupancy | programs an SM holds at once, limited by its registers and shared memory | 65,536 registers per SM, at most 255 per thread |
 | wave | one round of programs dealt to the SMs | a nearly empty last wave idles most SMs |
 | launch | fixed cost of starting a kernel | microseconds on the device, tens in eager mode |
 :::
@@ -1177,9 +1273,10 @@ $$I(T_m, T_n) = \frac{2\, T_m T_n}{b_\textrm{el}\,(T_m + T_n)}, \qquad I = \frac
 
 - The slab depth cancels. A tile is a small matrix product: every number
   loaded meets $T$ partners.
-- To reach the ridge point $R = P / \beta$ from DRAM, a square tile needs
-  $T \ge b_\textrm{el} R$ and $4 T^2 \ge 4 b_\textrm{el}^2 R^2$ bytes of fp32
-  accumulators.
+- The ridge point $R = P / \beta$, peak rate over memory bandwidth, is the
+  arithmetic a chip can do while it reads one byte. To reach it from DRAM, a
+  square tile needs $T \ge b_\textrm{el} R$ and
+  $4 T^2 \ge 4 b_\textrm{el}^2 R^2$ bytes of fp32 accumulators.
 
 ::: {.d2l-note .rule}
 The on-chip memory a tile needs grows with the square of the ridge point.
@@ -1205,12 +1302,15 @@ RTX 4090: a side of 328 with 420 KiB of accumulators. A100: 402 with
 
 - Neighboring tiles share operand slabs. If the L2 holds a slab from its
   first use to its last, DRAM supplies every operand byte once.
+- A cache keeps what was used recently: the tiles that share a slab must run
+  at about the same time, and what one wave reads must fit into the L2.
 - The registers must hold a tile large enough for the rate of the L2, and
-  the L2 must hold what the tiles share. Check the second for every kernel.
+  the L2 must hold what the tiles that run together share. Check the second
+  for every kernel.
 
 | a 128 × 128 bf16 tile (64 FLOP/byte) fed from | rate of the source | ridge against it | bound |
 |---|---|---|---|
-| DRAM | 0.95 TB/s, measured | 164 FLOP/byte | 61 TFLOP/s |
+| DRAM | 0.95 TB/s measured (1.01 on the datasheet) | 164 FLOP/byte, by the datasheet | 61 TFLOP/s |
 | L2 cache, 72 MiB | about 5 times DRAM | about 33 FLOP/byte | the compute roof |
 :::
 
@@ -1251,8 +1351,8 @@ matrix. Intensity at one row (decoding) and at 4,096 rows (training, prefill):
   tiles, 128 of them per wave.
 - A wave covers $n_\textrm{SM} T_m T_n / M = 512$ columns. Measured period:
   512 columns.
-- Fixed tile: 115 to 163 TFLOP/s. cuBLAS: 159 to 178, by switching among
-  three tiles.
+- Fixed tile: 115 to 163 TFLOP/s. cuBLAS: 159 to 178, with three tiles
+  across the range.
 - 163 TFLOP/s from a tile that DRAM could feed at 61: the L2 at work.
 :::
 
@@ -1276,7 +1376,7 @@ configurations.
 | block pointer | `tl.make_block_ptr`, `tl.advance` | a window that slides over a two-dimensional array |
 | product | `tl.dot` | a product of two tiles on the tensor cores |
 | warp | `num_warps` | the threads that share the tiles of one program |
-| stage | `num_stages` | loads issued ahead of the arithmetic of a loop |
+| stage | `num_stages` | tiles of a loop kept in flight ahead of the arithmetic |
 :::
 
 ::: {.slide title="First Kernel: RMSNorm in One Read and One Write"}
@@ -1303,8 +1403,8 @@ array over the time, against the 950 GB/s at which the card reads its memory.
 
 ::: {.d2l-note}
 The formula makes 7 passes where 2 are needed and takes 3.4 times as long.
-Compiled, it matches our kernel. `F.rms_norm` reaches 70% of the read rate;
-the cause is not measured.
+Compiled, it matches our kernel. PyTorch's own `F.rms_norm` reaches only 70%
+of the read rate, an open question.
 :::
 :::
 
@@ -1370,12 +1470,17 @@ reference is about $2 \cdot 10^{-3}$ of the largest output.
 
 | shape | configuration (`block_q` × `block_k`) | TFLOP/s | of SDPA |
 |---|---|---|---|
-| reference | 128 × 64, 4 warps (fastest) | 148 | 102% |
-| reference | 64 × 64, 8 warps (slowest) | 68 | 46% |
+| reference | 128 × 64, 4 warps (fastest) | 148 | about 100% |
+| reference | 64 × 64, 8 warps (slowest) | 68 | under half |
 | reference | compiled loop | 11 | 8% |
-| Qwen3-8B | 128 × 128, 8 warps (fastest) | 133 | 92% |
-| Qwen3-8B | 64 × 32, 8 warps (slowest) | 64 | 44% |
+| Qwen3-8B | 128 × 128, 8 warps (fastest) | 133 | about 90% |
+| Qwen3-8B | 64 × 32, 8 warps (slowest) | 64 | under half |
 | Qwen3-8B | compiled loop | 21 | 14% |
+
+::: {.d2l-note}
+The library's kernel runs at 146 and 144 of the datasheet's 165 TFLOP/s:
+attention keeps a little under nine tenths, not the 97% of a plain product.
+:::
 :::
 
 ::: {.slide title="Registers: a Tile Must Fit Its Threads"}
@@ -1384,8 +1489,10 @@ reference is about $2 \cdot 10^{-3}$ of the largest output.
 - At $d_h = 128$, the accumulator and the scores of a 128 × 128 tile are
   32,768 fp32 numbers: 256 per thread on 4 warps, and a thread has 255
   registers.
-- Fewer than 100 spilled words: 98 to 100% of the best. 100 or more: 57 to
-  84%. A 64-row tile on 8 warps can run at half speed without a spill.
+- 128-row tiles with 1 to 99 spilled words: 98 to 100% of the best. With
+  100 or more: 57 to 84%.
+- No spill is no guarantee: a 64-row tile on 8 warps can run at half speed
+  without one.
 
 | Qwen3-8B: tile, warps | TFLOP/s | registers per thread | spilled words |
 |---|---|---|---|
@@ -1413,26 +1520,27 @@ reference is about $2 \cdot 10^{-3}$ of the largest output.
 ::: {.slide title="Beyond Our Forward Kernel"}
 [What each design changes]{.kicker}
 
-| design | what it changes | rate its authors report |
-|---|---|---|
-| FlashAttention | key tiles in the outer loop; a query tile's statistics go to memory for every key tile | |
-| FlashAttention-2 | query tiles in the outer loop, one program each; one division by $s$ | 50 to 73% of the peak of an A100 |
-| FlashAttention-3 | warps specialized for loading or computing, softmax overlapped with products; needs the Tensor Memory Accelerator of the H100 | up to 75% of the peak of an H100, where FlashAttention-2 reaches about 35% |
-| fused training kernels | a cross-entropy over chunks of tokens that never holds all logits (2.5 GB in fp32 for 4,096 tokens of Qwen3-8B); fused RMSNorm and rotary encoding | |
+| design | what it changes |
+|---|---|
+| FlashAttention | key tiles in the outer loop: a query tile's output and statistics go to memory for every key tile |
+| FlashAttention-2 | query tiles in the outer loop, one program each; one division by $s$. Its author reports 50 to 73% of the peak of an A100 |
+| FlashAttention-3 | warps that only load or only compute, so the softmax overlaps the products; needs the H100's Tensor Memory Accelerator. Its authors report up to 75% of the H100's peak, against about 35% for FlashAttention-2 |
+| fused training kernels | a cross-entropy over chunks of tokens that never holds all logits: 2.5 GB in fp32 for 4,096 tokens of Qwen3-8B |
 :::
 
 ::: {.slide title="Pending: the Same Kernels on an A100 PCIe 40 GB"}
 [Predictions to check]{.kicker}
 
-Not run yet. One run of these sweeps on one A100 PCIe 40 GB (108 SMs, 40 MB
-of L2, ridge point 201 FLOP/byte) settles every row, and no RTX 4090 number
-stands in for an A100's.
+Not run yet. The measurements repeated on one A100 PCIe 40 GB (108 SMs,
+40 MB of L2, ridge point 201 FLOP/byte) settle every row, and no RTX 4090
+number stands in for an A100's. Known without a run: its roof tile has a
+side of 402 and 631 KiB of accumulators, so its kernels depend on the L2.
 
 | quantity | prediction | what would contradict it |
 |---|---|---|
-| roof tile | side 402 with 631 KiB of accumulators, above 256 KiB of registers: kernels depend on the L2 | follows from the datasheet |
-| attention kernel | within a factor of 2 of the library's kernel at both shapes, at least 10 times the eager loop | a ratio outside these bounds |
-| saw-tooth period | $108 \cdot 128 \cdot 128 / 4{,}096 = 432$ columns | 864 columns: two programs per SM |
+| fixed 128 × 128 tile | well above the 100 TFLOP/s that DRAM can feed ($64 \times 1.555$ TB/s) | a rate near 100: the L2 does not serve the tiles |
+| saw-tooth | teeth 384 or 512 columns apart, 432 on average | an average of 864: two programs per SM |
+| attention kernel | near the library's kernel; the bar is a factor of 2 at both shapes and 10 times the eager loop | a ratio outside the bar |
 :::
 
 ::: {.slide title="Check: Tiles, Waves and Re-Reads"}
@@ -1440,8 +1548,9 @@ stands in for an A100's.
 
 1. A square bf16 tile has a side of 256. How many FLOPs does it perform per
    byte loaded, and at which rate can DRAM at 0.95 TB/s feed it?
-2. A chip has 108 SMs, each holding one program with a 128 × 128 tile. What
-   is the saw-tooth period, in columns, of a product with 4,096 rows?
+2. A chip has 108 SMs, each holding one program with a 128 × 128 tile. How
+   many columns of a product with 4,096 rows does one wave cover on average,
+   and why are the teeth of its saw-tooth unevenly spaced?
 3. Attention at 16,384 tokens with 128-row query tiles and head dimension
    128 in bf16: how often are the keys and values of a head read, and how
    many bytes are they?
@@ -1449,8 +1558,9 @@ stands in for an A100's.
 ::: {.fragment .fade-up}
 ::: {.d2l-note}
 **Answers.** (1) 128 FLOP/byte, about 122 TFLOP/s. (2)
-$108 \cdot 128 \cdot 128 / 4{,}096 = 432$ columns. (3) 128 times;
-$16{,}384 \cdot 128 \cdot 2 \cdot 2$ bytes, which is 8 MiB.
+$108 \cdot 128 \cdot 128 / 4{,}096 = 432$ columns; tiles come 32 per 128
+columns, so a wave begins after 3 or 4 columns of tiles, 384 or 512 columns.
+(3) 128 times; $16{,}384 \cdot 128 \cdot 2 \cdot 2$ bytes, which is 8 MiB.
 :::
 :::
 :::
@@ -1462,9 +1572,9 @@ $16{,}384 \cdot 128 \cdot 2 \cdot 2$ bytes, which is 8 MiB.
 |---|---|---|
 | What sets the speed of a kernel? | the FLOPs a byte takes part in while on the chip | 128 × 128 bf16 tile: 64 FLOP/byte |
 | Can one tile reach the roof from DRAM? | no: its accumulators grow as the ridge squared | side 328, 420 KiB against 256 KiB of registers |
-| What closes the gap? | the L2 holds what the tiles share | 163 TFLOP/s where DRAM feeds 61 |
+| What closes the gap? | the L2 holds what the tiles that run together share | 163 TFLOP/s where DRAM feeds 61 |
 | What does a fixed tile cost? | idle SMs in the last wave | a saw-tooth of 512 columns, 115 to 163 TFLOP/s |
-| Can we write the attention kernel? | yes, in under sixty lines of Triton | 102% and 92% of the library's kernel |
+| Can we write the attention kernel? | yes, in under sixty lines of Triton | about 100% and 90% of the library's kernel, itself at 146 of 165 TFLOP/s |
 | What does the compiler do? | it fuses elementwise chains and reductions, not products across a softmax | RMSNorm: equal to ours; attention: 8 to 14% |
 | When does none of this help? | at one row | every weight product at 1 FLOP/byte |
 :::

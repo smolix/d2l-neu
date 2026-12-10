@@ -844,7 +844,10 @@ The sizes span a factor of 5.5, from 25 to 138 million parameters, and the
 tokens a factor of 25, from 0.13 to 3.15 billion. The losses run from 4.6
 down to 3.0 nats. With twelve points and five constants ($L_\infty$, $A$,
 $B$, $\alpha$ and $\beta$) seven degrees of freedom remain. The two spans
-will matter below.
+will matter below. Note also what $N$ counts here: all parameters, the tied
+embedding included. The embedding is 18% of the reference model and half of
+the smallest model of the ladder, and an exercise asks what this does to
+the fit.
 
 ### Fitting the Chinchilla Form
 
@@ -1264,6 +1267,12 @@ constants.
        points you expected?
     1. Compare the range of the twelve values of $\alpha$ with its
        bootstrap interval. Why is the leave-one-out range narrower?
+    1. $N$ counts all parameters, and the tied embedding holds $Vd$ of
+       them, half of the smallest model. Refit with the parameters outside
+       the embedding in place of $N$ (the widths and the vocabulary are in
+       `d2l.r2_config(size).arch`). How do the floor and $\alpha$ change?
+       Which count would you use to extrapolate to a model of several
+       billion parameters, and why?
     1. Suppose that you could afford one more run. Use the recovery
        simulation to decide between a fourth budget for the reference
        model and a model of 300 million parameters at one budget: add the

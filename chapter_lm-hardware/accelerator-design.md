@@ -17,10 +17,10 @@ Let us make the question concrete. We want Qwen3-8B, an open model with 8
 billion parameters, to write text for one user, one token at a time. Three
 parts are on the table: a data-center GPU, a consumer graphics card, and a
 chip that keeps all of its memory on the die. The first has nearly five times
-the FLOP/s of the second, and the third does not publish a FLOP/s figure at
-all. Which one writes fastest?
+the FLOP/s of the second, and the page that describes the third states no
+FLOP/s figure at all. Which one writes fastest?
 
-The answer of this section is that a chip is a budget. Its designer has a
+This section's answer is that a chip is a budget. Its designer has a
 fixed die area, a fixed number of watts and a fixed length of package edge,
 and each number on the datasheet records how much of the budget went where.
 Three ratios of datasheet numbers summarize the spending, and they say what
@@ -46,13 +46,8 @@ import pandas as pd
 
 The table behind this section is a data file with one row per chip. Every
 row carries the page it was transcribed from and the date we read it, because
-datasheets change and announced parts ship with other numbers. Two
-conventions keep the rows comparable. Peak rates are *dense* figures: several
-vendors also print a rate "with sparsity" that is twice as large and assumes
-that half of the weights have been pruned to zero, and mixing the two is the
-commonest error in reading a datasheet. And a cell is empty where the vendor
-states nothing. We do not estimate. Loading the table also checks that the
-four rows it shares with :numref:`tab_gpu_specs` agree with that table.
+datasheets change and announced parts ship with other numbers. Where a
+vendor states nothing, the cell is empty. We do not estimate.
 
 ```{.python .input #accelerator-design-chip-specs}
 %%tab pytorch
@@ -69,15 +64,17 @@ def chip_specs():  #@save
 The next cell takes three rows. The H100 is a data-center GPU with stacks of
 *high-bandwidth memory* (HBM) inside its package. The RTX 5090 is a consumer
 card whose GDDR memory is soldered to the circuit board around the GPU. The
-LPU of Groq has 230 MB of SRAM on the die and no external memory. Decoding
-for one user reads every weight once per token, so by the single-stream bound
-of :numref:`subsec_hw-two-workloads` a token takes at least $W / \beta$,
-where $W$ is the size of the weights in bytes. `hw_config` fetches the
-model's configuration without its weights, and `config_memory` of
-:numref:`subsec_lm_hf_memory` turns it into bytes. The column "chips, at
-least" is the smallest number of chips whose memory holds the weights. The
-"sweep" column is $C / \beta$, the time a chip needs to read all of its
-memory once. We return to it below.
+third is the LPU of Groq (the vendor's "language processing unit"), which
+has 230 MB of SRAM on the die and no external memory.
+
+Decoding for one user reads every weight once per token, so by the
+single-stream bound of :numref:`subsec_hw-two-workloads` a token takes at
+least $W / \beta$, where $W$ is the size of the weights in bytes.
+`hw_config` fetches the model's configuration without its weights, and
+`config_memory` of :numref:`subsec_lm_hf_memory` turns it into bytes. The
+column "chips, at least" is the smallest number of chips whose memory holds
+the weights. Ignore the "sweep" column for now. It gets a subsection of its
+own.
 
 ```{.python .input #accelerator-design-three-chips}
 %%tab pytorch
@@ -101,24 +98,28 @@ ms per token and the RTX 5090 at least 9.1 ms. Nearly five times the
 arithmetic gives less than twice the decoding rate, because the rate follows
 the bandwidth column, 3.35 against 1.79 TB/s, and the FLOP/s column never
 enters. The third row has nothing under TFLOP/s and by far the shortest
-time, 0.2 ms, on one condition: we need at least 72 chips and pass each
-token through all of them, since one chip holds 230 MB. All of these are bounds
-computed from quoted datasheet values, and nobody measured them. They are
-enough to show that three designers spent their budgets in three ways, and
-that one column of a datasheet will not tell us how.
+time, 0.2 ms. It comes with a condition. One chip holds 230 MB, so the
+weights need at least 72 chips, and a token passes through all of them in
+turn: each chip reads its share in about 3 microseconds, and 72 such stages
+take 0.2 ms. All of these are bounds computed from quoted datasheet values,
+and nobody measured them. They are enough to show that three designers spent
+their budgets in three ways, and that one column of a datasheet will not
+tell us how.
 
 ## The Budget of a Chip
 :label:`subsec_lm_hw_budget`
 
 :numref:`subsec_hw-shoreline` argued that arithmetic units fill the area of a
-die and wires leave through its perimeter, so doubling the side of a die
-quadruples its compute and only doubles its bandwidth. That argument treats
-the die as a square with two properties. Its designer sees three budgets,
-and each of them is spent on several things.
+die while wires leave through its perimeter, the *shoreline*, so doubling
+the side of a die quadruples its compute and only doubles its bandwidth.
+That argument treats the die as a square with two properties. Its designer
+sees three budgets, and each of them is spent on several things.
 
 The first budget is area. Lithography exposes one field of about 858
-$\textrm{mm}^2$ at a time, the reticle limit, and no single die is larger.
-Inside it the designer places four kinds of circuit: the matrix units that
+$\textrm{mm}^2$ at a time, the reticle limit, and a die made the usual way
+is no larger. (The one exception in our table is the Cerebras wafer, which
+joins many exposed fields by wires across their borders.) Inside the field
+the designer places four kinds of circuit: the matrix units that
 produce the FLOP/s, which on a GPU are the tensor cores; on-chip memory
 built from SRAM, which holds the registers and the caches; the memory
 controllers and the *PHYs*, the analog circuits that drive wires off the
@@ -143,21 +144,23 @@ spends most of its area on SRAM and has no other memory.
 The second budget is power. A datasheet states the watts a chip may draw,
 from 250 W for the A100 card in our table to 1,400 W for the B300, and a
 rack can deliver and cool only so many of them. The watts are spent on the
-same four kinds of circuit, and :numref:`subsec_hw-energy` gave the exchange
-rate between them: reading 64 bits from off-chip memory costs about as much
-energy as 500 multiplications. How many bytes a design moves per FLOP
-therefore decides where its watts go.
+same four kinds of circuit, and not evenly: by the figures of
+:numref:`subsec_hw-energy`, reading 64 bits from off-chip memory takes about
+as much energy as 500 multiplications. How many bytes a design moves per
+FLOP therefore decides where its watts go. A chip that reaches its limit has
+one remedy, which is to lower its clock. We shall catch our own card doing
+so.
 
 The third budget is the edge. Memory and links attach along the perimeter of
 the package. Each stack of HBM needs its stretch of edge next to the die,
 and so does each group of *SerDes* lanes, the fast serial transmitters
 behind NVLink, PCIe and Ethernet. The edge caps the number of memory stacks
 and of lanes, and with them the bandwidth to memory and to other chips. Of
-the three budgets it is the one that improves most slowly, because the bumps
-that join a die to its package shrink far more slowly than transistors do.
-Designers enlarge it by putting several dies into one package: the B200
-joins two reticle-sized dies, and its eight HBM stacks sit along the doubled
-edge.
+the three budgets it is the one that improves most slowly, because the
+solder bumps that join a die to its package shrink far more slowly than
+transistors do. Designers enlarge it by putting several dies into one
+package: the B200 joins two reticle-sized dies, and its eight HBM stacks sit
+along the doubled edge.
 
 <!-- Figure slot: fig_lm_hw_chip_budget: a stylized floorplan with the three
 budgets annotated (area split among matrix units, SRAM, PHYs and control;
@@ -169,34 +172,37 @@ illustrative. -->
 
 What to attach to the edge is a choice among a few kinds of memory.
 :numref:`tab_lm_hw_memmenu` lists them, with the DDR memory of a host for
-comparison. None of them is best. Each exists because it is the cheapest
-way to get one thing.
+comparison. None of them is best at everything. Each exists because it is
+best at one thing.
 
 :Kinds of memory an accelerator can use, with the values of the chips in our table (retrieved November 2026) and of :numref:`subsec_hw-bytes`. A dash means that the page we read states no figure. Cost per GB is a rank, 1 the most expensive.
 :label:`tab_lm_hw_memmenu`
 
-| memory | interface | bandwidth | capacity | cost per GB | what it is the cheapest way to get |
+| memory | interface | bandwidth | capacity | cost per GB | what it is best at |
 |---|---|---|---|---|---|
 | SRAM on the die | no package wires | 80 TB/s per chip (Groq LPU) | 0.23 GB per chip; 44 GB on a wafer | 1 | bandwidth without an edge |
-| HBM | 1,024 wires per stack at 5–8 Gb/s | 0.7–1 TB/s per stack; 1.6–8 TB/s per chip | 40–288 GB per chip | 2 | bandwidth per millimeter of edge |
-| GDDR | 384 wires at 21 Gb/s (RTX 4090) | 1.0–1.8 TB/s per card | 24–32 GB per card | 3 | bandwidth from ordinary packages on a circuit board |
-| LPDDR | — | up to 1 TB/s for a pair of server CPUs | — | 4 | capacity per dollar and per watt |
-| DDR | — | about 0.5 TB/s per CPU socket | hundreds of GB per socket | 5 | capacity in replaceable modules |
+| HBM | 1,024 wires per stack up to HBM3e, 2,048 in HBM4 | 0.7–1 TB/s per stack (H100, B200); 1.6–23 TB/s per chip | 40–432 GB per chip | 2 | bandwidth per millimeter of edge |
+| GDDR | 384 wires at 21 Gb/s (RTX 4090) | 1.0–1.8 TB/s per card | 24–32 GB per card; 128 GB announced | 3 | bandwidth from ordinary packages on a circuit board |
+| LPDDR | — | up to 1 TB/s for a pair of server CPUs | — | 4 | capacity and bandwidth per watt |
+| DDR | — | about 0.5 TB/s per CPU socket | hundreds of GB per socket | 5 | capacity per dollar, in replaceable modules |
 
 HBM is the expensive way to turn edge into bandwidth, and the number of
 stacks that fit along the edge caps both its bandwidth and its capacity.
 GDDR reaches 1 TB/s from memory chips in ordinary packages, which is how a
-consumer card affords it and why such a card stops at tens of gigabytes.
-LPDDR, the low-power memory of phones that has moved into servers, is cheap
-per gigabyte and per watt, which suits a part that must hold much and move
-little. SRAM on the die has no wires to count: its bandwidth is whatever the
-logic around it can absorb, and its capacity is whatever area is left.
+consumer card affords it. The two cards in our table carry 24 and 32 GB.
+The one GDDR part announced with more, Rubin CPX with 128 GB, states no
+bandwidth yet. LPDDR, the low-power memory of phones that has moved into
+servers, holds and moves bytes on fewer watts than DDR, which suits a part
+that must hold much and move little. SRAM on the die has no wires to count:
+its bandwidth is whatever the logic around it can absorb, and its capacity
+is whatever area is left.
 
 The HBM row can be checked with the rule of :numref:`subsec_hw-bytes`, that
 bandwidth is the number of wires times the rate per wire. In the generations
-up to HBM3e, a stack talks to the processor over 1,024 data wires. Dividing a
-chip's memory bandwidth by its number of stacks and by 1,024 therefore gives
-the rate of one wire. The H100 uses five stacks and the B200 eight.
+up to HBM3e, a stack talks to the processor over 1,024 data wires, and HBM4
+doubles that number. Dividing a chip's memory bandwidth by its number of
+stacks and by 1,024 therefore gives the rate of one wire. The H100 uses
+five stacks of HBM3 and the B200 eight of HBM3e.
 
 ```{.python .input #accelerator-design-hbm-stack}
 %%tab pytorch
@@ -209,13 +215,14 @@ for chip, n_stacks in stacks.items():
           f'{n_stacks} stacks x {stack_bits:,} pins = {rate:.1f} Gb/s per pin')
 ```
 
-A wire of the H100's memory carries 5.2 Gb/s and a wire of the B200's 7.8
-Gb/s. Compare the 21 Gb/s on each wire of the RTX 4090's GDDR: HBM does not
-win by fast wires. Its wires are a quarter as fast as those of a graphics
-card, and there are thirteen times as many of them, 5,120 against 384. From
-the H100 to the B200 the bandwidth grew 2.4 times, a factor of 1.6 from the
-number of stacks and 1.5 from the rate per wire. The first factor needed the
-edge of a second die. This is the shoreline argument in numbers.
+A wire of the H100's memory (a pin, in the output) carries 5.2 Gb/s and a
+wire of the B200's 7.8 Gb/s. Compare the 21 Gb/s on each wire of the RTX
+4090's GDDR: HBM does not win by fast wires. Its wires are a quarter as fast
+as those of a graphics card, and there are thirteen times as many of them,
+5,120 against 384. From the H100 to the B200 the bandwidth grew 2.4 times, a
+factor of 1.6 from the number of stacks and 1.5 from the rate per wire. The
+first factor needed the edge of a second die. This is the shoreline argument
+in numbers.
 
 ## Five Numbers and Three Ratios
 :label:`subsec_lm_hw_ratios`
@@ -239,22 +246,34 @@ the RTX 4090 and 295 on the H100.
 
 The *sweep time* $C / \beta$ is the time to read all of memory once.
 Gigabytes divided by terabytes per second are milliseconds: 24 GB at 1.008
-TB/s give 23.8 ms on the RTX 4090.
+TB/s give 23.8 ms on the RTX 4090. (A vendor's gigabyte is usually a binary
+one, which makes such a time a few percent short. No conclusion below
+depends on it.)
 
-The *network bytes per FLOP*, a link's bandwidth divided by $P$, say how
-much a chip can tell its neighbors about what it has computed. The NVLink of
-the H100 moves 450 GB/s in each direction against 989 TFLOP/s, one byte sent
-for every 2,200 FLOPs, while the chip reads a byte of its own memory for
-every 295. Memory is seven times nearer than the nearest neighbor.
+The *link bytes per FLOP*, a link's bandwidth divided by $P$, say how much a
+chip can tell its neighbors about what it has computed. There is one such
+ratio for each kind of link. Take the scale-up link of the H100. Its NVLink
+moves 450 GB/s in each direction against 989 TFLOP/s, one byte sent for
+every 2,200 FLOPs, while the chip reads a byte of its own memory for every
+295. An H100 reads seven bytes of its own memory in the time it sends one to
+a neighbor. The ratio returns when this chapter splits a model across chips.
 
-Two habits of datasheets need care when these ratios are computed. Vendors
+Three habits of datasheets need care when these ratios are computed. The
+first concerns $P$. Several vendors print a rate "with sparsity" that is
+twice the dense rate and assumes that half of the weights have been pruned
+to zero. Our table holds *dense* rates only, and mixing the two is the
+commonest error in reading a datasheet. The second concerns links. Vendors
 state a link as the sum of both directions, so the 900 GB/s printed for the
-H100 is 450 GB/s each way; our table stores what the vendor prints, and
-:numref:`tab_gpu_specs` counts one direction. And the memory bandwidth of a
-part with several dies is the sum over the dies, each of which reads its own
-stacks at that rate and not its neighbor's. `derive_ratios` adds the ratios
-to the table, together with the on-chip SRAM as a fraction of memory, which
-we used above.
+H100 is 450 GB/s each way. Our table stores what the vendor prints, while
+:numref:`tab_gpu_specs` counts one direction. The third concerns $\beta$.
+The memory bandwidth of a part with several dies is the sum over the dies:
+each die reads its own stacks at its share of that rate, and its neighbor's
+only through the link between the dies.
+
+`derive_ratios` adds the ratios to the table, together with the on-chip SRAM
+as a fraction of memory, which we used above. It divides the link figures as
+the vendor prints them, so for the H100 its scale-up ratio is twice the one
+we just computed by hand.
 
 ```{.python .input #accelerator-design-derive-ratios}
 %%tab pytorch
@@ -287,24 +306,26 @@ d2l.plot_chip_plane(ratios)
 ```
 
 Start with the main panel. Height says how much arithmetic a chip has for
-each byte it can read. Parts near the top, around 300 FLOP/byte, are built
-for work that does hundreds of FLOPs with every byte; the consumer cards sit
-at the bottom, at 117 and 164. Left means a short sweep. Training wants the
-top of the plane and a large marker, since each weight meets thousands of
-tokens and the optimizer's state must fit. Prefill wants the top and cares
-less about the marker. Decoding wants the left edge, for a reason that the
-next subsection derives. :numref:`sec_lm_workload_hardware` treats the three
-workloads in turn.
+each byte it can read. Parts near the top are built for work that does
+hundreds of FLOPs with every byte: the H100 sits at 295 FLOP/byte, the TPU
+v7 and the MI355X at 313. Lowest are the RTX 5090 at 117, the A100 with 80
+GB at 153 and the RTX 4090 at 164. Left means a short sweep. Training wants
+the top of the plane and a large marker, since each weight meets thousands
+of tokens and the optimizer's state must fit. Prefill wants the top and
+cares less about the marker. Decoding wants the left edge, for a reason that
+the next subsection derives.
 
-Now look at the scale of the horizontal axis. Every GPU, TPU and cloud ASIC
-lies between 15 and 39 ms, although their capacities differ by more than a
-factor of ten. Then look at the strip. Beside two HBM parts without a 16-bit
-figure it holds the two SRAM-only parts, which sweep their memory in two to
-three microseconds. On the strip's logarithmic axis they sit four orders of
-magnitude to the left of everything else, and no part with off-chip memory
-comes anywhere near them. One announced part is
-missing altogether: Rubin CPX, a GDDR part with 128 GB for long-context
-inference, states neither a bandwidth nor a 16-bit rate yet, so it has
+Now look at the scale of the horizontal axis. Every part with off-chip
+memory lies between 15 and 39 ms, although the capacities differ by more
+than a factor of ten. :numref:`subsec_hw-two-workloads` found sweep times
+near 20 ms for four GPUs. Across four vendors and six years of parts the
+sweep time stays within a factor of three. Then look at the strip. It holds
+two HBM parts whose vendors state no 16-bit rate, the MI455X and Trainium3,
+and beside them the two SRAM-only parts, which sweep their memory in two to
+three microseconds. On the strip's logarithmic axis these two sit four
+orders of magnitude to the left of everything else, and no part with
+off-chip memory comes anywhere near them. One part is missing altogether:
+Rubin CPX states neither a bandwidth nor a 16-bit rate yet, so it has
 neither coordinate.
 
 Nothing in this plot was measured. Where a chip sits is a fact about its
@@ -343,12 +364,20 @@ $$
 :eqlabel:`eq_lm_hw_sweep_floor`
 
 The model, the batch and the context length have all dropped out. A full
-card gives each user one token per sweep, whatever it is full of. Batching
-is how a card gets full, so it leads to the bound and not around it.
+card completes at most one step per sweep, whatever it is full of. In plain
+decoding a step yields one token for each sequence, so a full card gives
+each user at most one token per sweep. Batching is how a card gets full, so
+it leads to the bound and not around it.
 
 Take the A100 PCIe card with 40 GB at 1.555 TB/s. Its sweep takes
-$40 / 1.555 = 25.7$ ms, so no model that fills this card gives a user more
-than 39 tokens per second.
+$40 / 1.555 = 25.7$ ms, so no model that fills this card and decodes one
+token per step gives a user more than 39 tokens per second.
+
+The bound has a consequence that surprises at first. Compressing the weights
+does not lower the floor of a full card. Weights of half the size leave room
+for more sequences, the operator adds them, and the step reads $C$ bytes as
+before. Compression serves more users. It serves each of them faster only
+while memory is left empty.
 
 Can more cards help? Under *tensor parallelism*, $c$ chips each hold one
 slice of every weight matrix and work on the same token at once. Together
@@ -358,8 +387,11 @@ eight times the bandwidth and arrive at the same 26 ms. More chips serve more
 users or a larger model. Once they are full, they serve no user faster. The
 floor belongs to the design of the chip, and only three things lower it: a
 chip with a shorter sweep, memory that is left empty, or a model that does
-not read all of its weights for every token, such as the mixture of experts
-of exercise :exref:`ex_lm_hw_accel-moe-floor`.
+not read all of its weights in every step, such as the mixture of experts
+of exercise :exref:`ex_lm_hw_accel-moe-floor`. A fourth remedy leaves the
+floor where it is and gets more out of each step: a step that checks several
+drafted tokens at once can hand a user several tokens per sweep. This is the
+idea of speculative decoding (:numref:`sec_lm_speculative`).
 
 `sweep_floor` computes the bound for a table of chips. A server leaves
 headroom for activations and for the allocator, so the function fills only a
@@ -387,9 +419,9 @@ def sweep_floor(specs, cfg, L, mem_util=0.9):  #@save
 We run it for Qwen3-8B with 8,192 tokens of context on the fifteen chips
 that have off-chip memory and state a bandwidth. One such sequence has 1.2
 GB of cache, five times the memory of a Groq chip, so the SRAM-only parts
-need a different lens, which follows. With $\mu = 0.9$ the printed floor is
-about nine tenths of the sweep time: expect 23 ms for the A100 PCIe card
-where the full card gave 25.7.
+need a different calculation, which follows the table. With $\mu = 0.9$ the
+printed floor is about nine tenths of the sweep time: expect 23 ms for the
+A100 PCIe card where the full card gave 25.7.
 
 ```{.python .input #accelerator-design-sweep-floor}
 %%tab pytorch
@@ -401,17 +433,16 @@ d2l.show_table(floor.sort_values('floor_ms'), digits={'b_max': 0}, headers={
     'user_tps_max': 'tokens/s per user'})
 ```
 
-The floors run from 13.5 to 35 ms, which is 28 to 74 tokens per second for
-each user. The batch that fits runs from 4 sequences on the RTX 4090 to 308
-on the MI455X. The chips differ by a factor of almost eighty in how many
-users they serve and by less than three in how fast they serve each of them.
-The reason is a trend that :numref:`subsec_hw-shoreline` reported: from one
-GPU generation to the next, bandwidth has grown about as fast as capacity
-:cite:`Gholami.Yao.Kim.ea.2024`, so their quotient has stayed where it was.
-The two A100 rows make the point within one generation. They share a die.
-The 80 GB card has twice the memory and 1.3 times the bandwidth of the
-40 GB card, and its floor is half again as high: for each user, the larger
-card is the slower one.
+The chips differ by a factor of almost eighty in how many users they serve
+and by less than three in how fast they serve each of them. The batch that
+fits runs from 4 sequences on the RTX 4090 to 308 on the MI455X. The floors
+run from 13.5 to 35 ms, which is 28 to 74 tokens per second for each user.
+The reason is in the table itself. From the A100 of 2020 to the Rubin GPU of
+2026, designers added bandwidth roughly in step with capacity, so the
+quotient of the two stayed where it was. Where they did not, the floor
+moved. The two A100 rows share a die. The 80 GB card has twice the memory
+and 1.3 times the bandwidth of the 40 GB card, and its floor is half again
+as high: by this bound, the larger card is the slower one for each user.
 
 Forty tokens per second is faster than anyone reads. It is slow for a model
 that reasons for 10,000 tokens before it answers, whose user waits four
@@ -423,9 +454,9 @@ of a chip. Let a chip have $S_c$ bytes of SRAM, of which a fraction $\eta$
 can hold weights while the rest holds activations and buffers. A model of
 $W$ bytes then occupies $N_c = \lceil W / (\eta S_c) \rceil$ chips. A token
 passes through them in turn, and if it spends a time $t_\textrm{stage}$ in
-each, it costs $N_c\, t_\textrm{stage}$ chip-seconds, which
-:numref:`sec_lm_energy_cost` turns into dollars. We take $\eta = 0.8$. It is
-our assumption and not a vendor's figure, and the cell prints it.
+each, it costs $N_c\, t_\textrm{stage}$ chip-seconds, which a rental price
+turns into dollars. We take $\eta = 0.8$. It is our assumption and not a
+vendor's figure, and the cell prints it.
 
 ```{.python .input #accelerator-design-sram-chips-def}
 %%tab pytorch
@@ -435,8 +466,9 @@ def sram_chips_needed(model_bytes, sram_bytes, eta=0.8):  #@save
     return math.ceil(model_bytes / (eta * sram_bytes))
 ```
 
-We count chips for Qwen3-8B and for a dense 70B configuration, Qwen3's layer
-design scaled to 70.6 billion parameters.
+We count chips for Qwen3-8B and for a dense 70B configuration: layers of
+Qwen3's design with the dimensions of Llama 3 70B (80 layers of width
+8,192), 70.6 billion parameters in all.
 
 ```{.python .input #accelerator-design-sram-chips}
 %%tab pytorch
@@ -451,14 +483,15 @@ for chip in ('Groq LPU', 'Cerebras WSE-3'):
 ```
 
 Qwen3-8B occupies 90 chips of the Groq kind and the 70B configuration 767.
-The wafer holds the first on one chip and the second on five. So the
-microsecond sweep comes with a long parts list: 767 chips, and the links
-between them, for a model whose weights fit the memory of one B200. The
-design gives up capacity per chip, of which GPUs have most, to get
-bandwidth, of which they have least. That the industry takes it seriously is
-not in doubt. In December 2025 NVIDIA took a non-exclusive license to Groq's
-inference technology, and :citet:`He.Huang.Mu.ea.2025` show what it takes to
-lay out a language model on a wafer.
+The 90 exceed the 72 of the opening because only $\eta = 0.8$ of each chip
+holds weights. The wafer holds the first model on one chip and the second on
+five. So the microsecond sweep comes with a long parts list: 767 chips, and
+the links between them, for a model whose weights fit the memory of one
+B200. The design gives up capacity per chip, of which GPUs have most, to get
+bandwidth, of which they have least. GPU vendors have noticed. In December
+2025 NVIDIA took a non-exclusive license to Groq's inference technology.
+And :citet:`He.Huang.Mu.ea.2025` show what it takes to lay out a language
+model on a wafer.
 
 ## Measurements of One Chip
 :label:`subsec_lm_hw_measure`
@@ -476,17 +509,26 @@ enough to run in a notebook.
 
 A measurement is as good as its protocol, and ours is the same in every
 section of this chapter, so we state it once. A kernel is warmed up and then
-timed on the GPU at least five times; we keep the median and the median
-absolute deviation. Each sweep runs in three separate processes. The number
-we report is the median of the three medians, and the spread between the
-processes is the noise that a difference must exceed before we call it one.
+timed on the GPU at least five times, and we keep the median. Each series of
+measurements runs in three separate processes. The number we report is the
+median of the three medians, and the spread between the processes is the
+noise that a difference between two rows must exceed before we call it one.
 
 The tables and plots below show such a *recorded run* on the box. When you
-execute a cell, it measures a few points again on your GPU and prints the
-largest difference as a *live check*. That line tells you whether your card
-resembles ours, and we draw no conclusion from it. Finally, we do not fix
-the card's clock. The card chooses its own under each load, so every rate is
-recorded together with the clock and the power at which it was measured.
+execute a cell, it measures a few points again on your GPU and prints them
+in one line, the *live check*: on an RTX 4090 as the largest difference from
+the recorded run, on any other GPU as your values. We rest no claim about
+the hardware on that line, but it teaches caution. In this section it reads
+up to 8% on the very card of the recorded run, on another day, and another
+RTX 4090 in the box answers about 10% more slowly from its L2 cache at the
+same clocks. Cards of one model are not copies of each other, and a card is
+not a copy of itself from one day to the next. The spread between processes
+tells us which rows of one run differ. It does not promise the second digit
+to a reader who repeats the run.
+
+Finally, we do not fix the card's clock. The card chooses its own under each
+load, so every rate is recorded together with the clock and the power at
+which it was measured.
 
 First the object itself. `env_fingerprint` collects what identifies the card
 and its software. Every measured point is written to a log together with
@@ -501,19 +543,22 @@ d2l.show_env(env)
 Two lines matter later. The power limit of 450 W is a setting: it can be
 moved between 150 and 510 W. And the highest clock the card may choose, 3.12
 GHz, lies well above the 2.52 GHz at which :numref:`subsec_hw-gpu` computed
-the datasheet peaks; under the loads of this section the card runs between
-2.1 and 2.7 GHz. The host link reports the rate at which it idles, and
-nothing in this section crosses it.
+the datasheet peaks. Which clock the card does choose depends on the load,
+as we shall see. The PCIe line shows the link to the host idling at its
+slowest generation. Nothing in this section uses that link.
 
-### The Bandwidth Ladder
+### Memory Bandwidth
 
 We begin with memory. Two kernels stream an array of fp32 numbers: a read
 sums it, and a copy writes it to a second array. The copy moves every byte
 twice, once in and once out, and we count both. Quoted bandwidths differ by
 a factor of two when this is left unsaid. We vary the *working set*, the
 size of the array, from 256 KiB to 4 GiB, because :numref:`sec_perf_model`
-warned that operands small enough for the 72 MB L2 cache can exceed $\beta$.
-By how much is the question.
+warned that operands small enough for the L2 cache can exceed $\beta$. On
+this card the L2 cache has 72 MB (72 MiB, by the card's own report). By how
+much such operands exceed $\beta$ is the question. The curve of rate against
+working set has one step for each level of the memory hierarchy, and we call
+it the *bandwidth ladder*.
 
 Small working sets need one precaution. Launching a kernel takes a few
 microseconds, in which this card could have read megabytes, so a single pass
@@ -553,28 +598,36 @@ d2l.plot_ladder(ladder, specs,
 ```
 
 Above 1 GiB the read delivers 950 GB/s, 94% of the 1,008 GB/s on the
-datasheet, and the copy 920 GB/s with both directions counted. For
+datasheet, and the copy 920 GB/s with reads and writes both counted. For
 streaming, the datasheet is right to within a few percent.
 
 The left half of the plot is what the datasheet does not mention. For
-working sets between 4 and 36 MiB the read runs at 5,000 GB/s, five times
-the rate of DRAM: after the first pass the array lives in the L2 cache, and
-the wires to memory are idle. The cliff comes where the array stops fitting,
-between 64 and 128 MiB for the read. The copy falls one step earlier,
-because it needs its source and its destination in the cache together.
-Below a few MiB both curves drop again, where a pass does too little work to
-hide its fixed costs.
+working sets from 4 to 64 MiB the read runs at 5,000 GB/s, five times the
+rate of DRAM: after the first pass the array lives in the L2 cache, and the
+wires to memory are idle. (The printed line averages over 4 to 36 MiB, the
+sizes that fit into half of the cache.) The cliff comes where the array
+stops fitting, between 64 and 128 MiB for the read. The copy falls one step
+earlier, because it needs its source and its destination in the cache
+together.
+
+Below 4 MiB both curves fall again, for different reasons. Every copy is a
+kernel of its own with a fixed cost, which a small copy cannot hide. The
+read pays for its launch once, but to keep all SMs busy on a small array our
+kernel gives each of them a smaller block, and fewer loads are then underway
+at any moment. When we measure latency below, we shall see that the loads
+underway are what bandwidth is made of. The left end of the read curve says
+more about our kernel than about the cache.
 
 A kernel that keeps its working set below a few tens of MiB sees a card with
-five times the bandwidth of its datasheet. Remember this number;
-:numref:`sec_lm_kernels` is built on it.
+five times the bandwidth of its datasheet. Remember this number. The next
+section is built on it.
 
-The last line of the output says that the same sweep has not been run on an
-A100 (C-T2 is our name for that planned run). We return to it at the end of
-the section.
+The last line of the output says that the same measurements have not yet
+been run on an A100; C-T2 is the code of that planned run. We return to it
+at the end of the section.
 <!-- campaign: lm-hw-a100-microbench-v1 -->
 
-### The Format Ladder
+### Arithmetic Rate by Number Format
 
 Now the arithmetic. One product of two matrices of 8,192 rows and columns is
 about a trillion FLOPs and lies far above the ridge point, so its speed is
@@ -587,13 +640,14 @@ clock: 82.6 TFLOP/s for fp32 and tf32, 165 for the 16-bit formats and 330
 for fp8. It called the last figure nominal, because nothing in that chapter
 exercised it. Here we exercise it.
 
-fp8 needs one extra step. The largest value of its E4M3 format is 448, so
-each matrix is divided by a scale that puts its largest entry near 448
-before it is rounded, and the product is multiplied by both scales
-afterwards. We take the quantizer from :numref:`sec_lm_low_precision` and
-let `torch._scaled_mm` apply the scales. Tensor cores for fp8 exist on this
-card's generation and on later ones. On an older GPU `hw_matmul_op` raises
-an error, and the ladder records the format as unsupported.
+fp8 needs one extra step. Its E4M3 format has a sign, 4 exponent bits and 3
+mantissa bits, and its largest value is 448. Each matrix is therefore
+divided by a scale that puts its largest entry near 448 before it is
+rounded, and the product is multiplied by both scales afterwards. We take
+the quantizer from :numref:`sec_lm_low_precision` and let `torch._scaled_mm`
+apply the scales. Tensor cores for fp8 exist on this card's generation and
+on later ones. On an older GPU `hw_matmul_op` refuses the format, and
+`hw_dtype_ladder` skips it and records why.
 
 ```{.python .input #accelerator-design-matmul-bench}
 %%tab pytorch
@@ -639,40 +693,47 @@ dtypes = d2l.hw_dtype_ladder(n=8192,
 bf16 reaches 160 TFLOP/s, 97% of the datasheet, and fp8 reaches 330, 99% of
 its figure and twice the bf16 rate. The nominal fp8 number is real. Together
 with the read at 94%, these are the results of the section that matter: on
-one large operation, this card delivers its datasheet to within a few
-percent. The spread column says how far to trust a row. The three processes
-agree within 1.4% at worst, so a difference of several percent between two
-rows is not noise.
+one large operation, this card delivers its datasheet, give or take a few
+percent. The spread column says how far to trust a row within this run. The
+three processes agree within 1.4% at worst, so a difference of several
+percent between two rows is not noise.
 
 Two rows look wrong, tf32 above its datasheet at 106% and fp32 far below at
-55%, and the clock column explains the direction of both. A datasheet peak
-is a rate at one clock, here 2.52 GHz. The card ran tf32 at 2.73 GHz. It ran
-fp32 at 2.07 GHz, with the board at its power limit: the table reads 464 W
-against a limit of 450 W. The detail can be forgotten, the habit cannot. A
-rate without its clock and its power is half a measurement.
+55%. The clock column explains the first and less than half of the second. A
+datasheet peak is a rate at one clock, here 2.52 GHz. The card ran tf32 at
+2.73 GHz, a clock at which the datasheet's peak scales to 108%, and it
+reached 106%. It ran fp32 at 2.07 GHz, where the peak scales to 82%, and it
+reached 55%. The low clock is the power budget at work. In this row the
+board drew 464 W, more than in any other and a little above its limit of
+450 W, and a card at its limit lowers its clock. A third of what the clock
+allows is still missing. The table does not say where it goes, and an
+exercise takes up the question. The details can be forgotten. The habit
+cannot: a rate without its clock and its power is half a measurement.
 
 The third oddity is only half explained. bf16 and fp16 share one datasheet
-peak, yet fp16 is 8 points behind, at 150 against 160 TFLOP/s. The library
-chooses a different kernel for fp16 than for bf16 at this size, and the card
-runs it at a lower clock, 2.49 against 2.58 GHz. Together these account for
-about five of the eight points. We have not measured where the rest goes.
+peak, yet fp16 is 8 points behind, at 150 against 160 TFLOP/s. A profile
+shows that the library chooses a different kernel for fp16 than for bf16 at
+this size. In a separate run that alternated the two formats, this kernel
+did a little less work per clock cycle and drew more power at the same
+clock, and with the clock left free the card held a lower clock for fp16.
+Our table shows the same gap, 2.49 against 2.58 GHz, although one pair of
+clock readings would not prove it. Together these effects account for about
+five of the eight points. We have not measured where the rest goes.
 
-One format is missing from the ladder. Blackwell cards have tensor cores for
+One format is missing from the table. Blackwell cards have tensor cores for
 4-bit formats. This card has none, and :numref:`sec_lm_low_precision`
 simulates those formats on it. The next cell times a native 4-bit product
-where the hardware exists and says so where it does not. On the box it
-prints two lines and measures nothing; `sm_89` in its output is the
-architecture name of this card, and `sm_100` and `sm_120` are those of the
-Blackwell data-center and consumer cards. We could not run the native branch
-ourselves. It is tested only with the hardware detection replaced by a
-stand-in.
+where the hardware exists, on a branch that we have not been able to run on
+such a card ourselves. On the box it measures nothing and prints two lines
+that say so (`sm_89` is the architecture name of this card, `sm_100` and
+`sm_120` are those of Blackwell cards).
 
 ```{.python .input #accelerator-design-the-format-ladder-1}
 %%tab pytorch
 fp4 = d2l.hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'))
 ```
 
-### Shared Memory and Latency
+### On-Chip Memory and Latency
 
 Two levels of the hierarchy remain, and both are on the chip. The first is
 the memory closest to the arithmetic. On this card the L1 cache and the
@@ -698,23 +759,21 @@ d2l.plot_latency(lat)
 ```
 
 L1 delivers 36 TB/s, 86% of the bound and nearly forty times the rate of
-DRAM. The latency curve has three steps, at the sizes the vendor gives for
-the two caches: 17 ns per load while the chain fits the 128 KB of one SM, 98
-ns while it fits the L2 cache, and 220 ns from DRAM.
+DRAM. The latency curve has three levels, with steps near the sizes of the
+two caches: 17 ns per load while the chain fits in the L1 cache of one SM,
+98 ns while it fits the L2 cache, and 220 ns from DRAM.
 
-Put the two ladders side by side. L2 answers only about twice as fast as
-DRAM and delivers five times the bytes. And one thread that waits for each
+Put bandwidth and latency side by side. L2 answers only about twice as fast
+as DRAM and delivers five times the bytes. And one thread that waits for each
 load before it issues the next receives four bytes every 220 ns from DRAM,
 which is 18 megabytes per second, on a card that streams 950 gigabytes per
 second. The factor of fifty thousand between the two rates is the loads that
 a streaming kernel keeps in flight: 950 GB/s times 220 ns is about 210 KB
 underway at any moment, the quantity that :numref:`subsec_hw-gpu` estimated
-with Little's law. On a GPU, bandwidth is a property of the card, and
-latency is what a program suffers when it cannot issue its loads in advance.
-
-One warning for readers who repeat this on their own machine: cards of one
-model are not copies of each other. Another RTX 4090 in the box answers
-about 10% more slowly from L2 at the same clocks.
+with Little's law. It is also the likely reason for the left end of the
+read curve: a kernel with few loads underway is bound by latency and not by
+bandwidth. On a GPU, bandwidth is a property of the card, and latency is
+what a program suffers when it cannot issue its loads in advance.
 
 ### Datasheet and Measurement
 
@@ -727,25 +786,22 @@ d2l.datasheet_vs_measured(specs.loc['RTX 4090'], ladder, dtypes, smem, fp4)
 
 The L2 row has no reference because no vendor publishes one, and the
 reference of the L1 row is the bound we computed, as the footnote of the
-table says. What remains is the comparison that this section set out to
-make. The datasheet is the design, and the measurement is the calibration.
-Where the datasheet has a number and the operation is one large stream or
-one large product in a format that language models use, the two agree within
-6% on this card: 94% for the read, 97% for bf16 and 99% for fp8. The caches,
-which the datasheet leaves out, are worth a factor of five and a factor of
-forty in bandwidth.
+table says. The datasheet is the design, and the measurement is the
+calibration. Where the datasheet has a number, the calibration of this card
+came out within a few percent for the stream and for bf16 and fp8, the
+formats this part trains and serves in. Where the datasheet is silent, the
+measurement found the most: the caches are worth a factor of five and a
+factor of forty in bandwidth.
 
 ### The Same Measurements on an A100
 :label:`subsec_lm_hw_a100_twin`
 
 The larger experiments of this part are designed for a data-center chip, the
-A100 PCIe card with 40 GB, and its row has appeared in every table of this
-section. It differs from the RTX 4090 in each budget: HBM in place of GDDR,
-at 1,555 GB/s; 108 SMs; an L2 cache of 40 MB; a limit of 250 W; and no
+A100 PCIe card with 40 GB, whose row has appeared in the plane and in the
+floor table. It differs from the RTX 4090 in each budget: HBM in place of
+GDDR, at 1,555 GB/s; 108 SMs; an L2 cache of 40 MB; a limit of 250 W; and no
 tensor cores for fp8. We have not yet run this section's measurements on it.
-The cell below is ready for them. Today it prints the datasheet column. Once
-the log of the run exists, the same call prints the measured column beside
-it, and the ladder plot gains the A100's two curves.
+Until we have, the cell below prints the datasheet column alone.
 <!-- campaign: lm-hw-a100-microbench-v1 -->
 
 ```{.python .input #accelerator-design-a100-twin}
@@ -756,14 +812,17 @@ d2l.datasheet_vs_measured(specs.loc['A100 PCIe 40 GB'],
 
 Here is what we predict, stated so that the run can prove us wrong. The
 streaming read reaches at least 85% of the datasheet, about 1,320 GB/s or
-more; the RTX 4090 reached 94% of its own figure. Working sets well below 40
-MB are read at a multiple of that rate, and the cliff sits near 40 MB where
-the RTX 4090 has it near 72. The format ladder has no fp8 row and records
-that the card has no fp8 tensor cores. One run of this section's
-microbenchmarks on one A100 PCIe card with 40 GB settles all three. A read
-below 85% would send us to the card's clock and to other processes on the
-card before we believed it. Until the run exists, no number of the RTX 4090
-stands in for one of the A100.
+more; the RTX 4090 reached 94% of its own figure. Small working sets are
+read at a multiple of that rate, and the plateau ends earlier than on the
+RTX 4090, whose read held it up to 64 MiB. Where it ends we predict only
+loosely. The A100's L2 cache is divided into two partitions, each serving
+the SMs wired to it. If both partitions come to hold the whole array, the
+plateau ends near 20 MB, and if each holds its half, near 40. The format
+table has no fp8 row and records that the card has no fp8 tensor cores. One
+run of this section's microbenchmarks on one A100 PCIe card with 40 GB
+settles all three. A read below 85% would send us to the card's clock and to
+other processes on the card before we believed it. Until the run exists, no
+number of the RTX 4090 stands in for one of the A100.
 <!-- campaign: lm-hw-a100-microbench-v1 -->
 
 Whatever the A100 returns, both tables describe the kindest case there is:
@@ -779,16 +838,16 @@ A chip is a budget of die area, power and package edge, and its datasheet
 records how the budget was spent: area on arithmetic and on-chip SRAM, edge
 on memory stacks and link lanes. Three ratios of datasheet numbers place a
 part before any program runs on it: the ridge point $P / \beta$, the sweep
-time $C / \beta$ and the network bytes per FLOP. The sweep time is a floor
-on the time per decoded token of any model that fills the chip, at every
-batch size and on any number of chips in tensor parallelism. Across fifteen
+time $C / \beta$ and the link bytes per FLOP. The sweep time is a floor on
+the time of one decode step of any model that fills the chip, at every batch
+size and on any number of chips in tensor parallelism. Across fifteen
 chips with off-chip memory this floor stays between 13.5 and 35 ms at 90% of
 memory, whereas SRAM-only chips sweep in microseconds and need tens to
 hundreds of chips for one model. On one large operation an RTX 4090 delivers
-94% of its datasheet bandwidth and 97 to 99% of its bf16 and fp8 peaks, and
-its L2 cache serves working sets of a few tens of MiB at five times the rate
-of DRAM. The same measurements on an A100 are a prediction that one run will
-settle.
+its datasheet to within a few percent: 94% of the bandwidth and 97 to 99% of
+the bf16 and fp8 peaks in our recorded run. Its L2 cache serves working sets
+of a few tens of MiB at five times the rate of DRAM. The same measurements
+on an A100 are a prediction that one run will settle.
 
 ## Exercises
 
@@ -820,13 +879,15 @@ settle.
 
 1. **The floor by hand.** Use $W = 16.4$ GB and $k_\textrm{KV} = 144$ KiB
    for Qwen3-8B.
-    1. Reproduce the A100 PCIe row of the floor table: $b_\textrm{max}$, the
-       floor and the token rate per user at $L = 8{,}192$ and $\mu = 0.9$.
-    1. The RTX 4090 row prints 21.0 ms although $0.9 \cdot 23.8 = 21.4$ ms.
-       Where do the missing 0.4 ms come from, and for which chips of the
-       table is this gap largest?
+    1. Find $b_\textrm{max}$ of the RTX 4090 at $L = 8{,}192$ and
+       $\mu = 0.9$. Its row prints a floor of 21.0 ms although
+       $0.9 \cdot 23.8 = 21.4$ ms. Where do the missing 0.4 ms come from,
+       and for which chips of the table is this gap largest?
     1. What is the longest context of a single sequence that an RTX 4090
        holds at $\mu = 0.9$, and what is its step-time bound there?
+    1. Quantize the weights to 4 bits. Does the floor of a full RTX 4090
+       change? What does change, and what does a user gain who has the card
+       to herself?
    :exlabel:`ex_lm_hw_accel-floor-by-hand`
 
 1. [code] **The half-peak working set.** :numref:`subsec_hw-bytes` modeled a
@@ -843,21 +904,28 @@ settle.
 
 1. [code] **Both directions.** The column `scaleup_gbs` of
    `d2l.chip_specs()` stores the link bandwidth as the vendor prints it.
-    1. Read `scaleup_note` and the source pages of the H100 and B200 rows,
-       and check against :numref:`tab_gpu_specs` that their figures are sums
-       over both directions.
-    1. Decide the same for every other row, add a column with the bandwidth
-       per direction, and recompute the scale-up bytes per FLOP.
-    1. Rank the chips by this ratio. Which chip can tell its neighbors most
-       per FLOP, and which datasheets left you unable to decide?
+    1. Check against :numref:`tab_gpu_specs` that the figures of the H100
+       and B200 rows are sums over both directions, and compute the link
+       bytes per FLOP of both chips for one direction.
+    1. Under tensor parallelism the chips add their partial results at least
+       once in every layer. For each sequence in a decode step, a chip then
+       sends a vector of the model's width, 4,096 numbers in bf16 for
+       Qwen3-8B. Estimate the bytes that one chip sends in one step for one
+       sequence, and compare them with the bytes it reads from memory. Is
+       such a step limited by the bandwidth of the link? What else about a
+       link could limit it?
+    1. For which rows of the table can you not decide from the source page
+       whether the figure is a sum over both directions?
    :exlabel:`ex_lm_hw_accel-directions`
 
 1. **Rates at the datasheet's clock.** The format table prints the SM clock
    at which each product ran, and the datasheet peaks assume 2.52 GHz.
-    1. Scale every datasheet peak to the clock of its row and recompute the
-       fractions. Which formats are now within 6% of their peak?
-    1. About a third of the fp32 peak is still missing. Propose a
-       measurement that tells a kernel that leaves arithmetic units idle
+    1. The text scaled the datasheet peaks of tf32 and fp32 to the clocks
+       of their rows. Do the same for bf16, fp16 and fp8 and recompute the
+       fractions. Which gaps shrink and which grow, and what happens to the
+       gap between bf16 and fp16?
+    1. For fp32, a third of what the clock allows is still missing. Propose
+       a measurement that tells a kernel that leaves arithmetic units idle
        from one that waits for memory.
     1. Why is it wrong to scale the measured rates to 2.52 GHz and quote
        those instead?
@@ -870,8 +938,7 @@ settle.
     1. Predict the working set at which a copy leaves the L2 cache of your
        GPU (the `notes` column of the chip table gives the cache sizes of
        the chips it covers), and check the prediction with
-       `d2l.hw_copy_bench` at a few sizes on each side. Why is it half of
-       the read's?
+       `d2l.hw_copy_bench` at a few sizes on each side.
     1. If your driver lets you read performance counters (ours needs
        administrator rights), run one read pass under Nsight Compute at a
        working set on each side of the edge, and compare the L2 hit rates it
@@ -908,7 +975,8 @@ once, so a token takes at least $W / \beta$.
 
 ::: {.d2l-note}
 Nearly 5 times the FLOP/s gives less than twice the decoding rate: the rate
-follows the bandwidth column. The SRAM chip is fastest, on at least 72 chips.
+follows the bandwidth column. The SRAM chip is fastest, on at least 72 chips
+of 3 µs each.
 :::
 :::
 
@@ -931,23 +999,23 @@ Each datasheet number records how a designer spent one of three budgets.
 ::: {.slide title="Kinds of Memory an Accelerator Can Use"}
 [What goes on the edge]{.kicker}
 
-None is best. Each is the cheapest way to get one thing, and cost per GB
-falls from the top row to the bottom.
+None is best at everything. Each is best at one thing, and cost per GB falls
+from the top row to the bottom.
 
-| memory | bandwidth | capacity | the cheapest way to get |
+| memory | bandwidth | capacity | best at |
 |---|---|---|---|
 | SRAM on the die | 80 TB/s per chip | 0.23 GB per chip | bandwidth without an edge |
-| HBM | 1.6–8 TB/s per chip | 40–288 GB | bandwidth per mm of edge |
+| HBM | 1.6–23 TB/s per chip | 40–432 GB | bandwidth per mm of edge |
 | GDDR | 1.0–1.8 TB/s per card | 24–32 GB | bandwidth from ordinary packages |
-| LPDDR | up to 1 TB/s for two CPUs | — | capacity per dollar and per watt |
-| DDR | about 0.5 TB/s per socket | hundreds of GB | capacity in replaceable modules |
+| LPDDR | up to 1 TB/s for two CPUs | — | capacity and bandwidth per watt |
+| DDR | about 0.5 TB/s per socket | hundreds of GB | capacity per dollar, replaceable |
 :::
 
 ::: {.slide title="HBM Wins by Wire Count, Not by Wire Speed"}
 [Bandwidth = wires × rate per wire]{.kicker}
 
-An HBM stack has 1,024 data wires. Bandwidth over stacks over 1,024 is the
-rate of one wire.
+Up to HBM3e a stack has 1,024 data wires (HBM4: 2,048). Bandwidth over
+stacks over 1,024 is the rate of one wire, which the output calls a pin.
 
 @accelerator-design-hbm-stack
 
@@ -968,9 +1036,10 @@ scale-up and scale-out link bandwidths. Their ratios say what a design favors.
 |---|---|---|---|
 | ridge point $R = P / \beta$ | FLOPs available per byte read | 164 FLOP/byte | 295 FLOP/byte |
 | sweep time $C / \beta$ | time to read all of memory once | 23.8 ms | 23.9 ms |
-| network bytes per FLOP | what a chip can tell its neighbors | at best 1 byte per 5,200 FLOPs | 1 byte per 2,200 FLOPs |
+| link bytes per FLOP | what a chip can tell its neighbors | PCIe, 32 GB/s each way: 1 byte per 5,200 FLOPs | NVLink, 450 GB/s each way: 1 byte per 2,200 FLOPs |
 
-- On an H100, memory is seven times nearer than the nearest neighbor.
+- An H100 reads seven bytes of its own memory in the time it sends one to a
+  neighbor.
 - GB over TB/s is milliseconds.
 :::
 
@@ -983,11 +1052,13 @@ scale-up and scale-out link bandwidths. Their ratios say what a design favors.
 - **Both directions.** A link is stated as the sum of both directions: the
   900 GB/s of the H100's NVLink is 450 GB/s each way.
 - **Several dies.** Memory bandwidth is the sum over the dies. Each die reads
-  its own stacks at that rate, not its neighbor's.
+  its own stacks at its share, and its neighbor's only through the link
+  between the dies.
 
 ::: {.d2l-note .warn}
-Mixing dense and sparse figures is the commonest error. Where a vendor states
-nothing, leave the cell empty: the Groq LPU has no FLOP/s figure.
+Mixing dense and sparse figures is the commonest error. Where a page states
+nothing, leave the cell empty: the page we cite for the Groq LPU has no
+FLOP/s figure.
 :::
 :::
 
@@ -999,8 +1070,8 @@ nothing, leave the cell empty: the Groq LPU has no FLOP/s figure.
 - **Up:** more FLOPs per byte read, for training and prefill.
 - **Left:** a shorter sweep, for decoding.
 - **Marker area:** memory capacity.
-- GPUs, TPUs and ASICs: 15 to 39 ms. SRAM-only parts: 2 to 3 µs, in the
-  strip below.
+- Every part with off-chip memory: 15 to 39 ms. SRAM-only parts: 2 to 3 µs,
+  in the strip below.
 
 ::: {.d2l-note}
 Nothing here was measured. The position of a chip is a fact about its
@@ -1014,7 +1085,7 @@ datasheet.
 :::
 :::
 
-::: {.slide title="A Full Card Decodes One Token per Sweep"}
+::: {.slide title="A Full Card Completes One Step per Sweep"}
 [The sweep-time floor]{.kicker}
 
 One step for $b$ sequences of $L$ tokens reads the weights once and every
@@ -1029,7 +1100,8 @@ $$t_\textrm{step} \;\ge\; \frac{C}{\beta}$$
 
 ::: {.d2l-note .rule}
 Model, batch and context drop out. A100 PCIe 40 GB: 40 GB at 1.555 TB/s is
-25.7 ms, at most 39 tokens per second per user.
+25.7 ms per step, at most 39 tokens per second per user at one token per
+step.
 :::
 :::
 
@@ -1039,27 +1111,30 @@ Model, batch and context drop out. A100 PCIe 40 GB: 40 GB at 1.555 TB/s is
 - $c$ chips hold slices of every weight matrix: $cC$ bytes, read at $c\beta$.
 - $cC / (c\beta) = C / \beta$: eight A100s sweep eight times the memory at
   eight times the bandwidth and arrive at the same 26 ms.
-- More chips serve more users or a larger model. They serve no user faster.
+- More chips serve more users or a larger model, and smaller weights leave
+  room for more sequences. Neither serves a user faster: a full card reads
+  $C$ bytes per step.
 
-| what lowers the floor | example |
-|---|---|
-| a chip with a shorter sweep | SRAM on the die |
-| memory left empty | Qwen3-8B alone on an H100: at least 4.9 ms |
-| a model that skips weights | a mixture of experts |
+| remedy | example | effect |
+|---|---|---|
+| a chip with a shorter sweep | SRAM on the die | lower floor |
+| memory left empty | Qwen3-8B alone on an H100: at least 4.9 ms | lower floor |
+| a model that skips weights | a mixture of experts | lower floor |
+| several tokens per step | speculative decoding | same floor, more tokens per sweep |
 :::
 
 ::: {.slide title="The Floor across Chips: Qwen3-8B, 8,192 Tokens"}
 [Fifteen chips at 90% of memory]{.kicker}
 
 The batch that fits runs from 4 to 308 sequences, a factor of almost 80. The
-time per token differs by less than 3: bandwidth grew about as fast as
-capacity.
+time per step differs by less than 3: from 2020 to 2026, bandwidth grew
+about as fast as capacity.
 
 | chip | sweep (ms) | $b_\textrm{max}$ | floor (ms) | tokens/s per user |
 |---|---|---|---|---|
 | R200 (Rubin) | 15.0 | 201 | 13.5 | 74.1 |
 | RTX 5090 | 17.9 | 10 | 15.9 | 63.0 |
-| B200 | 22.5 | 120 | 20.2 | 49.6 |
+| MI455X | 18.5 | 308 | 16.7 | 60.0 |
 | RTX 4090 | 23.8 | 4 | 21.0 | 47.5 |
 | H100 SXM | 23.9 | 46 | 21.5 | 46.6 |
 | A100 PCIe 40 GB | 25.7 | 16 | 23.0 | 43.5 |
@@ -1085,20 +1160,21 @@ weights fit the memory of one B200.
 
 - Warm up, time on the GPU, keep the median. Three processes: report the
   median of medians; their spread is the noise a difference must exceed.
-- Tables show a recorded run; each cell adds a live check on your GPU.
+- Tables show a recorded run; each cell adds a live check on your GPU. Here
+  it reads up to 8%, and another RTX 4090 answers 10% more slowly from L2.
 - The clock is not fixed: record clock and power with every rate.
 
 @!accelerator-design-fingerprint
 :::
 
-::: {.slide title="The Bandwidth Ladder: DRAM at 94%, L2 at Five Times"}
+::: {.slide title="Memory Bandwidth: DRAM at 94%, L2 at Five Times"}
 [Memory]{.kicker}
 
 ::: {.cols .vc}
 ::: {.col}
 - **DRAM read**, 1 to 4 GiB: 950 GB/s, 94% of the 1,008 GB/s datasheet.
 - **Copy:** 920 GB/s, read and write both counted.
-- **L2**, 4 to 36 MiB: 5,000 GB/s, five times DRAM.
+- **L2**, 4 to 64 MiB: 5,000 GB/s, five times DRAM.
 - The copy leaves L2 one step early: source and destination must both fit.
 :::
 
@@ -1108,7 +1184,7 @@ weights fit the memory of one B200.
 :::
 :::
 
-::: {.slide title="The Format Ladder: bf16 at 97%, fp8 at 99%"}
+::: {.slide title="Arithmetic by Format: bf16 at 97%, fp8 at 99%"}
 [Arithmetic]{.kicker}
 
 One product of two 8,192 by 8,192 matrices in each format, with the clock and
@@ -1118,7 +1194,8 @@ power at which it ran.
 
 ::: {.d2l-note}
 fp8 runs at twice the bf16 rate. On one large product, this card delivers
-its datasheet to within a few percent.
+its datasheet, give or take a few percent. There is no 4-bit row: this card
+has no 4-bit tensor cores, and Blackwell cards do.
 :::
 :::
 
@@ -1130,10 +1207,10 @@ clock by the load.
 
 | format | of datasheet | clock and power | reading |
 |---|---|---|---|
-| tf32 | 106% | 2.73 GHz | above the datasheet's clock |
-| fp32 | 55% | 2.07 GHz, 464 W | board at its 450 W limit |
-| fp16 | 89%, bf16 97% | 2.49 against 2.58 GHz | another library kernel at a lower clock: 5 of 8 points; the rest not measured |
-| 4-bit | not measured | — | no tensor cores on this card; native on Blackwell |
+| tf32 | 106% | 2.73 GHz | the peak scales to 108% at this clock |
+| fp32 | 55% | 2.07 GHz, 464 W | at the 450 W limit; the clock allows 82%, the rest is open |
+| bf16 | 97% | 2.58 GHz | the reference for fp16 |
+| fp16 | 89% | 2.49 GHz | another library kernel at a lower clock: 5 of the 8 points; the rest not measured |
 :::
 
 ::: {.slide title="L1 Loads and the Latency of Each Level"}
@@ -1167,7 +1244,7 @@ caches that the datasheet omits are worth 5 and about 40 times the DRAM rate.
 :::
 :::
 
-::: {.slide title="Pending: the Same Ladder on an A100 PCIe 40 GB"}
+::: {.slide title="Pending: the Same Measurements on an A100"}
 [A prediction to check]{.kicker}
 
 Not run yet. One run of these microbenchmarks on one A100 PCIe 40 GB settles
@@ -1176,7 +1253,7 @@ every row, and no RTX 4090 number stands in for an A100's.
 | quantity | datasheet | prediction |
 |---|---|---|
 | streaming read | 1,555 GB/s | at least 85% of it: 1,320 GB/s or more |
-| reads from L2 | 40 MB of L2 | a multiple of the DRAM rate; the cliff near 40 MB |
+| reads from L2 | 40 MB of L2 in two partitions | a multiple of the DRAM rate; the plateau ends between 20 and 40 MB |
 | bf16, tf32, fp32 | 312, 156, 19.5 TFLOP/s | the run measures the fractions |
 | fp8 | no tensor cores | no row |
 :::
@@ -1192,8 +1269,9 @@ every row, and no RTX 4090 number stands in for an A100's.
 
 ::: {.fragment .fade-up}
 ::: {.d2l-note}
-**Answers.** (1) $80 / 2.039 = 39.2$ ms, so 25.5 tokens per second, on one
-card or on eight. (2) $16.4 / (0.8 \cdot 0.23) = 89.1$, so 90 chips.
+**Answers.** (1) $80 / 2.039 = 39.2$ ms per step, so 25.5 tokens per second
+at one token per step, on one card or on eight.
+(2) $16.4 / (0.8 \cdot 0.23) = 89.1$, so 90 chips.
 (3) About 210 KB.
 :::
 :::
@@ -1205,8 +1283,8 @@ card or on eight. (2) $16.4 / (0.8 \cdot 0.23) = 89.1$, so 90 chips.
 | question | answer | numbers |
 |---|---|---|
 | What is a chip? | a budget of area, power and edge | 858 mm² per reticle; 1,024 wires per HBM stack |
-| Where does a part sit? | ridge $P / \beta$, sweep $C / \beta$, network bytes per FLOP | 117–313 FLOP/byte; 15–39 ms |
-| How fast does a full chip decode? | one token per sweep, at any batch, on any number of chips | 28–74 tokens/s per user |
+| Where does a part sit? | ridge $P / \beta$, sweep $C / \beta$, link bytes per FLOP | 117–313 FLOP/byte; 15–39 ms |
+| How fast does a full chip decode? | one step per sweep, at any batch, on any number of chips | 28–74 tokens/s per user at one token per step |
 | What do SRAM-only chips change? | microsecond sweeps, many chips | 90 and 767 chips |
 | Does a card deliver its datasheet? | on one large operation, yes | 94% read, 97% bf16, 99% fp8 |
 | What does the datasheet omit? | the caches | L2 5 times, L1 about 40 times DRAM |

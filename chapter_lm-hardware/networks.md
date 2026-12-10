@@ -1024,7 +1024,7 @@ $\alpha$ and $\beta$ for each rail. Today the cell prints one status line
 d2l.show_fits(d2l.fit_perftest(d2l.hw_campaign_log('cluster-nccl')))
 ```
 
-We commit to two predictions before the run, and to what would refute each.
+What do we expect of the run? Two things, and each of them can be refuted.
 The bandwidth of a rail lies within 20% of the rate of its port, so at least
 20 GB/s on a port of 200 Gb/s. A bandwidth well below that would send us
 first to the configuration of the NICs and to the neighbours on the

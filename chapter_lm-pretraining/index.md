@@ -39,9 +39,9 @@ log column by column, and raises the learning rate until training fails,
 since a well-tuned run offers no failure to study. The second movement
 changes the run. Can its arithmetic drop to eight or four bits
 (:numref:`sec_lm_low_precision`)? What does a finished model lose of what
-it knew when it is continued on a new kind of text
-(:numref:`sec_lm_continued_pretraining`)? Does a model that was made to
-accept a window four times as long also use it
+it knew when it is continued on a new kind of text, and what can be done
+about it (:numref:`sec_lm_continued_pretraining`)? Does a model that was
+made to accept a window four times as long also use it
 (:numref:`sec_lm_long_context`)? The third steps back to the two numbers
 that all of this took for granted, the size of the model and the number of
 its training tokens. How should they be chosen once the tokens that the
@@ -63,10 +63,11 @@ model for inference for :numref:`chap_lm_compression`.
 The machine has four GPUs of 24 GB. The longest job, the reference run,
 held all four for an evening, and most of the others took minutes to hours
 on one. Each was run once, and its logs, checkpoints and evaluations are
-published with the book: nobody should need four GPUs to read a chapter, timings must come
-from a GPU that does nothing else, and later sections must start from the
-same weights. A notebook downloads the results, refuses them if their
-configuration differs from the call on its page, and repeats what is cheap.
+published with the book: nobody should need four GPUs to read a chapter,
+timings must come from a GPU that does nothing else, and later sections
+must start from the same weights. A notebook downloads the results,
+refuses them if their configuration differs from the call on its page, and
+repeats what is cheap.
 Many of its checks are equalities that run on a CPU in seconds, and the
 rest fits on one GPU with 24 GB.
 
@@ -100,7 +101,7 @@ further reading.
 - Andrej Karpathy's [build-nanogpt](https://github.com/karpathy/build-nanogpt) starts from an empty file and arrives, one commit and one stretch of video at a time, at a reproduction of the 124M-parameter GPT-2, with gradient accumulation, several GPUs and evaluation during training. Watch it beside :numref:`sec_lm_reference_model`. His [nanochat](https://github.com/karpathy/nanochat) carries the same style through a whole small pipeline, from the tokenizer to a model that one can talk to.
 - [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt) keeps the record of a public contest: who trains a small language model to a fixed validation loss in the shortest time. Its history shows which changes to a recipe shorten a run, the Muon optimizer of :numref:`sec_muon` among them, and it is the place to look before the last exercise of :numref:`sec_lm_reference_model`.
 - The [Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook) tells how the 3B-parameter SmolLM3 was trained, by the people who trained it, including the checks that they made before and during the run. It is a longer companion to :numref:`sec_lm_reference_model`.
-- The [SmolLM3 blog post](https://huggingface.co/blog/smollm3) gives the same recipe in short: three stages of pretraining, then an extension to long windows and a stage of training on reasoning. The [intermediate checkpoints](https://huggingface.co/HuggingFaceTB/SmolLM3-3B-checkpoints) of these stages are public. :numref:`sec_lm_continued_pretraining` reads them, and the long-context stage is the full-scale counterpart of :numref:`sec_lm_long_context`.
+- The [SmolLM3 blog post](https://huggingface.co/blog/smollm3) gives the same recipe in short: three stages of pretraining, then two stages that lengthen the window and a stage of training on reasoning traces. The [intermediate checkpoints](https://huggingface.co/HuggingFaceTB/SmolLM3-3B-checkpoints) of these stages are public. :numref:`sec_lm_continued_pretraining` reads six of them, one per stage, for what each stage gained and what it cost on general text. The two long-context stages are the full-scale counterpart of :numref:`sec_lm_long_context`.
 - [OLMo-core](https://github.com/allenai/OLMo-core) is the training code behind the OLMo models, whose reports are the source of the setting of Adam's epsilon and of the repeated n-gram filter in :numref:`sec_lm_reference_model`. Read its data loading and its checkpointing next to the stream of :numref:`sec_lm_data_path`.
 
 **Systems and arithmetic**
@@ -172,7 +173,8 @@ when it is several times this spread, or has an interval that excludes zero.
   attention from slow learning;
 - say which tensors of a step can be cast to eight or four bits, and bound
   the speedup from a profile;
-- continue a finished model on new text and read gain against forgetting;
+- continue a finished model on new text, read gain against forgetting, and
+  use replay to forget less;
 - extend a context window and measure whether the model uses it;
 - find the model size that is cheapest over training and use, and say what
   a dozen runs can decide about a scaling law.
@@ -195,7 +197,7 @@ that sets the rates measured here.
 | the run | The Pretraining Data Path | which batch does step $t$ see, after any restart and on any number of GPUs? |
 | | The Reference Pretraining Run | what should each column of the log read, and what does a failure look like? |
 | changes to it | Low-Precision Training | can the matrix products run in eight or four bits, and what does a step gain? |
-| | Continued Pretraining and Mid-Training | what does a new domain cost in what the model knew? |
+| | Continued Pretraining and Mid-Training | what does a new domain cost in what the model knew, and what does replay save? |
 | | Long-Context Training | does a model that accepts a longer window use it? |
 | its budget | Training Budgets beyond the Compute Optimum | how large a model, once the tokens it will generate are counted? |
 :::

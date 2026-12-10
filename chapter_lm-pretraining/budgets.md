@@ -385,7 +385,10 @@ training. Below it the smaller model does not recover its extra training.
 One caution belongs here. We have treated the demand as a property of the
 task, the same for every model that reaches the loss. A smaller model may
 need a longer prompt or more tokens of reasoning for the same task, and
-this raises the very demand that made it attractive.
+this raises the very demand that made it attractive. Training moves the
+demand as well: in :numref:`sec_lm_continued_pretraining` one stage of
+training on reasoning traces tripled the length of a model's median reply
+to the same problems.
 
 ### Disagreement between the Two Fits
 

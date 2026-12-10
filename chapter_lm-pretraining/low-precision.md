@@ -1317,7 +1317,9 @@ this section has given reasons not to take that number from a datasheet.
 Both are questions about training. Once training is over the weights no
 longer change and can be rounded once, with more care than a training step
 can afford, and :numref:`chap_lm_compression` takes the same formats up
-from there.
+from there. But training is not always over when a run ends. A finished
+model can be loaded again and trained on new text, and what it then loses
+of what it knew is the next question.
 
 ## Summary
 

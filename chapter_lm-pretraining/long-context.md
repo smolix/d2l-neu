@@ -27,8 +27,10 @@ draws on distant tokens has to be asked directly, with a task that cannot
 be solved without them.
 
 :numref:`sec_lm_continued_pretraining` continued a finished model on new
-data. Here we continue one at a new length, and we go from the cheapest
-experiment to the most expensive. First we rescale the positions and train
+data, and it read the long-context stages of a released model for
+everything except the use of their length. Here we continue a model at a
+new length ourselves, and we go from the cheapest experiment to the most
+expensive. First we rescale the positions and train
 nothing. Then we ask what training at 16K costs and what data it needs,
 and we build three measurements of context, each with a test of the
 measurement itself. Finally we train the reference model at 16K in three
@@ -345,12 +347,14 @@ scientific papers. Long documents alone are not the answer either.
 to long windows and found that training on long documents only hurt its
 scores on long-context tasks. A mixture with about 40% short data was
 best, and masking attention between the documents of a window helped as
-well. Our runs mix half long documents with half short *replay*, fresh
-pages of the kind on which the model was trained, packed under document
-masks. A seeded sampler that holds the two shares fixed in every batch
-draws them, as in :numref:`sec_lm_continued_pretraining`. The replay keeps
-the short-context skills in training while the long half teaches the new
-length.
+well. Our runs mix half long documents with half replay, the share of old
+text that :numref:`sec_lm_continued_pretraining` put into a continued run.
+Here it consists of short documents, fresh pages of the kind on which the
+model was trained, packed under document masks. The two halves are drawn
+by the seeded mixture of that section, so the share of a single batch
+fluctuates around one half and a resumed run reads what it would have
+read. The replay keeps the short-context skills in training while the
+long half teaches the new length.
 
 ## Three Measurements of Context
 
@@ -719,11 +723,11 @@ The recipe follows from the situation. The model is trained already, so
 the learning rate is low: $10^{-4}$, a sixth of the peak of the reference
 run, held constant after 20 steps of warmup and decayed linearly to zero
 over the last 15% of the steps. The optimizer starts with fresh moments,
-because those of the checkpoint belong to a run whose learning rate had
-decayed to zero (:numref:`sec_lm_continued_pretraining`). A batch holds
-262,144 tokens, sixteen windows of 16K, half of them from long documents
-and half replay. PI and YaRN are run with three seeds of the data order,
-and the progressive arm with one.
+since a checkpoint holds weights and no optimizer state, and the warmup is
+what such a cold start needs (:numref:`sec_lm_continued_pretraining`). A
+batch holds 262,144 tokens, sixteen windows of 16K, on average half of
+them from long documents and half replay. PI and YaRN are run with three
+seeds of the data order, and the progressive arm with one.
 
 ```{.python .input #long-context-schedule}
 %%tab pytorch
@@ -933,14 +937,18 @@ the run.
 That ranks the candidate explanations. The first is the start of the run.
 A learning rate of $10^{-4}$, reached within 20 steps by an optimizer
 with fresh moments, may disturb the heads that copy before the loss has
-anything to say about it. The authors of YaRN fine-tuned at
+anything to say about it. :numref:`sec_lm_continued_pretraining` watched
+such a start on another model at this rate: without replay the loss on old
+text had made most of its rise after six steps, and a quarter of replay
+cut that early rise to a quarter. The authors of YaRN fine-tuned at
 $2 \times 10^{-5}$, a fifth of our rate.
 
 The second is the data. Books may offer too little reward for literal
 copying across thousands of tokens, and replay offers none. The third is
 the length of the run. The recipes cited above train at the new length
 until retrieval at that length succeeds, and they spend far more tokens
-on it than we did. Qwen3 had hundreds of billions and the largest Llama 3
+on it than we did. Qwen3 had hundreds of billions, SmolLM3 a hundred
+billion (:numref:`sec_lm_continued_pretraining`) and the largest Llama 3
 model about 800 billion, against our hundred million. A hundred million
 may simply be too few, with the loss of reach a passing stage, although a
 loss that is complete after a sixth of the run and level afterwards does
@@ -1048,9 +1056,13 @@ is to say that their intervals exclude zero. On the tasks PI loses about
 0.8 points. YaRN loses about half a point, which is at the edge of what
 this suite resolves, since its interval reaches zero, and the progressive
 arm's loss of similar size is not resolved. PI also loses 8 points of
-near recall inside the old window, and YaRN none. Llama 3 left a stage
-when its short-context evaluations had recovered completely. By that
-standard 100M tokens were not quite enough for either scheme.
+near recall inside the old window, and YaRN none. The cost has a
+counterpart at full scale. The two long-context stages of SmolLM3, which
+:numref:`sec_lm_continued_pretraining` read from its public checkpoints,
+raised its bits per byte on web text by about half a percent together,
+which is also the order of YaRN's 0.01 nats on a loss of 3.03. Llama 3
+left a stage when its short-context evaluations had recovered completely.
+By that standard 100M tokens were not quite enough for either scheme.
 
 ### Seeds at Small Scale
 
@@ -1208,8 +1220,9 @@ only a task that needs distant tokens shows whether the model uses them.
    query at the end of the window, the depth of a needle is one minus its
    gap divided by the window length. The tables `lc.needles` and
    `lc.ref_needles` hold one row per query (model, seed, window length,
-   window, needle, gap, correct). Bin the queries at 16K into ten equal bins of depth for
-   Qwen3-0.6B-Base and for the YaRN arm. Is there any sign of an advantage
+   window, needle, gap, correct). Bin the queries at 16K into ten equal
+   bins of depth for Qwen3-0.6B-Base and for the YaRN arm. Is there any
+   sign of an advantage
    for needles at the very start of the window? Why do equal bins of depth
    hide most of what the bins of gap showed?
 
@@ -1544,8 +1557,8 @@ of what the model had read before.
 ::: {.d2l-note}
 Learning rate $10^{-4}$, a sixth of the reference peak: 20 warmup steps,
 constant, linear decay over the last 15%. Fresh optimizer moments. Batches
-of sixteen 16K windows, half long documents and half replay. Three seeds of
-the data order for PI and YaRN, one for the progressive arm.
+of sixteen 16K windows, on average half long documents and half replay.
+Three seeds of the data order for PI and YaRN, one for the progressive arm.
 :::
 :::
 

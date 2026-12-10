@@ -18,7 +18,7 @@ The worry that comes with it is as old as training networks by gradient
 descent. In 1989 McCloskey and Cohen taught a small network the sums with
 one, from 1 + 1 to 9 + 1, and then the sums with two. After a few passes
 over the twos the network had lost most of the ones
-:cite:`McCloskey.Cohen.1989`. A language model with half a billion
+:cite:`McCloskey.Cohen.1989`. A language model with six hundred million
 weights is not that network, but its situation is the same: the gradient
 of the new text has no term that remembers the old. What does a new
 domain cost in what the model knew, and what can be done about it?
@@ -273,7 +273,8 @@ model with two weights, and the straight road lies below it.
 How much of this should we believe of a transformer? The model assumes
 two fixed bowls and a run that reaches the bottom of their mixture. Our
 runs last 305 steps and reach no minimum, and nobody has measured the
-curvatures of two losses in half a billion dimensions. We take two things
+curvatures of two losses in six hundred million dimensions. We take two
+things
 from it, and no numbers. One is a prediction: a run with replay should
 lie above the curve that the runs without replay trace out as their
 learning rate or their length varies. The other is the shape of that
@@ -775,15 +776,15 @@ end inside the think block. A tenth of the rate was enough to learn much
 of the reasoning and not enough to learn where it ends: with forced
 answers arm C reaches 52%.
 
-The completion format tells a more sober story. The base model gets 60%,
+The completion format gives a more sober answer. The base model gets 60%,
 and every arm is 2 to 4 points lower with an interval that contains zero,
 which is no measurable change. The training has left its mark on this
 format all the same. At the high rate and without replay, about one
 8-shot reply in eight now thinks aloud in the manner of the long traces
 until its 256 tokens are spent, against about one in thirty for the base
-model, and a reply that is cut is seldom right. The table has no column
-for this share. It means that the budget is part of the 8-shot score as
-well.
+model. A reply that is cut is seldom right. The table has no column for
+this share. The share means that the budget is part of the 8-shot score
+as well.
 
 What, then, did 80 million tokens teach this model? The arms answer a
 chat question somewhat more often than the base model answered with eight
@@ -1326,7 +1327,8 @@ after, a difference whose interval contains zero. The other columns say
 why. The median reply has grown from about 800 tokens to about 2,500, and
 the share of cut replies from 7% to 30%. Of the replies that do finish,
 about 96% are right, against 77% before. With forced answers the accuracy
-rises from 83% to 92%, and this change of 9 points is resolved.
+rises from 83% to 92%, and this change of 9 points is resolved: its
+interval excludes zero.
 
 The model has learned to think three times as long. On grade-school
 problems and within 4,096 tokens that is of no use, and the model needs
@@ -1526,8 +1528,8 @@ temperature repairs.
        unit of forgetting return less than a unit of gain, and how far has
        the model moved at that point?
     1. Gradient flow on $\ell_{\textrm{d}}$ starts at the base model and is
-       stopped at time $\tau$. Show that it ends on the same curve, and
-       express $s$ by $\tau$. For $h_{\textrm{g}} = 10\,h_{\textrm{d}}$,
+       stopped at time $u$. Show that it ends on the same curve, and
+       express $s$ by $u$. For $h_{\textrm{g}} = 10\,h_{\textrm{d}}$,
        which replay share ends at the same point as a flow stopped at
        $s = 1/2$?
     1. Two runs without replay give the points C and A of a concave curve
@@ -1601,8 +1603,8 @@ temperature repairs.
     1. Temperature scaling is the standard repair for a miscalibrated
        classifier :cite:`Guo.Pleiss.Sun.Weinberger.2017`. It took back a
        quarter to a third of the loss that the reasoning stage cost on
-       general text. Describe a model for which it would take back all of it, and
-       one for which it would take back nothing.
+       general text. Describe a model for which it would take back all of
+       it, and one for which it would take back nothing.
    :exlabel:`ex_lm_continued_pretraining-calibration`
 
 1. **Stops and scorers.** A model answers the last question of an 8-shot
@@ -1649,7 +1651,7 @@ temperature repairs.
 1. **A stage for long inputs.** The long-context stages of SmolLM3 left
    its cloze scores unchanged, and its reasoning stage lowered them.
    Design a stage that teaches the reference model windows of 16K tokens
-   with the three choices of this section.
+   with the choices of this section.
     1. Which share of the stream should be long documents, and which
        short replay? What would each extreme cost?
     1. From which state would you start, and with which schedule?
@@ -2063,7 +2065,7 @@ per byte; "n.r." marks an interval that contains zero.
 | stage 2 → 3 (decay, math 13%) | +2.5 | +29 | n.r. | −2 to −7% |
 | stage 3 → 32K window | n.r. | n.r. | +65: the format appears | under +0.5% |
 | 32K → 64K window | n.r. | n.r. | +7 | under +0.3% |
-| 64K → reasoning stage | −7.0 | +7 | n.r. | +28 to +71% |
+| 64K → reasoning stage | −7.0 | +7 | n.r. | about +30% on web and papers, +70% on the book |
 :::
 
 ::: {.slide title="A Budget Is Part of a Score"}

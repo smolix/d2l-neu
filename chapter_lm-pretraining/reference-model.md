@@ -1373,9 +1373,10 @@ so that the logit for unit inputs is $s = ab$. Let
 $G = \partial\ell/\partial s$ be the derivative of the loss with respect to
 the logit. Gradient descent with a very small step, called *gradient flow*,
 changes the two weights at the rates $\dot a = -Gb$ and $\dot b = -Ga$,
-where a dot denotes the rate of change. The squares $a^2$ and $b^2$ then both change at
-the rate $-2Gab$, so their difference $a^2 - b^2$ never changes: the two
-weights can only grow together. The logit itself changes at the rate
+where a dot denotes the rate of change. The squares $a^2$ and $b^2$ then
+both change at the rate $-2Gab$, so their difference $a^2 - b^2$ never
+changes: the two weights can only grow together. The logit itself changes
+at the rate
 
 $$
 \dot s = \dot a\, b + a\, \dot b = -G\,(a^2 + b^2), \qquad a^2 + b^2 \ge 2|s|.
@@ -1972,8 +1973,9 @@ the logit, the rate at which their models diverge falls as the models grow.
 We can test this with the shapes at hand. Four models, from the small
 preset to the shape of the reference model, are trained on windows of 1,024
 tokens with the recipe of the grid's baseline, for 300 steps at four rates
-and with two seeds. The statistic is the largest logit at step 300. To make the test a
-prediction, a line of log logit against log size is fitted, per rate, to
+and with two seeds. The statistic is the largest logit at step 300. To
+make the test a prediction, a line of log logit against log size is
+fitted, per rate, to
 the three smaller shapes only. Its prediction for the largest shape, with a
 95% interval, was stored before that shape was trained. Size here means the
 parameters outside the embedding, 12.6 to 113.3 million, since the

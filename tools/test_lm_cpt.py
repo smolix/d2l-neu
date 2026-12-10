@@ -37,15 +37,18 @@ page's T2 cells on a pending result and the fallback's own label kept
 SmolLM3 trajectory (F25): the merge (token counts, byte-weighted bits per
 byte, GSM8K accuracy, forced accuracy and cut share, no reply text, a
 conditional rung's answers), the rungs only once they are regeneration names,
-`stage_deltas` (planted cloze, GSM8K and bits-per-byte changes) and the
-page's four cells (shapes, widths, pending), the
+`stage_deltas` (planted cloze, GSM8K and bits-per-byte changes; the
+MATH-500 line) and the page's four cells (shapes, widths, pending), the
 calibration table (best temperature, the share of the rise recovered), the
 cloze scores copied from version 1, the live call; bits per byte with no
 prefix token (`_scored_doc` on a hand count, `_doc_stats` against
 `bits_per_byte` without a boundary token and a full forward,
-`_logit_stats` on fixed logits); GSM-Symbolic items, the chat template
-of the mid-training tokenizer, `score_gsm8k` under SmolLM3's end token;
-the MATH-500 rung gone after the F26 gate; `lm_regen.py --prefetch
+`_logit_stats` on fixed logits); MATH-500's numeric filter and answers,
+the Minerva prompt, GSM-Symbolic items, the chat template of the
+mid-training tokenizer, `score_gsm8k` under SmolLM3's end token and with
+kind='math'; the MATH-500 rung ruled in by the gate on sampled replies
+(run 4: its jobs, its chat replies sampled with seeds of their own and
+the decoding in its identity); `lm_regen.py --prefetch
 --sources`; the regeneration jobs against the page's literals; the reasoning-trace corpus of
 tools/build_pretraining_data.py on a 30-document fixture (ids from the
 ChatML text, stable under the order of the files; decontamination and
@@ -75,6 +78,7 @@ held-out conversations when they are on disk).
 """
 import contextlib
 import gzip
+import hashlib
 import inspect
 import io
 import json
@@ -984,6 +988,16 @@ def smollm3_points(n_items=300, n_docs=60, seed=0, gain=None, rise=None,
     return pts
 
 
+def with_math_rung(pts):
+    """pts with the MATH-500 rung's three parts (stage 3, LC 64K and
+    mid-training; their GSM8K answers relabelled)."""
+    pts = dict(pts)
+    for k in (2, 4, 5):
+        pts[f'smollm3-math-{k}'] = dict(answers=pts[f'smollm3-{k}'][
+            'answers'].assign(task='math500'))
+    return pts
+
+
 class ByteTokenizer:
     """UTF-8 bytes as token ids (no boundary token), with the two calls
     _scored_doc makes and the encode/decode bits_per_byte makes."""
@@ -1045,27 +1059,33 @@ class SmolLM3Test(unittest.TestCase):
         self.assertAlmostEqual(traj.table['8-shot'].iloc[4], 0.5)
 
     def test_rungs_only_when_named(self):
-        """The conditional rung is a part of the merge only once its name
-        is a regeneration name (the full GSM8K ruled it in, F26)."""
+        """A conditional rung is a part of the merge only once its name is
+        a regeneration name (the gate or the full GSM8K ruled it in,
+        F26): the MATH-500 rung's three are (run 4), GSM-Symbolic's is
+        not yet."""
         seen = {}
 
         def merged(name, parts, merge, config, **kw):
             seen['parts'] = sorted(parts)
             seen['config'], seen['part'] = config, parts['smollm3-0'][1]
+            seen['rung_parts'] = {p: c for p, (_, c) in parts.items()
+                                  if p in d2l._SMOLLM3_RUNGS}
             return d2l._pending_result('smollm3-trajectory')
         names = list(d2l._smollm3_call()['names'])
         with mock.patch.object(d2l, '_pretrain_merged', merged), \
                 contextlib.redirect_stdout(io.StringIO()):
             d2l.smollm3_trajectory(names)
-            self.assertEqual(seen['parts'],
-                             sorted(f'smollm3-{k}' for k in range(6)))
+            math = [f'smollm3-math-{k}' for k in (2, 4, 5)]
+            self.assertEqual(seen['parts'], sorted(
+                [f'smollm3-{k}' for k in range(6)] + math))
             # the merged artifact records every setting it was made with
             # (F25 review 5), each part its scoring rules (review 3)
             cfg = seen['config']
             self.assertEqual(sorted(cfg), ['cloze', 'ctx', 'gsm8k', 'names',
                                            'rungs', 'scorer', 'temps'])
             self.assertEqual((cfg['names'], cfg['rungs'], cfg['scorer']),
-                             (names, {}, d2l._BPB_SCORER))
+                             (names, {r: d2l._smollm3_settings('math500')
+                                      for r in math}, d2l._BPB_SCORER))
             self.assertEqual(cfg['gsm8k'], d2l._smollm3_settings('gsm8k'))
             self.assertEqual(seen['part']['scorer'], d2l._BPB_SCORER)
             self.assertEqual(seen['part']['cloze'], d2l._SMOLLM3_CLOZE)
@@ -1074,39 +1094,56 @@ class SmolLM3Test(unittest.TestCase):
                                        'smollm3-symbolic',)):
                 traj = d2l.smollm3_trajectory(names)
         self.assertEqual(seen['parts'], sorted(
-            [f'smollm3-{k}' for k in range(6)] + ['smollm3-symbolic']))
+            [f'smollm3-{k}' for k in range(6)] + math
+            + ['smollm3-symbolic']))
         self.assertEqual(seen['config']['rungs'], {
-            'smollm3-symbolic': d2l._smollm3_settings('gsm-symbolic')})
+            'smollm3-symbolic': d2l._smollm3_settings('gsm-symbolic'),
+            **{r: d2l._smollm3_settings('math500') for r in math}})
+        # each rung part records its checkpoints' pins (review item 2)
+        pin = lambda c: d2l.PRETRAIN_SOURCES[f'smollm3-{c}'][2]
+        self.assertEqual(seen['rung_parts']['smollm3-math-5']['pins'],
+                         {'mid': pin('mid')})
+        self.assertEqual(seen['rung_parts']['smollm3-symbolic']['pins'],
+                         {c: pin(c) for c in ('lc64k', 'mid')})
+        self.assertEqual(seen['rung_parts']['smollm3-math-2'], dict(
+            task='math500', checkpoints=['stage3'],
+            pins={'stage3': pin('stage3')},
+            settings=d2l._smollm3_settings('math500')))
         self.assertEqual(list(traj.answers.columns),
                          d2l._smollm3_answer_columns())
         self.assertEqual(d2l._SMOLLM3_RUNGS, {
+            'smollm3-math-2': ('math500', ('stage3',)),
+            'smollm3-math-4': ('math500', ('lc64k',)),
+            'smollm3-math-5': ('math500', ('mid',)),
             'smollm3-symbolic': ('gsm-symbolic', ('lc64k', 'mid'))})
 
-    def test_math_rung_gone(self):
-        """The F26 gate (LC 64K 84%, mid-training 63% chat on 100 items:
-        neither above 85%, 21 points apart) ruled the MATH-500 rung out,
-        so its code, names and page blocks are gone (the z-loss
-        precedent; contingent on the author's chat-budget ruling, F26
-        review finding 1: restorable from 4b08ffe6d); the MATH-500
-        source pin stays for the corpus's decontamination."""
-        for gone in ('math_value', 'math_prediction_value',
+    def test_math_rung_ruled_in(self):
+        """Run 4: on sampled chat replies the F26 gate fired (first 100
+        items, chat: LC 64K 73%, mid-training 70%, within 5 points), so
+        the MATH-500 rung removed in d78128bd6 is back: its code, its
+        three regeneration names (jobs of smollm3_trajectory writing the
+        trajectory), score_gsm8k's kind= and the page's MATH blocks."""
+        for back in ('math_value', 'math_prediction_value',
                      'math_completion_answer', 'math_chat_answer',
                      'math500_items', '_MINERVA_DEMOS', '_MATH_SCORER',
-                     '_answer_rules', 'answer_table'):
-            self.assertFalse(hasattr(d2l, gone), gone)
-        self.assertNotIn('math500', d2l._SMOLLM3_ANSWERS)
+                     '_answer_rules', 'answer_table', '_math500_seed'):
+            self.assertTrue(hasattr(d2l, back), back)
+        self.assertIn('math500', d2l._SMOLLM3_ANSWERS)
         for k in (2, 4, 5):
-            for table in (d2l.PRETRAIN_RERUN_NAMES, d2l.PRETRAIN_JOBS,
-                          d2l._RERUN_ARTIFACT, d2l._SMOLLM3_RUNGS):
-                self.assertNotIn(f'smollm3-math-{k}', table)
-        self.assertNotIn('kind', inspect.signature(d2l.score_gsm8k).parameters)
-        path = os.path.join(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))), 'chapter_lm-pretraining',
-            'continued-pretraining.md')
-        with open(path) as f:
-            src = f.read()
-        for gone in ("answer_table(", "answer_deltas(traj, 'math500'"):
-            self.assertNotIn(gone, src)
+            name = f'smollm3-math-{k}'
+            self.assertIn(name, d2l.PRETRAIN_RERUN_NAMES)
+            self.assertEqual(d2l._RERUN_ARTIFACT[name], 'smollm3-trajectory')
+            self.assertEqual(d2l.PRETRAIN_JOBS[name][0], 'smollm3_trajectory')
+            self.assertEqual(d2l.PRETRAIN_JOBS[name][1](),
+                             d2l._smollm3_call())
+        self.assertNotIn('smollm3-symbolic', d2l.PRETRAIN_RERUN_NAMES)
+        self.assertEqual(
+            inspect.signature(d2l.score_gsm8k).parameters['kind'].default,
+            'gsm8k')
+        src = '\n'.join(page_cells().values())
+        for back in ("answer_table(traj, 'math500')",
+                     "answer_deltas(traj, 'math500')"):
+            self.assertIn(back, src)
         self.assertIn('math500', d2l.PRETRAIN_SOURCES)
 
     def test_stage_deltas(self):
@@ -1115,7 +1152,7 @@ class SmolLM3Test(unittest.TestCase):
         GSM8K chat gain are recovered, the rest is 0 within the interval;
         the forced-answer change is its own column (F26 review 3: a
         forced gain where the scored chat is unchanged); the page's cell
-        fits 13 lines of at most 80 columns."""
+        fits 12 lines of at most 80 columns (15 with the MATH-500 rung)."""
         pts = smollm3_points(gain=lambda i: i >= 2,
                              rise=lambda i, dom: 1.2 if dom == 'book'
                              and i >= 3 else 1.0,
@@ -1147,7 +1184,7 @@ class SmolLM3Test(unittest.TestCase):
         out = run_cell('continued-pretraining-stage-deltas',
                        dict(page_ns(), traj=traj))
         lines = out.splitlines()
-        self.assertEqual(len(lines), 13)
+        self.assertEqual(len(lines), 12)
         self.assertLessEqual(max(map(len, lines)), 80)
         self.assertTrue(lines[0].startswith('Δ points      cloze [95% CI]'))
         self.assertEqual(lines[0].split()[-2:], ['chat,', 'forced'])
@@ -1155,7 +1192,9 @@ class SmolLM3Test(unittest.TestCase):
                                    r'\[[+-]0, [+-]0\] +\+10 \[\+\d+, \+\d+\] '
                                    r'+\+30 \[\+\d+, \+\d+\]$')
         self.assertEqual(lines[6].split(), ['Δ', 'BPB,', '%', 'web',
-                                            'science', 'book', 'traces'])
+                                            'science', 'book', 'traces',
+                                            '*', '95%', 'CI', 'excludes',
+                                            '0'])
         self.assertEqual(lines[9].split()[-2], '+20.0*')
         # a GSM-Symbolic rung changes neither the deltas nor the cell
         pts['smollm3-symbolic'] = dict(answers=pts['smollm3-4'][
@@ -1163,6 +1202,26 @@ class SmolLM3Test(unittest.TestCase):
         traj = d2l._smollm3_merge(pts, list(d2l._smollm3_call()['names']))
         self.assertEqual(run_cell('continued-pretraining-stage-deltas',
                                   dict(page_ns(), traj=traj)), out)
+        # the MATH-500 rung (all three checkpoints) adds its own header and
+        # S3 → LC64K, LC64K → mid under GSM8K's three answer columns
+        traj = d2l._smollm3_merge(with_math_rung(pts),
+                                  list(d2l._smollm3_call()['names']))
+        lines = run_cell('continued-pretraining-stage-deltas',
+                         dict(page_ns(), traj=traj)).splitlines()
+        self.assertEqual(len(lines), 15)  # code-guide 7.2
+        self.assertLessEqual(max(map(len, lines)), 80)
+        self.assertEqual(lines[6].split(), ['Δ', 'points', 'MATH', '8-shot',
+                                            'MATH', 'chat', 'chat,',
+                                            'forced'])
+        self.assertTrue(lines[7].startswith('S3 → LC64K' + ' ' * 25))
+        self.assertTrue(lines[8].startswith('LC64K → mid' + ' ' * 24))
+        self.assertEqual(lines[6].index('MATH 8-shot'),
+                         lines[0].index('GSM8K 8-shot'))
+        self.assertEqual(lines[6].index('MATH chat'),
+                         lines[0].index('GSM8K chat'))
+        self.assertRegex(lines[8], r'^LC64K → mid +\+0 \[[+-]0, [+-]0\] '
+                                   r'+\+10 \[\+\d+, \+\d+\] +\+30 \[')
+        self.assertTrue(lines[9].startswith('Δ BPB, %'))
 
     def test_answer_deltas(self):
         """Paired changes of a task between consecutive checkpoints that
@@ -1180,6 +1239,37 @@ class SmolLM3Test(unittest.TestCase):
         self.assertEqual(list(e['transition']), ['S3 → mid'])
         self.assertAlmostEqual(e['chat'].iloc[0], 10, places=6)
         self.assertEqual(len(d2l.answer_deltas(traj, 'gsm-symbolic')), 0)
+
+    def test_answer_deltas_and_table(self):
+        """The MATH-500 rung on stage 3, LC 64K and mid-training: per
+        checkpoint n, both accuracies, the forced accuracy and the cut
+        share; paired changes between consecutive rung checkpoints;
+        explicit pairs."""
+        pts = with_math_rung(smollm3_points(
+            n_items=4, n_docs=2, gsm=lambda i, fmt: 0.6 if fmt == 'chat'
+            and i == 5 else 0.5))
+        traj = d2l._smollm3_merge(pts, list(d2l._smollm3_call()['names']))
+        tab = d2l.answer_table(traj, 'math500')
+        self.assertEqual(list(tab['checkpoint']),
+                         ['stage 3 end', 'LC 64K', 'mid-training'])
+        self.assertEqual(list(tab.columns),
+                         ['checkpoint', 'n', '8-shot', 'chat', 'forced',
+                          'cut'])
+        self.assertEqual(list(tab['n']), [500] * 3)
+        self.assertAlmostEqual(tab['chat'].iloc[2], 0.6)
+        self.assertAlmostEqual(tab['forced'].iloc[2], 0.6)
+        self.assertAlmostEqual(tab['cut'].iloc[0], 0.04)
+        d = d2l.answer_deltas(traj, 'math500').set_index('transition')
+        self.assertEqual(list(d.index), ['S3 → LC64K', 'LC64K → mid'])
+        self.assertAlmostEqual(d.chat['LC64K → mid'], 10, places=6)
+        self.assertAlmostEqual(d.forced['LC64K → mid'], 10, places=6)
+        self.assertEqual(d.completion['S3 → LC64K'], 0)
+        e = d2l.answer_deltas(traj, 'math500', [('stage 3 end',
+                                                 'mid-training'),
+                                                ('LC 32K', 'mid-training')])
+        self.assertEqual(list(e['transition']), ['S3 → mid', 'LC32K → mid'])
+        self.assertTrue(np.isnan(e['chat'].iloc[1]))  # no LC 32K rung
+        self.assertEqual(len(d2l.answer_table(traj, 'gsm-symbolic')), 0)
 
     def test_symbolic_check(self):
         """Both chat gains of mid-training over LC 64K and their ratio."""
@@ -1231,6 +1321,26 @@ class SmolLM3Test(unittest.TestCase):
         ax = d2l.plt.gcf().axes[0]
         self.assertEqual([t.get_text() for t in ax.get_legend().get_texts()],
                          ['cloze mean', 'GSM8K 8-shot', 'GSM8K chat'])
+        d2l.plt.close('all')
+        # with the MATH-500 rung: a second block of 4 lines, 11 in all, and
+        # the plot's two extra series
+        traj = d2l._smollm3_merge(with_math_rung(smollm3_points(
+            n_items=20, n_docs=4)), list(d2l._smollm3_call()['names']))
+        with mock.patch.object(d2l, 'smollm3_trajectory',
+                               lambda names: traj):
+            lines = run_cell('continued-pretraining-smollm3',
+                             ns).splitlines()
+        self.assertEqual(len(lines), 11)
+        self.assertLessEqual(max(map(len, lines)), 80)
+        self.assertEqual(lines[7].split(), ['MATH-500', '(n', '=', '500)',
+                                            '8-shot', 'chat', 'forced',
+                                            'cut'])
+        self.assertEqual([r.split()[0] for r in lines[8:]],
+                         ['stage', 'LC', 'mid-training'])
+        self.assertEqual(lines[10].split()[-4:], ['50', '50', '50', '4'])
+        ax = d2l.plt.gcf().axes[0]
+        self.assertEqual([t.get_text() for t in ax.get_legend().get_texts()][
+            -2:], ['MATH-500 8-shot', 'MATH-500 chat'])
         d2l.plt.close('all')
 
     def test_calibration(self):
@@ -1505,10 +1615,17 @@ class SmolLM3Test(unittest.TestCase):
                 mock.patch.object(d2l, '_smollm3_items', lambda t: items), \
                 mock.patch.object(d2l, 'score_gsm8k', lambda m, t, its, **kw:
                                   got.update(kw) or pd.DataFrame(
-                                      dict(format=['chat'], item_id=['0']))):
+                                      dict(format=['chat'], item_id=['0']))), \
+                mock.patch.object(d2l, 'gsm8k_force', lambda m, t, its, res,
+                                  force, *a: got.update(
+                                      forced=(force, a)) or res):
             d2l._smollm3_answers(lambda: None, 'mid', 'gsm-symbolic', None)
         self.assertEqual(got['decoding'], d2l._CPT_GSM8K['decoding'])
         self.assertEqual(got['end_token'], '<|end_of_text|>')
+        # replies first (force=0), then the forced pass with the settings'
+        self.assertEqual(got['force'], 0)
+        self.assertEqual(got['forced'], (32, (8, None, '<|end_of_text|>',
+                                              'gsm8k')))
 
     def test_items_checked(self):
         """F27 review 2: the GSM8K items of the live check and of the
@@ -1606,8 +1723,85 @@ class NoPrefixBpbTest(unittest.TestCase):
 
 
 class SmolLM3AnswersTest(unittest.TestCase):
-    """The reasoning instruments: the two formats' prompts, GSM-Symbolic's
-    items, and score_gsm8k under SmolLM3's tokens."""
+    """The reasoning instruments: MATH-500's numeric subset, the two
+    formats' prompts, GSM-Symbolic's items, and score_gsm8k under
+    SmolLM3's tokens (GSM8K and MATH-500)."""
+    def test_math_value(self):
+        cases = {'9': '9', '-50': '-50', '\\frac{14}{3}': '14/3',
+                 '\\dfrac{6}{4}': '3/2', '-\\frac34': '-3/4', '0.15': '3/20',
+                 '1.25': '5/4', '2,000': '2000', '10{,}000': '10000',
+                 '$-5$': '-5', '3/56': '3/56', '-.5': '-1/2'}
+        for s, want in cases.items():
+            self.assertEqual(d2l.math_value(s), want, s)
+        for s in ('90^\\circ', '1,-2', '-\\frac{\\pi}{6}', '3\\sqrt{13}',
+                  'x=5', '\\text{Evelyn}', '52_8', '5/0', '6 - 5i', '1,00',
+                  None, '(-2,1)'):
+            self.assertIsNone(d2l.math_value(s), s)
+
+    def test_math_prediction_value(self):
+        """A prediction loses \\$, \\%, a degree sign and a trailing unit;
+        a reference stays strict (F25 review 11)."""
+        cases = {'\\$18.90': '189/10', '90^\\circ': '90', '90^{\\circ}': '90',
+                 '25\\%': '25', '5\\text{ cm}': '5', '12 \\mbox{inches}': '12',
+                 '\\frac{1}{2}\\text{ m}': '1/2', '7': '7'}
+        for s, want in cases.items():
+            self.assertEqual(d2l.math_prediction_value(s), want, s)
+        for s in ('\\text{Evelyn}', '3\\sqrt{13}', None, '\\text{5}'):
+            self.assertIsNone(d2l.math_prediction_value(s), s)
+        self.assertIsNone(d2l.math_value('90^\\circ'))  # references strict
+        self.assertEqual(d2l.math_chat_answer(
+            '<think> a </think> \\boxed{30^\\circ}', 'eos'), '30')
+        self.assertEqual(d2l.math_completion_answer(
+            'Final Answer: The final answer is $\\$5$. I hope it is correct.'),
+            '5')
+
+    def test_math_answers(self):
+        tail = ('\nFinal Answer: The final answer is $-\\frac{2}{3}$. I hope'
+                ' it is correct.')
+        self.assertEqual(d2l.math_completion_answer('so x = 3.' + tail),
+                         '-2/3')
+        self.assertEqual(d2l.math_completion_answer('so \\boxed{24}.'), '24')
+        self.assertEqual(d2l.math_completion_answer(
+            'The final answer is $24$'), '24')
+        self.assertIsNone(d2l.math_completion_answer('no answer'))
+        ans = d2l.math_chat_answer
+        self.assertEqual(ans('<think> 2/3 </think> $\\boxed{\\frac{2}{3}}$',
+                             'eos'), '2/3')
+        self.assertIsNone(ans('<think> \\boxed{1}', 'eos'))  # never closed
+        self.assertIsNone(ans('<think> a </think> \\boxed{1}', 'length'))
+        self.assertEqual(ans('\\boxed{0.5}', 'eos'), '1/2')
+
+    def test_math500_items(self):
+        """The numeric filter and the Minerva prompt on a fixture file."""
+        rows = [dict(problem='p1', answer='\\frac{1}{2}', unique_id='a'),
+                dict(problem='p2', answer='x^2', unique_id='b'),
+                dict(problem='p3', answer='42', unique_id='c')]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'test.jsonl')
+            with open(path, 'w') as f:
+                f.writelines(json.dumps(r) + '\n' for r in rows)
+            with mock.patch('huggingface_hub.hf_hub_download',
+                            lambda *a, **k: path):
+                items = d2l.math500_items()
+        self.assertEqual([(i['id'], i['reference']) for i in items],
+                         [('a', '1/2'), ('c', '42')])
+        p = items[1]['prompt']
+        self.assertTrue(p.startswith('Problem:\nFind the domain'))
+        self.assertTrue(p.endswith('Problem:\np3\n\nSolution:'))
+        self.assertEqual(p.count('Problem:'), 5)
+        self.assertEqual(p.count('I hope it is correct.'), 4)
+        # each demonstration's own answer is read by the completion rule
+        for q, a in d2l._MINERVA_DEMOS[1:]:
+            self.assertIsNotNone(d2l.math_completion_answer(a), q)
+
+    @unittest.skipUnless(os.path.exists(os.path.join(
+        os.environ.get('HF_HOME', os.path.expanduser('~/.cache/huggingface')),
+        'hub', 'datasets--HuggingFaceH4--MATH-500')),
+        'MATH-500 is not on this machine')
+    def test_math500_count(self):
+        items = d2l.math500_items()
+        self.assertEqual(len(items), 376)  # F25: counted at build
+
     def test_templates(self):
         """One prompt per format for every checkpoint: the chat prompt is
         the mid-training tokenizer's own chat template, and the
@@ -1712,6 +1906,254 @@ class SmolLM3AnswersTest(unittest.TestCase):
         self.assertEqual(list(r.loc['chat', 'score']), [1, 0, 0])
         self.assertEqual(list(r.loc['chat', 'forced']), [1, 1, 0])
         self.assertEqual(list(r.loc['chat', 'cut']), [False, True, False])
+
+    def test_score_smollm3_math(self):
+        """score_gsm8k with kind='math' under the rung's settings: the
+        completion (Minerva 4-shot, greedy, 1,024 tokens) stops at
+        'Problem:', the document end and every chat marker, as GSM8K's;
+        the chat reply (8,192 tokens) is sampled as GSM8K's with seeds of
+        its own (_math500_seed); fractions are compared by value; forced
+        answers are greedy and read from a box closed by '}$'."""
+        class SmolTok:
+            ids = {'<|end_of_text|>': 128001, '<|im_end|>': 128012}
+
+            def convert_tokens_to_ids(self, t):
+                return self.ids.get(t)
+
+            def decode(self, ids):
+                return decode_ids(ids)
+        items = [dict(id=f'test/algebra/{i}.json', question=f'q{i}',
+                      prompt=f'P{i}', reference='2/3') for i in range(3)]
+        replies = {
+            'completion': [Gen('...\nFinal Answer: The final answer is '
+                               '$\\frac{4}{6}$. I hope it is correct.',
+                               'stop', after='\n\nProblem:'),
+                           Gen('x = 3', 'stop', after='</think>'),
+                           Gen('\\boxed{0.5}', 'stop')],
+            'chat': [Gen('<think> a </think> \\boxed{\\dfrac{2}{3}}'),
+                     Gen('<think> long', 'length', 8192),
+                     Gen('<think> b </think> 0.66')],
+            'forced': [Gen('\\frac{2}{3}', 'stop')]}
+        calls = []
+
+        def generate(model, tok, prompts, max_new, **kw):
+            fmt = 'forced' if kw['stop'] == ['}$'] else 'chat' if prompts[
+                0].startswith('<|im_start|>') else 'completion'
+            calls.append((fmt, max_new, kw))
+            return replies[fmt]
+        cfg = d2l._SMOLLM3_ANSWERS['math500']
+        with mock.patch.object(d2l, 'generate', generate):
+            res = d2l.score_gsm8k(None, SmolTok(), items, budget=cfg[
+                'budget'], batch_size=cfg['batch'], force=cfg['force'],
+                decoding=cfg['decoding'], end_token='<|end_of_text|>',
+                kind='math')
+        comp, chat, forced = calls
+        self.assertEqual((comp[1], comp[2]['stop'], comp[2]['eos_token_ids'],
+                          comp[2]['batch_size']),
+                         (1024, ['Problem:', *d2l._CHAT_MARKS], [128001], 16))
+        self.assertEqual((chat[1], sorted(chat[2]['eos_token_ids']),
+                          chat[2]['batch_size']),
+                         (8192, [128001, 128012], 16))
+        self.assertEqual({k: chat[2][k] for k in ('strategy', 'temperature',
+                                                  'p', 'k')},
+                         d2l._CPT_GSM8K['decoding']['chat'])
+        seeds = [d2l._math500_seed(it['id']) for it in items]
+        self.assertEqual(chat[2]['seed'], seeds)
+        # a namespace of its own: an id GSM8K could hold draws other numbers
+        self.assertNotEqual(seeds, [d2l._gsm8k_seed(it['id'])
+                                    for it in items])
+        for c in (comp, forced):
+            self.assertEqual((c[2].get('strategy', 'greedy'), 'seed' in c[2]),
+                             ('greedy', False))
+        self.assertEqual((forced[1], forced[2]['batch_size']), (32, 8))
+        r = res.set_index(['format', 'item_id'])
+        self.assertEqual(list(r.loc['completion', 'score']), [1, 0, 0])
+        self.assertEqual(list(r.loc['completion', 'chat_tokens']),
+                         [False, True, False])
+        self.assertEqual(list(r.loc['chat', 'score']), [1, 0, 0])
+        self.assertEqual(list(r.loc['chat', 'forced']), [1, 1, 0])
+        self.assertEqual(list(r.loc['chat', 'cut']), [False, True, False])
+        with self.assertRaises(ValueError):
+            d2l.score_gsm8k(None, SmolTok(), items, kind='aime')
+
+    def test_math_sampled_settings(self):
+        """The rung's chat replies are sampled with GSM8K's decoding (the
+        Minerva completion and the forced answers greedy), its budgets
+        and batches are the pre-registered ones, the decoding and
+        _MATH_SCORER are in every cached identity (a greedy file is
+        refused), and the regeneration passes kind='math' and the
+        decoding to score_gsm8k."""
+        st = d2l._smollm3_settings('math500')
+        self.assertEqual(st['decoding'], d2l._jsonable(
+            d2l._CPT_GSM8K['decoding']))
+        self.assertNotIn('completion', st['decoding'])  # greedy
+        self.assertEqual(st['scorer'], d2l._jsonable(d2l._MATH_SCORER))
+        self.assertEqual((st['budget'], st['batch'], st['force']), (
+            dict(completion=1024, chat=8192),
+            dict(completion=16, chat=16, force=8), 32))
+        greedy = {k: v for k, v in st.items() if k != 'decoding'}
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(d2l, '_job_root', lambda: root):
+            d2l._smollm3_cached('mid', 'math500', dict(settings=greedy),
+                                lambda: pd.DataFrame({'x': [1]}))
+            with self.assertRaisesRegex(ValueError, 'settings'):
+                d2l._smollm3_cached('mid', 'math500', dict(settings=st),
+                                    None)
+        got = {}
+        items = [dict(id=str(i)) for i in range(3)]
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(d2l, '_job_root', lambda: root), \
+                mock.patch.object(d2l, '_smollm3_items', lambda t: items), \
+                mock.patch.object(d2l, 'score_gsm8k', lambda m, t, its, **kw:
+                                  got.update(kw, items=its) or pd.DataFrame(
+                                      dict(format=['chat'], item_id=['0']))), \
+                mock.patch.object(d2l, 'gsm8k_force', lambda m, t, its, res,
+                                  force, *a: got.update(
+                                      forced=(force, a)) or res):
+            res = d2l._smollm3_answers(lambda: None, 'mid', 'math500', None)
+            self.assertEqual(os.listdir(os.path.join(root, 'smollm3', 'mid')),
+                             ['math500.json.gz'])  # the replies file removed
+        self.assertEqual(got['force'], 0)
+        self.assertEqual(got['forced'], (32, (8, None, '<|end_of_text|>',
+                                              'math')))
+        self.assertEqual(got['decoding'], d2l._CPT_GSM8K['decoding'])
+        self.assertEqual((got['kind'], got['end_token'], got['items']),
+                         ('math', '<|end_of_text|>', items))
+        self.assertEqual((res['task'][0], res['checkpoint'][0]),
+                         ('math500', 'mid-training'))
+
+
+    def test_math_answer_forms(self):
+        """Review of the restored rung (item 4): the cheap, unambiguous
+        forms are read (a space before a box's brace, a period inside the
+        box, one variable and '=', a leading '+', a word unit after the
+        closing $, a squared \\text{} unit); a mixed number, a second '='
+        or a list stays None; _MATH_SCORER was raised for both formats."""
+        mp = d2l.math_prediction_value
+        for s, want in {'5.': '5', '\\frac{1}{2}.': '1/2', 'x = 5': '5',
+                        'x=-\\frac{2}{3}': '-2/3', '+5': '5',
+                        '+\\frac{1}{2}': '1/2', '$5$ cm': '5',
+                        '$12$ square units.': '12', '5 \\text{cm}^2': '5',
+                        '5\\text{ m}^{3}': '5', '5\\text{ cm}$': '5'}.items():
+            self.assertEqual(mp(s), want, s)
+        for s in ('2\\frac{1}{2}', 'x = y = 5', '1, 2', 'x = 5, y = 3',
+                  '$5$ and $6$', 'xy = 5', '5 \\text{cm}^x'):
+            self.assertIsNone(mp(s), s)
+        self.assertIsNone(d2l.math_value('5.'))  # references stay strict
+        self.assertEqual(d2l.math_chat_answer(
+            '<think> a </think> so \\boxed {5}', 'eos'), '5')
+        self.assertEqual(d2l.math_chat_answer(
+            '<think> a </think> \\boxed{7.}', 'eos'), '7')
+        self.assertEqual(d2l.math_completion_answer(
+            'Final Answer: The final answer is $5$ cm.'), '5')
+        self.assertEqual(d2l.math_completion_answer('so \\boxed {x = 4}'),
+                         '4')
+        self.assertEqual(d2l._MATH_SCORER, dict(completion=4, chat=3))
+
+    def test_math_items_checked(self):
+        """Review items 1 and 7: MATH-500's identity records the ids
+        SHA-1, the source revision, the Minerva shots' SHA-1 and the seed
+        rule; a changed subset or order, source pin or prompt raises
+        before anything is scored."""
+        cfg = d2l._SMOLLM3_ANSWERS['math500']
+        st = d2l._smollm3_settings('math500')
+        for k in ('ids', 'source', 'shots', 'sample_seed'):
+            self.assertEqual(st[k], cfg[k], k)
+        self.assertEqual(cfg['source'], d2l.PRETRAIN_SOURCES['math500'][2])
+        self.assertEqual(cfg['sample_seed'], 'crc32(math500:{id})')
+        self.assertEqual(d2l._math500_seed('test/a/1.json'),
+                         zlib.crc32(b'math500:test/a/1.json'))
+        self.assertEqual(cfg['shots'], hashlib.sha1(
+            d2l._minerva_shots().encode()).hexdigest())
+        items = [dict(id=str(i)) for i in range(376)]
+        good = dict(cfg, ids=d2l._ids_sha1(items))
+        with mock.patch.dict(d2l._SMOLLM3_ANSWERS, math500=good), \
+                mock.patch.object(d2l, 'score_gsm8k', None):
+            with mock.patch.object(d2l, 'math500_items', lambda: items):
+                self.assertEqual(d2l._smollm3_items('math500'), items)
+            with mock.patch.object(d2l, 'math500_items', lambda: items[::-1]):
+                with self.assertRaisesRegex(ValueError, 'MATH-500 items'):
+                    d2l._smollm3_items('math500')
+            with mock.patch.object(d2l, 'math500_items', lambda: items), \
+                    mock.patch.object(d2l, '_MINERVA_DEMOS',
+                                      d2l._MINERVA_DEMOS[:3]):
+                with self.assertRaisesRegex(ValueError, 'shots changed'):
+                    d2l._smollm3_items('math500')
+            with mock.patch.object(d2l, 'math500_items', lambda: items), \
+                    mock.patch.dict(d2l.PRETRAIN_SOURCES, math500=(
+                        'dataset', 'HuggingFaceH4/MATH-500', '0' * 40,
+                        'mit')):
+                with self.assertRaisesRegex(ValueError, 'source changed'):
+                    d2l._smollm3_items('math500')
+        try:
+            real = d2l.math500_items()
+        except Exception as e:  # the dataset is not on this machine
+            self.skipTest(f'MATH-500 not available: {e}')
+        self.assertEqual(d2l._ids_sha1(real), cfg['ids'])
+        self.assertEqual(len(d2l._smollm3_items('math500')), 376)
+
+    def test_replies_kept_through_forcing(self):
+        """Review item 6: the replies are cached before the forced pass,
+        so a failure there keeps them; a resumed run generates no reply
+        again, forces them, writes the same frame as one score_gsm8k call
+        and removes the replies file."""
+        class SmolTok:
+            ids = {'<|end_of_text|>': 128001, '<|im_end|>': 128012}
+
+            def convert_tokens_to_ids(self, t):
+                return self.ids.get(t)
+
+            def decode(self, ids):
+                return decode_ids(ids)
+        items = [dict(id=f'test/algebra/{i}.json', question=f'q{i}',
+                      prompt=f'P{i}', reference='2/3') for i in range(3)]
+        replies = {
+            'completion': [Gen('The final answer is $\\frac{2}{3}$.', 'stop',
+                               after='Problem:'), Gen('x', 'stop'),
+                           Gen('\\boxed {0.5}', 'stop')],
+            'chat': [Gen('<think> a </think> \\boxed{\\dfrac{2}{3}}'),
+                     Gen('<think> long', 'length', 8192),
+                     Gen('<think> b </think> 0.66')],
+            'forced': [Gen('\\frac{2}{3}', 'stop')]}
+        calls, fail = [], {}
+
+        def generate(model, tok, prompts, max_new, **kw):
+            fmt = 'forced' if kw['stop'] == ['}$'] else 'chat' if prompts[
+                0].startswith('<|im_start|>') else 'completion'
+            calls.append(fmt)
+            if fmt == 'forced' and fail.get('oom'):
+                raise torch.cuda.OutOfMemoryError('forcing')
+            return replies[fmt]
+        cfg = d2l._SMOLLM3_ANSWERS['math500']
+        with mock.patch.object(d2l, 'generate', generate):
+            want = d2l.score_gsm8k(None, SmolTok(), items, budget=cfg[
+                'budget'], batch_size=cfg['batch'], force=cfg['force'],
+                decoding=cfg['decoding'], end_token='<|end_of_text|>',
+                kind='math')
+        calls.clear()
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(d2l, '_job_root', lambda: root), \
+                mock.patch.object(d2l, '_smollm3_items', lambda t: items), \
+                mock.patch.object(d2l, 'generate', generate), \
+                warnings_as_errors():
+            folder = os.path.join(root, 'smollm3', 'mid')
+            fail['oom'] = True
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                d2l._smollm3_answers(lambda: None, 'mid', 'math500',
+                                     SmolTok())
+            self.assertEqual(calls, ['completion', 'chat', 'forced'])
+            self.assertEqual(os.listdir(folder), ['math500-replies.json.gz'])
+            fail['oom'], calls[:] = False, []
+            got = d2l._smollm3_answers(lambda: None, 'mid', 'math500',
+                                       SmolTok())
+            self.assertEqual(calls, ['forced'])  # no reply generated again
+            self.assertEqual(os.listdir(folder), ['math500.json.gz'])
+        clean = lambda v: None if isinstance(v, float) and np.isnan(v) else v
+        for col in want.columns:
+            self.assertEqual([clean(v) for v in got[col]],
+                             [clean(v) for v in want[col]], col)
+        self.assertEqual(list(got[got['format'] == 'chat']['forced']),
+                         [1, 1, 0])
 
 
 @contextlib.contextmanager
@@ -2607,17 +3049,22 @@ class PageCellsTest(unittest.TestCase):
         # SmolLM3's v1, whose cloze scores the v2 regeneration copies
         self.assertEqual(old & set(d2l.DATA_HUB),
                          {'lm-smollm3-trajectory-v1'})
+        # run 4: the results its runs write are registered after the runs
+        # (pending here); every other name is registered
+        pending = {'lm-cpt-runs-v4', 'lm-smollm3-trajectory-v3'}
         for name in ('cpt-qwen-manifest', 'cpt-traces-12m', 'cpt-traces-val',
                      'cpt-fwedu-replay-12m', 'cpt-t1', 'cpt-runs',
                      'smollm3-trajectory'):
-            self.assertIn(d2l.PRETRAIN_ARTIFACTS[name][0], d2l.DATA_HUB)
-        for name, new in (('cpt-runs', 'lm-cpt-runs-v3'),
+            key = d2l.PRETRAIN_ARTIFACTS[name][0]
+            if key not in pending:
+                self.assertIn(key, d2l.DATA_HUB)
+        for name, new in (('cpt-runs', 'lm-cpt-runs-v4'),
                           ('cpt-t1', 'lm-cpt-t1-v3'),
-                          ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v5'),
+                          ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v6'),
                           ('cpt-traces-12m', 'lm-traces-12m-v2'),
                           ('cpt-traces-val', 'lm-traces-val-v2'),
                           ('smollm3-trajectory',
-                           'lm-smollm3-trajectory-v2')):
+                           'lm-smollm3-trajectory-v3')):
             self.assertEqual(d2l.PRETRAIN_ARTIFACTS[name][0], new)
         with open(PAGE) as f:
             src = f.read()
@@ -3395,6 +3842,11 @@ class MixCorpusTest(unittest.TestCase):
         stack.enter_context(self.short_file())
         stack.enter_context(mock.patch.dict(builder.T2_OUT,
                                             unregistered=True))
+        # the fixture's collect file is a local test build, not the
+        # registered one (run 4 registered lm-cpt-short-qwen3-8b-v1)
+        stack.enter_context(mock.patch.dict(d2l.DATA_HUB, {
+            k: v for k, v in d2l.DATA_HUB.items()
+            if k != 'lm-cpt-short-qwen3-8b-v1'}, clear=True))
         fails = lambda m=mix, p=pairs, r=rows: [
             text for good, text in builder.check_mix(
                 d2l, split, m, p, targets, words_ending(1000), r)
@@ -3783,10 +4235,11 @@ class MixCorpusTest(unittest.TestCase):
         self.assertEqual((lic('t2'), lic('t1')),
                          ('Apache-2.0, MIT', 'Apache-2.0'))
         self.assertEqual(src('t1'), 'OpenThoughts3-1.2M, plain text')
-        # recipe 2's manifest is registered (2026-11-30); recipe 1's stays
-        # registered for the builder's comparisons
+        # run 4's manifest (Qwen3-8B short solutions) is registered; recipe
+        # 1's stays registered for the builder's comparisons
         self.assertEqual(d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'][0],
-                         'lm-cpt-qwen-manifest-v5')
+                         'lm-cpt-qwen-manifest-v6')
+        self.assertIn('lm-cpt-qwen-manifest-v6', d2l.DATA_HUB)
         self.assertIn(builder.RECIPE1_MANIFEST, d2l.DATA_HUB)
 
     def test_conversations_from_recipe1(self):

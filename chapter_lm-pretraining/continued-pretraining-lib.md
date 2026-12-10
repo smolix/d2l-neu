@@ -28,9 +28,10 @@ that the section explains in a sentence but does not show
   early general-loss gaps behind the cold-restart claims (`early_gaps`);
 - the SmolLM3 trajectory (`smollm3_trajectory`: the cloze suite, bits per
   byte with no prefix token on four domains, calibration and GSM8K in two
-  formats per checkpoint; the conditional GSM-Symbolic rung), the page's
-  live GSM8K check (`smollm3_gsm8k`), the changes between stages
-  (`stage_deltas`), the calibration table and the two plots.
+  formats per checkpoint; the conditional MATH-500 and GSM-Symbolic
+  rungs), the page's live GSM8K check (`smollm3_gsm8k`), the changes
+  between stages (`stage_deltas`, `answer_deltas`), the calibration table,
+  the MATH-500 table (`answer_table`) and the two plots.
 
 Every block is tagged `%%tab pytorch` and imports what it needs beyond the
 library preamble inside its functions (`transformers`, `huggingface_hub`,
@@ -158,8 +159,8 @@ d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1-notices'] = (  # licence notices
 The long jobs that `tools/lm_regen.py` runs (one card each): the four Qwen
 arms, their evaluation and merge (`cpt-qwen-evals`: the full evaluation
 sets, the suite and GSM8K in two formats for the base and every arm), the
-six SmolLM3 checkpoints, and the T1 arms (which also run as a notebook
-regeneration, about 75 minutes).
+six SmolLM3 checkpoints and the MATH-500 rung's three, and the T1 arms
+(which also run as a notebook regeneration, about 75 minutes).
 
 ```{.python .input #continued-pretraining-lib-jobs}
 %%tab pytorch
@@ -184,6 +185,13 @@ d2l.PRETRAIN_JOBS['smollm3-4'] = ('smollm3_trajectory',
                                   lambda: d2l._smollm3_call())
 d2l.PRETRAIN_JOBS['smollm3-5'] = ('smollm3_trajectory',
                                   lambda: d2l._smollm3_call())
+# the MATH-500 rung (_SMOLLM3_RUNGS), ruled in by the gate in run 4
+d2l.PRETRAIN_JOBS['smollm3-math-2'] = ('smollm3_trajectory',
+                                       lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-math-4'] = ('smollm3_trajectory',
+                                       lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-math-5'] = ('smollm3_trajectory',
+                                       lambda: d2l._smollm3_call())
 ```
 
 ## The Page's Calls
@@ -903,6 +911,31 @@ def gsm8k_force_prompt(prompt, text):
     close = '\n</think>' if opened and not closed else ''
     return prompt + text + close + '\n\n' + _GSM8K_CUE
 
+def _math500_seed(item_id):
+    """A MATH-500 item's sampling seed, as _gsm8k_seed's but in its own
+    namespace ('math500:'), so no MATH-500 id draws a GSM8K item's
+    numbers."""
+    import zlib
+    return zlib.crc32(f'math500:{item_id}'.encode())
+
+def _answer_rules(kind):
+    """How score_gsm8k reads and compares answers of kind 'gsm8k' (the
+    chain-of-thought format, stop at 'Q:', numbers compared as
+    extract_answer writes them, seeds _gsm8k_seed) or 'math' (MATH-500's
+    numeric subset: the Minerva format, stop at 'Problem:', values
+    compared as fractions, seeds _math500_seed)."""
+    if kind == 'gsm8k':
+        num = lambda t: d2l.extract_answer(t, 'gsm8k')
+        return dict(stop='Q:', completion=num, chat=gsm8k_chat_answer,
+                    force_stop='}', forced=num, seed=_gsm8k_seed)
+    if kind == 'math':
+        return dict(stop='Problem:', completion=math_completion_answer,
+                    chat=math_chat_answer, force_stop='}$',
+                    forced=lambda t: math_prediction_value(
+                        d2l.extract_answer('\\boxed{' + t + '}', 'boxed')),
+                    seed=_math500_seed)
+    raise ValueError(f"kind is 'gsm8k' or 'math', not {kind!r}")
+
 def _ended_at_mark(tokenizer, g):
     """Whether the completion reply g (a Generation) ended at a chat
     marker. generate cuts the text before the stop string that ended a
@@ -915,7 +948,7 @@ def _ended_at_mark(tokenizer, g):
 
 def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
                 budget=None, batch_size=None, chat_prompt=None, force=None,
-                end_token='<|endoftext|>', decoding=None):
+                end_token='<|endoftext|>', decoding=None, kind='gsm8k'):
     """GSM8K replies of model per item and format ('completion':
     the 8-shot prompt; 'chat': chat_prompt(question), by default
     gsm8k_chat_prompt): a DataFrame with format, item_id, score (exact
@@ -936,19 +969,22 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
     strategy and its settings}; a format without one, and the forced
     continuation, decode greedily; a sampled format draws one reply per
     item from the item's own seed (_gsm8k_seed) unless its entry gives
-    generate's seed."""
+    generate's seed. kind 'math' scores MATH-500 items (_answer_rules:
+    the stop 'Problem:' in place of 'Q:', MATH answers, _math500_seed)
+    in the same two formats."""
     budget = {**_CPT_GSM8K['budget'], **(budget or {})}
     batch = {**_GSM8K_BATCH, **(batch_size or {})}
     force = _CPT_GSM8K['force'] if force is None else force
     chat_prompt = chat_prompt or gsm8k_chat_prompt
-    num = lambda t: d2l.extract_answer(t, 'gsm8k')
+    rules = _answer_rules(kind)
     ids = {m: tokenizer.convert_tokens_to_ids(m) for m in
            (end_token, '<|im_end|>')}
     rows = []
     for fmt in formats:
         if fmt == 'completion':  # a chat marker ends the reply, as 'Q:'
             prompts, stop, eos = ([it['prompt'] for it in items],
-                                  ['Q:', *_CHAT_MARKS], [ids[end_token]])
+                                  [rules['stop'], *_CHAT_MARKS],
+                                  [ids[end_token]])
         elif fmt == 'chat':
             prompts, stop, eos = ([chat_prompt(it['question'])
                                    for it in items], None, list(ids.values()))
@@ -956,18 +992,18 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
             raise ValueError(f"format is 'completion' or 'chat', not {fmt!r}")
         how = dict((decoding or {}).get(fmt) or {})
         if how.get('strategy', 'greedy') != 'greedy':
-            how.setdefault('seed', [_gsm8k_seed(it['id']) for it in items])
+            how.setdefault('seed', [rules['seed'](it['id'])
+                                    for it in items])
         gens = d2l.generate(model, tokenizer, prompts, budget[fmt],
                             eos_token_ids=eos, stop=stop,
                             batch_size=batch[fmt], **how)
         if fmt == 'chat':  # forced below (gsm8k_force)
-            preds = [gsm8k_chat_answer(g.text, g.finish_reason)
-                     for g in gens]
+            preds = [rules['chat'](g.text, g.finish_reason) for g in gens]
             forced, more_text = list(preds), [None] * len(gens)
             marked = [any(m in g.text for m in _CHAT_MARKS) for g in gens]
         else:  # the reply has ended at its first chat marker
             # guard: generate already stops at the markers and cuts them
-            preds = [num(g.text[:min(
+            preds = [rules['completion'](g.text[:min(
                 [g.text.find(m) for m in _CHAT_MARKS if m in g.text],
                 default=None)]) for g in gens]
             forced, more_text = preds, [None] * len(gens)
@@ -985,10 +1021,10 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
     res = pd.DataFrame(rows, columns=[c for c in _CPT_COLUMNS['gsm8k']
                                       if c != 'arm'] + _GSM8K_TEXT)
     return gsm8k_force(model, tokenizer, items, res, force, batch['force'],
-                       chat_prompt, end_token) if force else res
+                       chat_prompt, end_token, kind) if force else res
 
 def gsm8k_force(model, tokenizer, items, res, force=None, batch_size=None,
-                chat_prompt=None, end_token='<|endoftext|>'):
+                chat_prompt=None, end_token='<|endoftext|>', kind='gsm8k'):
     """Budget forcing (see score_gsm8k) of res's chat rows without an
     answer of their own (cut at the budget, or a think block never
     closed), in res's row order and batch_size (default
@@ -996,10 +1032,13 @@ def gsm8k_force(model, tokenizer, items, res, force=None, batch_size=None,
     up to the box's closing brace; returns a copy of res with forced,
     forced_pred and forced_text set for those rows. res is score_gsm8k's
     frame computed with force=0, or the frames of item shards concatenated
-    in item order, which gives the forced rows the batches of one run."""
+    in item order, which gives the forced rows the batches of one run.
+    kind 'math': MATH-500's forced answers (_answer_rules: the box closed
+    by '}$', the value compared as a fraction)."""
     force = _CPT_GSM8K['force'] if force is None else force
     batch_size = batch_size or _GSM8K_BATCH['force']
     chat_prompt = chat_prompt or gsm8k_chat_prompt
+    rules = _answer_rules(kind)
     eos = [tokenizer.convert_tokens_to_ids(m)
            for m in (end_token, '<|im_end|>')]
     item = {it['id']: it for it in items}
@@ -1014,9 +1053,10 @@ def gsm8k_force(model, tokenizer, items, res, force=None, batch_size=None,
             model, tokenizer, [gsm8k_force_prompt(
                 chat_prompt(item[res.at[r, 'item_id']]['question']),
                 res.at[r, 'text']) for r in todo], force,
-            eos_token_ids=eos, stop=['}'], batch_size=batch_size)
+            eos_token_ids=eos, stop=[rules['force_stop']],
+            batch_size=batch_size)
         for r, m in zip(todo, more):
-            fp = d2l.extract_answer(m.text, 'gsm8k')
+            fp = rules['forced'](m.text)
             ref = item[res.at[r, 'item_id']]['reference']
             res.at[r, 'forced'] = float(fp is not None and fp == ref)
             res.at[r, 'forced_pred'] = fp
@@ -2082,17 +2122,25 @@ The table's `forced` column is the chat accuracy with forced answers
 and `cut` the share of chat replies stopped at the budget; a cut reply
 scores 0 in `chat`, so `chat / (1 - cut)` is the accuracy of the
 replies that were not cut. A gate on the first 100 GSM8K items decides
-the conditional rungs. The harder MATH-500 rung, run only if LC 64K or
-mid-training scored above 85% under ChatML or the two within 5 points,
-did not run on the gate's `chat` column (84% and 63%); with forced
-answers mid-training is at 93% and the rule would fire, so the removal
-holds only if the author's ruling on the chat budget keeps SmolLM3's
-`chat` at 4,096 tokens (the 2026-11-28 ruling; on 2026-11-29 the Qwen
-arms' claim 13 moved to 16,384 tokens and sampled chat replies, SmolLM3's
-settings were left unchanged; on 2026-12-09 SmolLM3's chat replies became
-sampled too, at 4,096 tokens, so the gate numbers above are greedy ones);
-commit `4b08ffe6d`
-holds the rung's code. `smollm3-symbolic`, a part of the same merge
+the conditional rungs (S/fix/gates/smollm3_gate.py, plan F26). The
+harder MATH-500 rung runs if LC 64K or mid-training scores above 85%
+under ChatML or the two within 5 points. On greedy chat replies it did
+not fire (84% and 63%; commit `d78128bd6` removed its code); on run 4's
+sampled replies (author ruling 2026-12-09) it fires (LC 64K 73%,
+mid-training 70%), so `smollm3-math-2`, `-4` and `-5`, parts of the same
+merge, score MATH-500's numeric subset (`math500_items`, 376 problems)
+in both formats for stage 3, LC 64K and mid-training: the 4-shot Minerva
+prompt, greedy, 1,024 new tokens, stopped at `Problem:`, the document end
+or a chat marker; the chat turn sampled as GSM8K's (seeds from
+`_math500_seed`, a namespace of their own), 8,192 new tokens, 16 replies
+at a time (16 x 8,492 positions of 72 KiB, about 9 GiB of cache); forced
+answers greedy, read from a box closed by `}$`. A prediction loses `\$`,
+`\%`, a degree sign or a trailing `\text{}` unit before it is compared
+as a fraction (`math_prediction_value`; references stay strict). Each
+checkpoint's replies are cached under the settings and `_MATH_SCORER`
+(`math500.json.gz`), reported per checkpoint by `answer_table` and as
+paired changes S3 → LC64K and LC64K → mid by `answer_deltas`.
+`smollm3-symbolic`, a part of the same merge
 once its name is in `PRETRAIN_RERUN_NAMES` (with `PRETRAIN_JOBS` and
 `_RERUN_ARTIFACT` entries like `smollm3-0`'s), runs only if the full
 GSM8K shows a chat gain of mid-training over LC 64K whose interval
@@ -2153,11 +2201,27 @@ _SMOLLM3_ANSWERS = {  # task: its items and what score_gsm8k is given
                                                   chat=4096),
                          force=32, batch=dict(completion=32, chat=32,
                                               force=8),
-                         decoding=_CPT_GSM8K['decoding'])}
+                         decoding=_CPT_GSM8K['decoding']),
+    'math500': dict(budget=dict(completion=1024, chat=8192), force=32,
+                    batch=dict(completion=16, chat=16, force=8),
+                    decoding=_CPT_GSM8K['decoding'],
+                    sample_seed='crc32(math500:{id})',  # _math500_seed
+                    source='6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be',
+                    shots='e502abc0c18a67c2025882abd60918552e37fd51',
+                    ids='6f7c68ad46438322803ded5d83d43a21082926e7')}
 
 #@save
 _SMOLLM3_RUNGS = {  # conditional regeneration: (task, checkpoints)
+    'smollm3-math-2': ('math500', ('stage3',)),
+    'smollm3-math-4': ('math500', ('lc64k',)),
+    'smollm3-math-5': ('math500', ('mid',)),
     'smollm3-symbolic': ('gsm-symbolic', ('lc64k', 'mid'))}
+
+#@save
+_MATH_SCORER = dict(  # per format: raise when math_value or its rules change
+    completion=4,  # 3: stops at the chat marks (run 4), as GSM8K's;
+    # 4: lenient answer forms (math_prediction_value, _math_box)
+    chat=3)  # math_chat_answer, the box, forcing; 3: lenient answer forms
 
 #@save
 _BPB_SCORER = 1  # raise when _scored_doc, _doc_stats or _logit_stats change
@@ -2174,6 +2238,40 @@ _SMOLLM3_V1_PINS = {  # the revisions lm-smollm3-trajectory-v1 scored
     'lc32k': '24cc7e71eb21218315ef02c257b192cdd263b302',
     'lc64k': 'd4d10f417b85b7e385c163118183748bd67a34f6',
     'mid': '0485ec16b618f88f6dbb27b23dbdecca1d6a1cdd'}
+
+#@save
+_MINERVA_DEMOS = [  # the 4-shot MATH prompt after Lewkowycz et al. (2022)
+    ('Find the domain of the expression  $\\frac{\\sqrt{x-2}}'
+     '{\\sqrt{5-x}}$.',
+     'The expressions inside each square root must be non-negative. '
+     'Therefore, $x-2 \\ge 0$, so $x\\ge2$, and $5 - x \\ge 0$, so '
+     '$x \\le 5$. Also, the denominator cannot be equal to zero, so '
+     '$5-x>0$, which gives $x<5$. Therefore, the domain of the expression '
+     'is $\\boxed{[2,5)}$.\nFinal Answer: The final answer is $[2,5)$. I '
+     'hope it is correct.'),
+    ('If $\\det \\mathbf{A} = 2$ and $\\det \\mathbf{B} = 12,$ then find '
+     '$\\det (\\mathbf{A} \\mathbf{B}).$',
+     'We have that $\\det (\\mathbf{A} \\mathbf{B}) = (\\det \\mathbf{A})'
+     '(\\det \\mathbf{B}) = (2)(12) = \\boxed{24}.$\nFinal Answer: The '
+     'final answer is $24$. I hope it is correct.'),
+    ('Terrell usually lifts two 20-pound weights 12 times. If he uses two '
+     '15-pound weights instead, how many times must Terrell lift them in '
+     'order to lift the same total weight?',
+     'If Terrell lifts two 20-pound weights 12 times, he lifts a total of '
+     '$2\\cdot 12\\cdot20=480$ pounds of weight.  If he lifts two 15-pound '
+     'weights instead for $n$ times, he will lift a total of '
+     '$2\\cdot15\\cdot n=30n$ pounds of weight.  Equating this to 480 '
+     'pounds, we can solve for $n$:\n\\begin{align*}\n30n&=480\\\\\n'
+     '\\Rightarrow\\qquad n&=480/30=\\boxed{16}\n\\end{align*}\nFinal '
+     'Answer: The final answer is $16$. I hope it is correct.'),
+    ('If the system of equations\n\n\\begin{align*}\n6x-4y&=a,\\\\\n'
+     '6y-9x &=b.\n\\end{align*}has a solution $(x, y)$ where $x$ and $y$ '
+     'are both nonzero, find $\\frac{a}{b},$ assuming $b$ is nonzero.',
+     'If we multiply the first equation by $-\\frac{3}{2}$, we obtain\n\n'
+     '$$6y-9x=-\\frac{3}{2}a.$$Since we also know that $6y-9x=b$, we have'
+     '\n\n$$-\\frac{3}{2}a=b\\Rightarrow\\frac{a}{b}=\\boxed{-\\frac{2}'
+     '{3}}.$$\nFinal Answer: The final answer is $-\\frac{2}{3}$. I hope '
+     'it is correct.')]
 
 #@save
 def _smollm3_call():
@@ -2332,6 +2430,110 @@ def _smollm3_docs(model, tokenizer, texts):
     out['bpb'] = out['nll_t1'] / (math.log(2) * out['bytes'])
     return out
 
+def math_value(s):
+    """An answer that is a number, as a canonical string ('-5', '2/3',
+    '5/4' for 1.25): an integer, a decimal or a simple fraction (a/b,
+    \\frac{a}{b}, \\dfrac, \\tfrac, \\frac34; a sign before any of them),
+    after removing $ signs, LaTeX spacing (\\!, \\,, \\;) and thousands
+    separators (1,000 or 1{,}000); None for anything else (a unit, a
+    variable, a list, a root, pi)."""
+    from fractions import Fraction
+    if s is None:
+        return None
+    t = str(s).strip()
+    for junk in ('$', '\\!', '\\,', '\\;', '{,}'):
+        t = t.replace(junk, '' if junk != '{,}' else ',')
+    t = t.replace(' ', '').replace('\u2212', '-')
+    m = (re.fullmatch(r'(-?)\\[dt]?frac\{(-?\d+)\}\{(-?\d+)\}', t)
+         or re.fullmatch(r'(-?)\\[dt]?frac(\d)(\d)', t)
+         or re.fullmatch(r'(-?)(\d+)/(\d+)', t))
+    if m:
+        if int(m.group(3)) == 0:
+            return None
+        v = Fraction(int(m.group(2)), int(m.group(3)))
+        v = -v if m.group(1) else v
+    elif re.fullmatch(r'-?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?|-?\.\d+', t):
+        v = Fraction(t.replace(',', ''))
+    else:
+        return None
+    return str(v.numerator) if v.denominator == 1 else \
+        f'{v.numerator}/{v.denominator}'
+
+def math_prediction_value(s):
+    """math_value of a model's answer after removing what may follow or
+    precede a number in it: \\$ and \\%, a degree sign (^\\circ), a
+    trailing unit in \\text{}, \\mbox{} or \\mathrm{}, also squared or
+    cubed ('5\\text{ cm}' and '5 \\text{cm}^2' are 5), a word unit after
+    the closing $ ('$5$ cm'), a trailing period, one variable and '='
+    before the value ('x = 5') and a leading '+'. A mixed number, a list or
+    a second '=' stays None. References stay strict (math500_items keeps
+    only bare numbers)."""
+    if s is None:
+        return None
+    t = str(s).strip()
+    m = re.fullmatch(r'\$([^$]*)\$\s*[A-Za-z][A-Za-z ]*\.?', t)
+    t = m.group(1) if m else t  # '$5$ cm': the math before a word unit
+    for junk in ('\\$', '\\%', '%', '^\\circ', '^{\\circ}', '\\circ'):
+        t = t.replace(junk, '')
+    t = re.sub(r'(?<=[\d}.])\s*\\(?:text|textrm|mbox|mathrm)\s*\{[^{}]*\}'
+               r'(?:\^\{?[23]\}?)?\s*\$?\s*$', '', t.strip())
+    t = t.strip().rstrip('.').strip()
+    t = re.sub(r'^[A-Za-z]\s*=\s*', '', t)  # one variable: 'x = 5'
+    t = re.sub(r'^\+\s*(?=[\d.\\])', '', t)
+    return math_value(t)
+
+def _math_box(text):
+    """The content of the last \\boxed{} of text ('\\boxed {5}' too), or
+    None."""
+    return d2l.extract_answer(re.sub(r'\\boxed\s+\{', r'\\boxed{', text),
+                              'boxed')
+
+def math_completion_answer(text):
+    """The answer of a Minerva-format completion: the math_prediction_value
+    of what follows its last 'final answer is' (up to '. I hope' or the
+    line's end), else of its last \\boxed{}."""
+    m = list(re.finditer(r'final answer is\s*(.*?)(?:\.\s*I hope|\n|$)',
+                         text, re.I))
+    v = math_prediction_value(m[-1].group(1).strip().rstrip('.')) \
+        if m else None
+    return v if v is not None else math_prediction_value(_math_box(text))
+
+def math_chat_answer(text, finish_reason):
+    """The answer of a chat reply to a MATH problem, or None: none for a
+    reply cut at the budget or with a think block never closed (as
+    gsm8k_chat_answer); else, after the last </think>, the
+    math_prediction_value of the last \\boxed{}, else
+    math_completion_answer's."""
+    opened, closed = _think_state(text)
+    if finish_reason == 'length' or (opened and not closed):
+        return None
+    tail = text.split('</think>')[-1]
+    v = math_prediction_value(_math_box(tail))
+    return v if v is not None else math_completion_answer(tail)
+
+def _minerva_shots():
+    """The 4-shot Minerva prefix of every MATH-500 completion prompt."""
+    return ''.join(f'Problem:\n{q}\n\nSolution: {a}\n\n'
+                   for q, a in _MINERVA_DEMOS)
+
+def math500_items():
+    """The MATH-500 problems whose reference answer is a number
+    (math_value is not None), as gsm8k_items: dicts with id (the unique
+    id), question, reference (canonical) and the 4-shot Minerva prompt
+    ('Problem:' / 'Solution:')."""
+    from huggingface_hub import hf_hub_download
+    _, repo, rev, _ = d2l.PRETRAIN_SOURCES['math500']
+    with d2l._quiet():
+        path = hf_hub_download(repo, d2l.PRETRAIN_SOURCE_FILES['math500'][0],
+                               repo_type='dataset', revision=rev)
+    with open(path, encoding='utf-8') as f:
+        rows = [json.loads(line) for line in f]
+    shots = _minerva_shots()
+    return [dict(id=r['unique_id'], question=r['problem'],
+                 reference=math_value(r['answer']),
+                 prompt=f'{shots}Problem:\n{r["problem"]}\n\nSolution:')
+            for r in rows if math_value(r['answer']) is not None]
+
 def gsm_symbolic_items(instances=5):
     """GSM-Symbolic (apple/GSM-Symbolic, chapter 18's gsm-symbolic-test,
     CC BY-NC-ND 4.0: read at run time, never stored): instances 0 to
@@ -2356,17 +2558,29 @@ def _ids_sha1(items):
                         ).hexdigest()
 
 def _smollm3_items(task):
-    """The items of a reasoning task of _SMOLLM3_ANSWERS. GSM8K's are
-    checked against the SHA-1 of the ids in order that the settings
-    record (in every cached and merged identity), so that a changed
-    subset or order of chapter 18's items is refused, not scored or
-    paired with the committed replies of other items."""
+    """The items of a reasoning task of _SMOLLM3_ANSWERS. GSM8K's and
+    MATH-500's are checked against the SHA-1 of the ids in order that the
+    settings record (in every cached and merged identity), MATH-500's
+    also against the source revision and the SHA-1 of the Minerva shots,
+    so that a changed subset, order, source or prompt is refused, not
+    scored or paired with the committed replies of other items."""
     cfg = _SMOLLM3_ANSWERS[task]
-    if task != 'gsm8k':
+    if task == 'gsm-symbolic':
         return gsm_symbolic_items(cfg['instances'])
-    items = gsm8k_items(cfg['n'], cfg['seed'])
+    if task == 'math500':  # the source pin and the Minerva shots as well
+        got = dict(source=d2l.PRETRAIN_SOURCES['math500'][2],
+                   shots=hashlib.sha1(_minerva_shots().encode()).hexdigest())
+        for k, v in got.items():
+            if v != cfg[k]:
+                raise ValueError(f'the MATH-500 {k} changed ({v}, the '
+                                 f"settings record {cfg[k]}): regenerate "
+                                 'the SmolLM3 MATH-500 answers')
+        items = math500_items()
+    else:
+        items = gsm8k_items(cfg['n'], cfg['seed'])
     if _ids_sha1(items) != cfg['ids']:
-        raise ValueError('the GSM8K items changed (ids SHA-1 '
+        name = 'MATH-500' if task == 'math500' else 'GSM8K'
+        raise ValueError(f'the {name} items changed (ids SHA-1 '
                          f'{_ids_sha1(items)}, the settings record '
                          f"{cfg['ids']}): regenerate the SmolLM3 answers")
     return items
@@ -2389,21 +2603,44 @@ def _smollm3_cached(name, what, ident, compute):
 def _smollm3_settings(task):
     """The settings a cached or merged answer file of task records
     (decoding and both formats' scorer versions included)."""
-    return d2l._jsonable(dict(_SMOLLM3_ANSWERS[task], scorer=_GSM8K_SCORER,
+    scorer = _MATH_SCORER if task == 'math500' else _GSM8K_SCORER
+    return d2l._jsonable(dict(_SMOLLM3_ANSWERS[task], scorer=scorer,
                               tokenizer=d2l.PRETRAIN_SOURCES[
                                   'smollm3-mid'][2]))
 
 def _smollm3_answers(model, name, task, tokenizer):
     """score_gsm8k of checkpoint name on task (its settings in
     _SMOLLM3_ANSWERS), cached per checkpoint, with task and checkpoint
-    columns."""
+    columns. The replies (score_gsm8k with force=0) are cached first
+    (<task>-replies.json.gz, removed once the forced file is written), so
+    a failure in the forced pass (gsm8k_force) keeps hours of replies and
+    a resumed run forces them without generating them again."""
     cfg = _SMOLLM3_ANSWERS[task]
-    res = _smollm3_cached(name, task, dict(pin=d2l.PRETRAIN_SOURCES[
-        f'smollm3-{name}'][2], settings=_smollm3_settings(task)),
-        lambda: score_gsm8k(model(), tokenizer, _smollm3_items(task),
-                            budget=cfg['budget'], batch_size=cfg['batch'],
-                            force=cfg['force'], decoding=cfg['decoding'],
-                            end_token='<|end_of_text|>'))
+    ident = dict(pin=d2l.PRETRAIN_SOURCES[f'smollm3-{name}'][2],
+                 settings=_smollm3_settings(task))
+    kind, end = ('math' if task == 'math500' else 'gsm8k'), '<|end_of_text|>'
+    held = {}
+
+    def items():
+        if 'i' not in held:
+            held['i'] = _smollm3_items(task)
+        return held['i']
+
+    def answers():
+        raw = _smollm3_cached(name, f'{task}-replies', dict(
+            ident, forced=False), lambda: score_gsm8k(
+                model(), tokenizer, items(), budget=cfg['budget'],
+                batch_size=cfg['batch'], force=0, decoding=cfg['decoding'],
+                end_token=end, kind=kind))
+        raw = raw.astype({c: object for c in ('forced_pred', 'forced_text')
+                          if c in raw})  # read back: NaN columns
+        return gsm8k_force(model(), tokenizer, items(), raw, cfg['force'],
+                           cfg['batch']['force'], None, end, kind)
+    res = _smollm3_cached(name, task, ident, answers)
+    replies = os.path.join(d2l._job_root(), 'smollm3', name,
+                           f'{task}-replies.json.gz')
+    if os.path.exists(replies):
+        os.remove(replies)
     return res.assign(task=task, checkpoint=_SMOLLM3[name][0])
 
 def _smollm3_cloze(name):
@@ -2482,8 +2719,8 @@ def _smollm3_point(name, texts):
                 texts=text_id)
 
 def _smollm3_rung(task, names):
-    """A conditional rung: task of _SMOLLM3_ANSWERS ('gsm-symbolic') for
-    checkpoints names, in both formats."""
+    """A conditional rung: task of _SMOLLM3_ANSWERS ('math500' or
+    'gsm-symbolic') for checkpoints names, in both formats."""
     chat_tok, out = _smollm3_tokenizer('mid'), []
     for name in names:
         held = {}
@@ -2557,9 +2794,10 @@ def smollm3_trajectory(names):
     web, science, book and traces (seen); bpb: those four columns; items:
     per-item cloze scores; docs: per document its bytes, scored tokens,
     summed NLL at each temperature of _SMOLLM3_TEMPS, entropy and top-1
-    count; answers: per item and format GSM8K (and the conditional rung's
-    GSM-Symbolic) scores. The committed full-set result
-    (regenerations smollm3-0 to smollm3-5, one checkpoint each)."""
+    count; answers: per item and format GSM8K (and the conditional rungs'
+    MATH-500 or GSM-Symbolic) scores. The committed full-set result
+    (regenerations smollm3-0 to smollm3-5, one checkpoint each, and the
+    rungs ruled in: smollm3-math-2, -4 and -5)."""
     names = list(names)
     order = list(_smollm3_call()['names'])
     held = {}
@@ -2578,6 +2816,8 @@ def smollm3_trajectory(names):
         if rung in d2l.PRETRAIN_RERUN_NAMES:  # ruled in by the gate (F26)
             parts[rung] = (lambda task=task, ckpts=ckpts: _smollm3_rung(
                 task, ckpts), dict(task=task, checkpoints=list(ckpts),
+                                   pins={c: d2l.PRETRAIN_SOURCES[
+                                       f'smollm3-{c}'][2] for c in ckpts},
                                    settings=_smollm3_settings(task)))
     config = dict(names=names, **bpb, cloze=_SMOLLM3_CLOZE,
                   gsm8k=_smollm3_settings('gsm8k'),
@@ -2655,16 +2895,41 @@ def _answer_wide(traj, task, fmt, value='score'):
     return a.pivot_table(index='item_id', columns='checkpoint',
                          values=value)
 
+def answer_table(traj, task):
+    """Per checkpoint of traj that has task's answers (in the table's
+    order): n (items), 8-shot and chat accuracy, chat accuracy with forced
+    answers, and cut, the share of chat replies stopped at the budget (the
+    trajectory table's columns for GSM8K)."""
+    a = traj.answers[traj.answers['task'] == task]
+    cols = ['checkpoint', 'n', '8-shot', 'chat', 'forced', 'cut']
+    if not len(a):
+        return pd.DataFrame(columns=cols)
+    g = a.groupby(['checkpoint', 'format'])[['score', 'forced', 'cut']
+                                            ].mean().unstack('format')
+    label = [c for c in traj.table['checkpoint'] if c in g.index]
+    get = lambda col, fmt: g[col, fmt].reindex(label).to_numpy() if (
+        col, fmt) in g else np.full(len(label), np.nan)
+    n = a.groupby('checkpoint')['item_id'].nunique().reindex(label)
+    return pd.DataFrame({'checkpoint': label, 'n': n.to_numpy(),
+                         '8-shot': get('score', 'completion'),
+                         'chat': get('score', 'chat'),
+                         'forced': get('forced', 'chat'),
+                         'cut': get('cut', 'chat')}, columns=cols)
+
 def answer_deltas(traj, task, pairs=None, n_boot=2000, seed=0):
     """Paired changes (points, items paired, 95% bootstrap interval) of
-    task's 8-shot and chat accuracy between checkpoint pairs (a, b), by
-    default each checkpoint holding task against the next one that does:
-    columns transition, completion, chat, each
-    with _lo and _hi."""
-    cols = ['transition'] + [f'{k}{q}' for k in ('completion', 'chat')
+    task's 8-shot and chat accuracy and its chat accuracy with forced
+    answers between checkpoint pairs (a, b), by default each checkpoint
+    holding task against the next one that does (for the MATH-500 rung:
+    S3 → LC64K, which spans the two long-context stages, and LC64K →
+    mid): columns transition, completion, chat, forced, each with _lo
+    and _hi."""
+    cols = ['transition'] + [f'{k}{q}' for k in ('completion', 'chat',
+                                                 'forced')
                              for q in ('', '_lo', '_hi')]
     wide = {fmt: _answer_wide(traj, task, fmt)
             for fmt in ('completion', 'chat')}
+    wide['forced'] = _answer_wide(traj, task, 'chat', 'forced')
     if pairs is None:
         held = set().union(*(w.columns for w in wide.values()))
         have = [c for c in traj.table['checkpoint'] if c in held]
@@ -2800,15 +3065,21 @@ def smollm3_calibration(traj):
 def plot_smollm3(traj):
     """Across the checkpoints: accuracy (left; the cloze mean with its 95%
     interval over items, every task weighing the same, the six cloze
-    tasks as thin lines, GSM8K 8-shot and chat) and bits per byte per
-    domain (right)."""
+    tasks as thin lines, GSM8K 8-shot and chat, and MATH-500's where the
+    rung scored it) and bits per byte per domain (right)."""
     import warnings
     fig, (ax1, ax2) = d2l.plt.subplots(1, 2, figsize=(8, 3.2))
     t = traj.table
     x = np.arange(len(t))
-    d2l.plot(x, [t['cloze'], t['8-shot'], t['chat']], None, 'accuracy',
-             legend=['cloze mean', 'GSM8K 8-shot', 'GSM8K chat'],
-             fmts=('o-', 's--', '^-.'), axes=ax1,
+    ys, legend = [t['cloze'], t['8-shot'], t['chat']], [
+        'cloze mean', 'GSM8K 8-shot', 'GSM8K chat']
+    m = answer_table(traj, 'math500').set_index('checkpoint').reindex(
+        t['checkpoint'])
+    if m['chat'].notna().any():  # points only where the rung ran
+        ys += [m['8-shot'].to_numpy(float), m['chat'].to_numpy(float)]
+        legend += ['MATH-500 8-shot', 'MATH-500 chat']
+    d2l.plot(x, ys, None, 'accuracy', legend=legend,
+             fmts=('o-', 's--', '^-.', 'x:', '+:'), axes=ax1,
              figsize=(8, 3.2))
     per = traj.items.groupby(['checkpoint', 'task'])['score'].mean()
     for task in SMOLLM3_TASKS:

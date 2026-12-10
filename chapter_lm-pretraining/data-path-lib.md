@@ -135,8 +135,10 @@ PRETRAIN_RERUN_NAMES = (  # every regeneration name of the chapter
     'gemm-sweep', 'lowp-runs', 'lowp-blackwell',
     'cpt-t1', 'cpt-qwen-A', 'cpt-qwen-B', 'cpt-qwen-C', 'cpt-qwen-A2',
     'cpt-qwen-evals', 'smollm3-0', 'smollm3-1', 'smollm3-2', 'smollm3-3',
-    'smollm3-4', 'smollm3-5',  # smollm3-symbolic joins here (and in
-    # _RERUN_ARTIFACT, PRETRAIN_JOBS) if 21.4's full GSM8K rules it in
+    'smollm3-4', 'smollm3-5',
+    'smollm3-math-2', 'smollm3-math-4', 'smollm3-math-5',  # 21.4's gate
+    # ruled the MATH-500 rung in (run 4); smollm3-symbolic joins here (and
+    # in _RERUN_ARTIFACT, PRETRAIN_JOBS) if 21.4's full GSM8K rules it in
     # (_SMOLLM3_RUNGS)
     'lc-t1', 'lc-zeroshot', 'lc-reference', 'lc-probe', 'lc-t2-pi',
     'lc-t2-yarn', 'lc-t2-prog', 'lc-t2-pi-s1', 'lc-t2-pi-s2',
@@ -161,6 +163,7 @@ _RERUN_ARTIFACT = {  # regeneration name: the load name of what it writes
     'cpt-qwen-B': 'cpt-runs', 'cpt-qwen-C': 'cpt-runs',
     'cpt-qwen-A2': 'cpt-runs', 'cpt-qwen-evals': 'cpt-runs',
     **{f'smollm3-{i}': 'smollm3-trajectory' for i in range(6)},
+    **{f'smollm3-math-{i}': 'smollm3-trajectory' for i in (2, 4, 5)},
     'lc-t1': 'lc-t1', 'lc-zeroshot': 'lc-zeroshot',
     'lc-reference': 'lc-reference', 'lc-probe': 'lc-probe',
     **{n: 'lc-evals' for n in ('lc-t2-pi', 'lc-t2-yarn', 'lc-t2-prog',

@@ -122,7 +122,8 @@ RERUN_NAMES = (
     'ladder-evals',
     'gemm-sweep', 'lowp-runs', 'lowp-blackwell', 'cpt-t1', 'cpt-qwen-A',
     'cpt-qwen-B', 'cpt-qwen-C', 'cpt-qwen-A2', 'cpt-qwen-evals', 'smollm3-0', 'smollm3-1',
-    'smollm3-2', 'smollm3-3', 'smollm3-4', 'smollm3-5', 'lc-t1',
+    'smollm3-2', 'smollm3-3', 'smollm3-4', 'smollm3-5', 'smollm3-math-2',
+    'smollm3-math-4', 'smollm3-math-5', 'lc-t1',
     'lc-zeroshot', 'lc-reference', 'lc-probe', 'lc-t2-pi', 'lc-t2-yarn',
     'lc-t2-prog', 'lc-t2-pi-s1', 'lc-t2-pi-s2', 'lc-t2-yarn-s1',
     'lc-t2-yarn-s2', 'lc-t2-evals', 'decode-rates')

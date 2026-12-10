@@ -1,50 +1,43 @@
 # Memory and Storage Tiers
 :label:`sec_lm_memory_tiers`
 
-<!-- Author brief, copied verbatim from the Language Models part plan
-(docs/llm/language_models_part_plan.md, "5.4 Memory and Storage Tiers · T3 (T1 reduced)").
-Blueprint: docs/llm/blueprints/ch05_hardware.md section 5.3.
-The plan is a specification, not book text; this comment is replaced
-when the section is written.
+Every model that we have run in this book lived in one place. A call to
+`.to(device)` moved its weights into the memory of a GPU, and from then on
+everything that a step touched was there: the weights, the gradients, the
+state of the optimizer, the activations and, in serving, the key–value
+cache. We never had to defend this arrangement, because everything fit. At
+the end of :numref:`sec_lm_workload_hardware` it stopped fitting. The
+training state of Qwen3-8B, an open model with 8.2 billion parameters, came
+to several times the memory of the card that was to hold it.
 
-**Idea:** State can live on a slower and larger tier whenever the link to that tier moves it faster than the GPU consumes it, and the offload condition says which bytes qualify.
-**Opening:** The reader has the ladders of `subsec_hw-bytes` for one GPU and pinned host memory from `subsec_hw-cpu`. One concrete example: Qwen3-8B's optimizer state does not fit one 40 GB card, host memory on the node holds it twenty times over, and host memory is twenty times slower. The open question: which bytes of a workload (weights, optimizer state, activations, KV cache, dataset shards) can sit one tier down without stalling the GPU, and which cannot.
-**Teaches:**
-- Every tier with a measured bandwidth, latency, capacity and an ordinal cost rank: registers and shared memory, L2, HBM, host DDR5 and the coherent LPDDR5X of Grace-class nodes, CXL-attached memory, local NVMe, parallel file systems, object stores, hard disks; the table is a data file with a source and a date per row, and the plot overlays measured points on the book's ladders.
-- What lives where: weights, optimizer state and activations (training); the KV cache and its tiers in serving (HBM, then host memory, then shared SSD-backed stores); datasets and checkpoints (one sentence; 6.9 owns the checkpoint write).
-- Offloading as moving state down a tier: optimizer-state offload sends gradients down and updated weights up per step, so it hides behind compute only above a token count per step that depends on the link, not on the model size; the CPU's own Adam pass has the same form; KV reuse as load against recompute.
-- Data loading at scale: a node training at a million tokens per second reads two megabytes per second of text, so text pretraining is never storage-bound and the dataset path is about shard size, resumable cursors (4.1) and the per-open latency, not bandwidth; what is storage-bound is preprocessing (Chapter 3), multimodal data and checkpoints; streaming loaders over object stores in one sentence each.
-**Derivation:** The offload condition. A step of F FLOPs that needs B bytes from the far side of a link of bandwidth beta_l stalls unless F / P_eff >= B / beta_l, that is unless the FLOPs per byte moved exceed the link's ridge P_eff / beta_l; for optimizer-state offload with F = 6 N T and 2 N bytes per direction the condition is T >= P_eff / (3 beta_l), independent of N (blueprint ch05 5.3 D1). Smallest numeric case: with P_eff = 250 TFLOP/s and a pinned host link of 25 GB/s per direction the step needs at least about 3,300 tokens per GPU to hide the transfer; the CPU's Adam pass at about 30 bytes per parameter over host memory bandwidth adds its own threshold, which the cell prints. Second statement, checked in a cell: a read of s bytes at t(s) = alpha + s / beta achieves a fraction s / (alpha beta + s) of the bandwidth, so shards must exceed 9 alpha beta for 90% (blueprint 5.3 D3).
-**Notebook:**
-1. Question: do the measured tiers of one node place each byte of Qwen3-8B's training and serving state where the offload condition says it can go, and does a toy offloaded run cross from stalled to overlapped near the predicted token count?
-2. Measurements on the 8x A100 node, each under the microbenchmark contract with exact commands and tested parsers: host-to-device and device-to-host sweeps (pinned and pageable, per NUMA node, with `nvbandwidth` and `d2l.hw_h2d_bench`), NVMe sequential and random reads with `fio` at several block sizes and queue depths, GPUDirect Storage against a bounce buffer with `gdsio` (compatibility mode labelled as such), the shared file system and, if an endpoint exists, an object store.
-3. Fit alpha and beta per tier with `d2l.fit_alpha_beta` (weighted least squares, weights 1/t^2); print the 90% shard size per tier.
-4. The toy offloaded run: a 1B-parameter configuration with optimizer state in pinned host memory, step time against tokens per step; the crossover from stalled to overlapped against the predicted threshold (agreement within a factor of 1.5 is the test).
-5. KV load against recompute: for Qwen3-8B with 5.3's prefill model, the crossover prefix length per tier.
-6. Reduced T1 configuration: one build-box GPU, the build-box NVMe, pinned and pageable host copies, the Qwen3-0.6B state; `config.tier='T1'`.
-7. Claims that survive noise: the fitted tier bandwidths are within 20% of their specifications where a specification exists; the offloaded run crosses within the stated factor; the per-node text read rate is three orders of magnitude below NVMe bandwidth (a computed fact, checked by one measured epoch).
-**Figures:** `fig_lm_hw_tiers` (plot: measured bandwidth and latency per tier on the book's ladders); `fig_lm_hw_offload_condition` (plot: step time against tokens per step, stalled and overlapped regimes, predicted threshold); `fig_lm_hw_state_placement` (where each byte of training and serving state lives, by tier).
-**Restate / forward:** `subsec_hw-bytes`, `fig_bandwidth_ladder`, `fig_latency_ladder` (the ladders are extended, not re-derived); `subsec_hw-cpu` (pinned against pageable copies); the "Ridge point of a link" exercise of `sec_hardware` (a link has a ridge point: one sentence); `sec_read_write` (file layout is not re-taught); `subsec_mp-anatomy`; 4.1's `d2l.PackedStream` (shard format and cursor). Forward: 6.9 (checkpoint writes use these bandwidths).
-**Exercises:** 6 to 8. Derive the batch at which KV offload to host memory overlaps decode for Qwen3-8B (derive); derive the host memory bandwidth the CPU Adam pass needs at 8 GPUs per node (derive); measure the page-cache effect by reading a file twice with and without `O_DIRECT` (measure); measure NVMe random reads at queue depths 1, 8 and 32 (measure); check the shard-size rule against the fitted alpha and beta of the shared file system (check); open: a two-tier KV store for the serving engine of Chapter 13, with the crossover prefix as its admission rule.
-**Writer notes:** Pitfalls (blueprint 5.3): reading a file twice measures the page cache, use `O_DIRECT` or drop caches and say which; pageable copies are staged by the driver, so benchmarking only pinned memory overstates what `.to(device)` achieves; `nvbandwidth` under-reports with small buffers (use at least 512 MiB); NVMe "is fast" for large sequential reads at high queue depth only; GPUDirect Storage in compatibility mode is not GPUDirect; CXL and hard-disk rows are table rows only, no derivation depends on them. Hardware fallbacks: no `nvidia-fs` on the node (report compatibility mode, omit the GPUDirect bar); no root for a page-cache drop (`O_DIRECT` through `fio`, `dd iflag=direct`); no object-store endpoint (skip with a committed log from a previous allocation); Grace-tier numbers come from a paper and are labelled so. The checkpoint save and load measurement belongs to 6.9 together with `d2l.ckpt_stall` and `ckpt_records.jsonl`; `lm-hw-node-storage` keeps `tiers.json` (consumed by 13.6; unmeasured tiers omitted, never zero-filled). Exports: `d2l.tier_table`, `d2l.hw_h2d_bench`, `d2l.parse_nvbandwidth`, `d2l.parse_fio`, `d2l.parse_gdsio`, `d2l.fit_alpha_beta` (the one alpha-beta fitter of the part), `d2l.offload_breakeven`, `d2l.kv_load_vs_recompute`. Do not re-teach the ladders, pinned memory, safetensors. Detail: blueprint ch05 5.3 (commands M1 to M5, D1 to D3, tier table columns). The streaming-loader paragraph names MosaicML Streaming and WebDataset, one sentence each, as implementations of the shard rule.
-**Sources:**
-- Papers: [ZeRO-Offload: Democratizing Billion-Scale Model Training](https://arxiv.org/abs/2101.06840) (optimizer-state offload, the case of D1); [ZeRO-Infinity: Breaking the GPU Memory Wall for Extreme Scale Deep Learning](https://arxiv.org/abs/2104.07857) (offload across all tiers including NVMe); [FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU](https://arxiv.org/abs/2303.06865) (KV and weight offload for inference); [Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving](https://arxiv.org/abs/2407.00079) (KV tiers across servers); [Fire-Flyer AI-HPC: A Cost-Effective Software-Hardware Co-Design for Deep Learning](https://arxiv.org/abs/2408.14158) (cluster storage design); [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783) (storage for checkpoints and data, one paragraph).
-- Code and documentation: [GPUDirect Storage](https://docs.nvidia.com/gpudirect-storage/) (`gdsio`, compatibility mode); [nvbandwidth](https://github.com/NVIDIA/nvbandwidth) (host-device sweeps); [fio](https://github.com/axboe/fio) (NVMe and file-system reads); [3FS](https://github.com/deepseek-ai/3FS) (a parallel file system built for this workload); [LMCache](https://github.com/LMCache/LMCache) (KV tiers in an engine); [MosaicML Streaming](https://github.com/mosaicml/streaming) and [WebDataset](https://github.com/webdataset/webdataset) (shard-based loaders over object stores).
-- Courses, tutorials and blogs: Stas Bekman, [Machine Learning Engineering Open Book](https://github.com/stas00/ml-engineering) (storage and I/O chapters); [The Datacenter as a Computer](https://link.springer.com/book/10.1007/978-3-031-01761-2) (the tier hierarchy); [Latency Numbers Every Programmer Should Know](https://gist.github.com/jboner/2841832) (dated contrast only).
--->
+A computer has other places for bytes. The host has more memory than its
+GPUs, its drives hold several times more again, and behind the network lies
+storage without a practical limit. Each of these places is larger and
+cheaper than the one before it, and slower and farther away. We call them
+*tiers*. Computers have moved data between tiers since the early 1960s, when
+the Atlas machine in Manchester shuffled pages between its core memory and a
+magnetic drum and let its programs believe that all of it was memory. Your
+laptop still plays that trick. It works because most programs touch most of
+their bytes rarely.
 
+A training step is not such a program. It reads every weight and rewrites
+the whole state of the optimizer, step after step, and a GPU that waits for
+bytes computes nothing. Which bytes of a workload may live one tier down
+without stalling the GPU, and which may not? The idea of this section is the
+roofline of :numref:`sec_perf_model`, used once more: a byte may live across
+a link if the GPU has enough arithmetic to do while the byte is on its way.
+This one comparison will decide three cases for us: whether the state of an
+optimizer may live in host memory, whether the weights of a chat server may,
+and how large the files of a dataset should be.
 
-<!-- Placeholder (prose): opening (spec 22.4 part 1). The reader has the
-ladders of subsec_hw-bytes for one GPU and pinned host memory from
-subsec_hw-cpu. Qwen3-8B's mixed-precision training state (16 bytes per
-parameter, subsec_mp-anatomy) fits neither one 24 GB card nor all four of
-this machine's cards, host memory holds it twice over, and the PCIe link to
-host memory (cell host-link) is about forty times slower than the card's
-own memory (22.1's committed DRAM rate). The question: which bytes of a
-workload (weights, optimizer state, activations, KV cache, dataset shards)
-can sit one tier down without stalling the GPU? Idea: state can live on a
-slower, larger tier whenever the link moves it faster than the GPU consumes
-it. -->
+To make the comparison we need the rate and the latency of every tier,
+and a datasheet gives only ceilings. Most of this section therefore
+measures: the link between a GPU and host memory, host memory itself, the
+drives, and an object store on the far side of the internet. Then we
+place each kind of state and test the most interesting placement, an
+optimizer that lives in host memory, on a training run. The link to the
+host is the first link outside the chip. The links from GPU to GPU follow
+in :numref:`sec_lm_server_paths`.
 
 ```{.python .input #memory-tiers-imports}
 %%tab pytorch
@@ -61,6 +54,17 @@ from d2l import torch as d2l
 import pandas as pd
 ```
 
+Let us first put numbers on the problem. The cell computes the training
+state of Qwen3-8B in the mixed-precision recipe of
+:numref:`subsec_lm_hw_cards`, which holds 16 bytes per parameter: weights
+and gradients in bf16, and master weights and the two moments of AdamW in
+fp32. It sets the result beside the memory of the GPUs and of the host. The
+first line is arithmetic on a configuration. The other two count the cards
+and the memory of the machine that runs the cell. For the outputs printed
+in this book that machine is *the box*, as this chapter calls the server on
+which the book is built: four RTX 4090 cards in PCIe slots
+(:numref:`fig_pcie_topology`).
+
 ```{.python .input #memory-tiers-opening}
 %%tab pytorch
 specs = d2l.chip_specs()
@@ -76,43 +80,81 @@ print(f'host memory: {host / 2**30:.0f} GiB, {host / state:.1f} times the '
       f'state')
 ```
 
+The state is 131 GB. A card holds 24 GB and the four together 96, so the
+state fits neither one card nor all four. Host memory would hold it twice.
+Whether host memory is a place where an optimizer can live depends on how
+fast its bytes reach the GPU, and to judge that we have to know the tiers.
+
 ## A Ladder of Tiers
 :label:`subsec_lm_hw_tier_ladder`
 
-<!-- Placeholder (prose): the table extends fig_bandwidth_ladder and
-fig_latency_ladder downward (NVMe, parallel file system, object store, hard
-disk) and sideways (coherent LPDDR5X, CXL); the ladders are not re-derived.
-Every row is a data file row with a source and a retrieval date (the
-artifact holds both; the sources are the A100 datasheet, the Ada
-whitepaper, the Grace page, AMD's EPYC 7002 datasheet, the PCI-SIG rates,
-the Solidigm P41 Plus product brief, the 3FS README, Cloudflare R2 and the
-Seagate Exos datasheet; latencies of the GPU and DRAM rows from the MLSS
-2026 latency ladder). The cost rank is ordinal (1 = cheapest per byte),
-never a dollar figure (prices live in 22.8's table). Rows without a vendor
-bandwidth (shared memory, L2) are measured in sec_lm_accelerator_design;
-CXL and the hard disk are table rows only. Latency Numbers Every Programmer
-Should Know as a dated contrast only. One sentence: d2l.tier_table loads the
-sourced table and prints it (with a campaign's measured columns when one is
-given). -->
+:numref:`subsec_hw-bytes` ranked the data paths of one GPU on two ladders,
+one for bandwidth (:numref:`fig_bandwidth_ladder`) and one for latency
+(:numref:`fig_latency_ladder`), and explained their steps by one rule: each
+step away from the chip leaves fewer wires. We take the ladders as given
+and lengthen them. Downward they continue past the drive to the file
+systems that a cluster shares, to object stores and to hard disks. Sideways
+they gain two kinds of memory that stand beside host memory. One is the
+LPDDR5X memory of NVIDIA's Grace processors, which reach their GPU over a
+link of their own in place of PCIe. The other is memory attached over CXL,
+a protocol that carries memory traffic on the wires of PCIe. `tier_table`
+loads one row per tier. Every row was transcribed from a datasheet or a
+publication, and the table's file keeps the source and the date of
+retrieval beside it.
 
 ```{.python .input #memory-tiers-tier-table}
 %%tab pytorch
 tiers = d2l.tier_table()
 ```
 
+Read the first column downward. From the memory of a data-center GPU to
+host memory, from there to the PCIe link, to a drive and to a hard disk,
+each step costs a factor of 6 to 15 in bandwidth. The capacity column runs
+the other way: 96 GB in the four cards of the box, 256 GB in its host
+memory, 2 TB on its drives and 44 PB in the largest file system of the
+table. The last column ranks the cost of a byte from 9, the most expensive,
+down to 1. It is a rank and not a price.
+
+Now the second column. Latency grows much faster than bandwidth falls. Host
+memory answers in 90 ns and a drive in 50 µs, a factor of more than 500,
+where their bandwidths differ by 50. An object store answers after 60 ms,
+the round trip of a wide-area network, and that is more than half a million
+times the latency of host memory. The lower a tier, the more of a transfer
+is fixed cost, and the larger a transfer has to be before the bandwidth
+column means anything. We shall turn this remark into a rule once we have
+measured the tiers.
+
+Three things should be said about the table. Its rows do not describe one
+machine: the first three belong to a server with eight A100 cards, and the
+rows for GDDR memory, host memory, the host link and the drive belong to the
+box. The parallel file system is the published benchmark of 3FS, the file
+system of the Fire-Flyer cluster :cite:`An.Bi.Chen.ea.2024`: the read rate
+of 180 storage servers divided by the number of machines that read from
+them, which is how a shared file system comes to stand above a local drive.
+And a dash means that no vendor states the number. The LPDDR5X, CXL and
+hard-disk rows are rows and nothing more: we own none of these devices, and
+no argument below rests on them.
+
 ### The Host Link
 :label:`subsec_lm_hw_host_link`
 
-<!-- Placeholder (prose): a copy between host memory and the GPU crosses
-the PCIe link: 16 lanes at 16 GT/s with 128b/130b encoding, 16 x 16 x
-128/130 / 8 = 31.5 GB/s per direction (the A100 datasheet's 64 GB/s counts
-both directions). Pinned memory is copied by the GPU's copy engines
-directly; pageable memory is first staged by the driver into a pinned
-buffer (subsec_hw-cpu), so benchmarking only pinned memory overstates what
-.to(device) achieves. Small copies are latency-bound: t(s) = alpha + s /
-beta, fitted by weighted least squares (weights 1 / t^2, fit_alpha_beta,
-the part's one fitter); a sweep that stops at a few megabytes
-under-reports beta. -->
+The step of the ladder that matters most to us lies between the GPU and
+host memory, since every byte that lives outside a card has to cross it. On
+the box it is a PCIe link of the fourth generation with 16 lanes. A lane
+carries 16 gigabits per second in each direction, and 128 of every 130 bits
+on the wire are data, which makes $16 \times 16 \times 128/130 / 8 = 31.5$
+GB/s per direction. That is the table's row, and it is a ceiling.
+
+How much of it a copy gets depends first on the host buffer. As
+:numref:`subsec_hw-cpu` explained, the copy engines of a GPU read host
+memory directly only if its pages are *pinned*, that is, locked in place by
+the operating system. A copy from ordinary *pageable* memory makes a
+detour: the driver first copies the bytes into a pinned buffer of its own.
+`hw_h2d_bench` times one such case. It allocates a host buffer, pinned or
+pageable, and a buffer on the GPU, and runs copies back to back between two
+CUDA events, enough of them to last a few milliseconds. A pinned copy is
+queued and the call returns at once, while a pageable copy blocks its
+caller. The direction is `h2d`, from host to device, or `d2h`.
 
 ```{.python .input #memory-tiers-h2d-bench}
 %%tab pytorch
@@ -141,10 +183,23 @@ def hw_h2d_bench(nbytes, pinned=True, direction='h2d', numa=None,  #@save
     return dict(ms=med, mad=mad, gbs=nbytes / med / 1e6)
 ```
 
-<!-- Placeholder (prose): the alpha-beta model t(s) = alpha + s / beta is
-linear in alpha and 1 / beta; weights 1 / t^2 make the fit relative, so the
-small latency-bound sizes count as much as the large bandwidth-bound ones.
--->
+A copy also has a fixed cost: a call into the driver, a command for the
+copy engine, an event that signals the end. :numref:`subsec_hw-bytes` gave
+the model for this. A transfer of $s$ bytes takes
+
+$$
+t(s) = \alpha + \frac{s}{\beta},
+$$
+
+a latency $\alpha$ plus the bytes divided by a bandwidth $\beta$. The model
+is linear in $\alpha$ and in $1/\beta$, so least squares fits it in closed
+form. `fit_alpha_beta` does this with weights $1/t^2$, which turn the
+squared errors into relative ones. Our copies will range from 4 KiB to 1
+GiB and their times over four orders of magnitude, and without the weights
+the few largest copies would decide the fit alone. The function also
+returns the covariance of the two parameters. Every section of this chapter
+that fits a latency and a bandwidth uses this one function, and
+:numref:`subsec_lm_hw_calibrate` already did.
 
 ```{.python .input #memory-tiers-fit-alpha-beta}
 %%tab pytorch
@@ -168,27 +223,39 @@ def fit_alpha_beta(sizes, times, weights=None):  #@save
     return float(alpha), float(1 / g), J @ cov_ag @ J.T
 ```
 
-<!-- Placeholder (prose): the sweep, 4 KiB to 1 GiB in factors of 2,
-pinned (4 KiB pages, what pin_memory gives), pinned in 2 MiB pages and
-pageable, both directions, each host buffer out of the CPU caches before
-timing (run 4, box-storage v4). The data are not alpha-beta shaped: pinned
-h2d reaches 25-26 GB/s from 1 MiB and stays there, except that each 4 KiB-page
-allocation has its own level (64-128 MiB about 23, 512 MiB-1 GiB about 25,
-reproducible between processes); pinned d2h in 4 KiB pages falls to about
-20 from 128 MiB, while the 2 MiB-page buffer holds about 26 GB/s both ways
-at every size (this box's IOMMU translates every DMA, DMA-FQ: fewer, larger
-pages miss its translation cache less, likely, not confirmed). Teach the
-run-4 finding in one sentence: a buffer the CPU has just written copies
-more slowly, 18 against 26 GB/s at 16 MiB on this box, because the copy
-engine reads lines still dirty in the CPU's caches; a loader that fills a
-pinned buffer and copies at once pays that, and the sweep shows the
-buffer already in DRAM. So beta
-is the plateau of the copies of 256 MiB and more (median and range), alpha
-the fit of fit_alpha_beta on the copies up to 1 MiB (claim M1: pinned h2d
-against the per-direction ceiling, quoted at 2 digits; pageable markedly
-slower). The link idles at Gen 1 and trains to Gen 4 under load (sysfs read
-before the sweep, nvidia-smi during it): a link read at rest looks eight
-times slower than it is. -->
+Now the sweep: copies of 4 KiB to 1 GiB in factors of two, in both
+directions, for three kinds of host buffer. Besides pinned and pageable
+memory there is a pinned buffer made of pages of 2 MiB. An ordinary buffer
+consists of pages of 4 KiB, and Linux can back a buffer with *huge pages*
+that are five hundred times larger. Why we tried this will become clear
+from the result. The plot and the printed lines show a recorded run on the
+box, as everywhere in this chapter, and the first line is the live check: a
+few points measured again on your GPU, from which we conclude nothing
+(:numref:`subsec_lm_hw_measure`).
+
+Three precautions went into the recorded run. Whoever measures another
+machine will need each of them.
+
+The copies must be large. A small copy costs its latency and tells us
+nothing about the wires, so a sweep that stops at a few megabytes reports
+too low a rate. `fit_h2d` takes $\alpha$ from the copies of up to 1 MiB,
+and as $\beta$ it reports the median rate of the copies of 256 MiB and
+more, together with the range over those copies.
+
+The link must be awake. An idle PCIe link saves power by falling back to
+the rate of the first generation, so the sweep reads the state of the link
+once at rest and once under load.
+
+And the host buffer must be at rest in memory. This one surprised us. A
+buffer that the CPU has just filled copies to the GPU more slowly than the
+same buffer a moment later: at 16 MiB we measured 18 GB/s against 26. The
+bytes that a core has just written are still in the caches of that core,
+marked as modified, and the copy engine's reads have to be answered from
+there, which takes longer than an answer from memory. The sweep therefore
+writes a large scratch array after it has filled a buffer, which pushes the
+buffer out of the caches, and what it reports is the rate for data at rest.
+A data loader that fills a pinned buffer and ships it at once works in the
+slower case.
 
 ```{.python .input #memory-tiers-host-link}
 %%tab pytorch
@@ -201,83 +268,79 @@ d2l.plot_h2d(h2d, links, pcie_gen=4, lanes=16)
 assert links.loc[('pageable', 'h2d'), 'beta'] < beta_pinned  # staging costs
 ```
 
-<!-- Placeholder (prose): fix pass F11 (claim M1, as measured; numbers of
-box-storage v4, run 4): pinned h2d reaches 25 GB/s (range 24-26 over the
-copies of 256 MiB and more) = 79% of the 31.5 GB/s per-direction line rate,
-not "within 20%"; in 2 MiB pages 26 (84%); NVIDIA's nvbandwidth, copy
-engines alone, 25 (79%); d2h 20 (65%); pageable h2d 15 (48%), markedly
-slower (pageable rows unchanged from v3). The link ran at Gen 4 x16 during
-the sweep, so it is not link training. The 2 MiB-page gain (now 26 against
-25, the size of the 4 KiB allocations' levels) is likely the IOMMU's
-translation of 4 KiB host pages (not confirmed); PCIe packet overhead
-explains most of the rest, as a short derivation labelled an estimate (no quoted source):
-each TLP carries about 24 B beyond its payload (12-16 B header, 2 B
-sequence number, 4 B LCRC, 4 B framing token), so 256 B payloads give at
-most 256/280 = 91% and 128 B payloads 84%, and ACK and flow-control DLLPs
-take a few percent more: about 26-28 GB/s attainable (the box's max payload
-size cannot be read without root, so state the payload as assumed). About
-1-3 GB/s stays unattributed: say so. Quote fractions at 2 digits from
-the printed lines. -->
+Begin with the shape of the curves. Each starts near zero and climbs in
+proportion to the size of the copy: a small copy costs its fixed time and
+little else, 5 µs for a pinned buffer and 9 µs for a pageable one. From
+about a megabyte on the pinned curves are flat. The plateau of the pinned
+copies from host to device is 25 GB/s, with a range of 24 to 26 over the
+largest copies. That is 79% of what the wires carry, and the last line
+confirms that the link ran at its full rate while we measured. At rest it
+had fallen back to the first generation, whose lanes are slower by a factor
+of eight. A tool that inspects an idle link describes a machine that seems
+to be broken.
 
-<!-- Placeholder (prose): the four cards at once, asked as a question with
-two outcomes (claim M2): the EPYC 7502 has 128 Gen 4 lanes and about 200
-GB/s of DRAM, so four links at about 25 GB/s each may scale, or a shared
-resource may bind (the two host bridges of fig_pcie_topology, each shared
-by a pair of cards, or host DRAM, measured next against its 8 x 25.6 GB/s).
-The measurement needs every card, so the page shows the committed run and
-re-measures one card the same way. On one socket in NPS1 mode the four
-root complexes look like one NUMA node; the node campaign shows a
-two-socket layout. NVIDIA's nvbandwidth (copy engines, 512 MiB buffers,
-each card alone; its output is read by d2l.parse_nvbandwidth) cross-checks
-the single-card figures in both directions. Host DRAM: a torch bench of
-STREAM's operations (fix pass F5: say "torch bench"; STREAM and McCalpin are
-named only for the compiled binary's check, below) at 8, 16 and 32 threads,
-the best of each (a memory-bound
-kernel peaks below all cores), counted as STREAM counts them (bytes read plus
-bytes written, no write-allocate traffic): a summing read, a copy and the
-triad a = b + s c. The datasheet's 8 x 25.6 GB/s is a peak no kernel
-reaches; the triad is the achievable rate, and the CPU optimizer's bound
-below uses it. -->
+Where is the missing fifth? Most of it is the protocol, as a short estimate
+shows. PCIe moves data in packets. A packet carries a header of 12 or 16
+bytes, a framing token of 4 bytes and a checksum of 4 bytes, 20 to 24 bytes
+in all, and its payload is limited to a size that the two ends negotiate,
+commonly 128 or 256 bytes. (The setting of the box cannot be read without
+administrator rights, so the payload is an assumption here.) With 24 bytes
+of overhead, payloads of 256 bytes leave $256/280 = 91\%$ of the line rate
+for data, and payloads of 128 bytes leave 84%. Acknowledgments and
+flow-control packets travel on the same wires and take a few percent more.
+By this estimate between 26 and 28 GB/s are attainable. The buffer in 2 MiB
+pages reaches 26 GB/s in both directions, 84% of the line rate. The link
+delivers about what its protocol allows, and what remains without an
+explanation is somewhere between nothing and 3 GB/s.
 
-<!-- Placeholder (prose): fix pass F2: the host-link lines now label the
-plateau as "the median of the copies of 256 MiB and more, and their range"
-(M1: pinned h2d 25 GB/s, range 24-26, is not a confidence interval), and
-the four-card output gains a per-bridge line (M2: about 36 GB/s h2d per host
-bridge, two cards behind it; all four cards 98% of 2 x 36: the bridge
-binds, not DRAM). -->
+The size of the pages matters where one would not look for it. With pages of
+4 KiB the rate of a large copy depends on the buffer: it moves by about a
+tenth from one size to the next, and for the largest copies from device to
+host it falls to 20 GB/s, 65% of the line rate. With pages of 2 MiB both
+directions hold 26 GB/s at every size above a megabyte. A plausible cause is
+the translation of addresses. On this machine every address that a device
+uses passes through a translation unit of the CPU, the IOMMU, and a buffer
+of small pages needs five hundred times as many translations as one of huge
+pages. We could not confirm this without administrator rights, so it remains
+a conjecture. What is measured is that a buffer in huge pages copies at a
+steadier rate, and from device to host at a higher one. The steps between
+sizes are also why `fit_h2d` does not put one line through all the points:
+such a line would pass between plateaus on different levels and report a
+rate that belongs to none of them.
 
-<!-- Placeholder (prose): fix pass F11 (claim M2, the question's answer):
-four cards do not reach four times one link: 71 GB/s h2d = 68% of 4 x one
-card (one card 26, buffers out of the CPU caches; d2h 52). Two cards behind
-one host bridge reach 36 GB/s (69% of 2 x one card), two cards on two
-bridges 50 (96%), so each host bridge carries about 36 GB/s and four cards
-are 2 x 36 (98%); host DRAM (torch bench, box-storage v4: triad 90, read
-124 GB/s) is not the limit. The host bridge binds: state that as the
-measured outcome of the question the opening asks. -->
+Pageable memory, finally, reaches 15 GB/s from host to device, 48% of the
+line rate and three fifths of the pinned rate, and less in the other
+direction. That is the cost of the driver's extra copy, which also occupies
+a CPU core while it runs. The assertion in the cell records the order. A
+plain `.to(device)` on an ordinary tensor is the solid orange curve, and a
+benchmark that uses only pinned buffers flatters every program that does
+not. The single copy that we timed in :numref:`subsec_hw-cpu` read about 23
+GB/s for pinned memory. Its buffer had just been written, too. Whether that
+accounts for the difference we have not tested.
 
-<!-- Placeholder (prose): fix pass F5: host DRAM is measured by a torch
-bench (STREAM's operations as tensor operations, bytes counted as STREAM
-counts them) and labelled "torch bench"; STREAM's kernel names belong to
-the compiled binary only. The binary (STREAM 5.10, OpenMP, 8 to 32
-threads, arrays 4x the caches) checked it, CPU only, on a quiet host
-(fix pass F12, 2026-11-27: load average below 1 at the start, no other
-job; the first, loaded run gave the same values): its Triad, about 90
-GB/s (89 at 16 threads, 91 at 8), matches the bench's 88-89 of that store
-(the gate, a Triad above 1.2 x 88.5 = 106, did not fire) and the bound
-bench's 91 at 8 threads (box-storage v3, 2026-11-28), so
-the committed numbers stand; its Copy, about 120 GB/s, is higher because
-the copy loop becomes memcpy, whose non-temporal stores skip the
-write-allocate read. Both say the DIMMs move about 120 GB/s, near 60% of
-8 x DDR4-3200 (204.8 GB/s), the configured speed read with dmidecode (fix
-run 2, 2026-11-28: eight 32 GB dual-rank RDIMMs, one per channel, 3200
-MT/s configured; no longer assumed). Evidence: no cell
-prints the binary's numbers; they come from the committed 16-thread sample
-(tools/lm_data/hw/samples/box_stream_16t.txt: Copy 123, Triad 88), read by
-test_parse_stream, so quote only "about 90" and "about 120" and name the
-source in a sentence (a compiled STREAM run on this box). The datasheet
-line now prints "8 x DDR4-3200, read" and the triad's traffic with the
-write-allocate read, "with write-allocate 121 (59%)" (box-storage v3): quote the
-printed 121, never a value recomputed from the rounded triad. -->
+One card is not the machine. A server trains with all of its GPUs at once,
+and if each keeps state in host memory, all of their links carry traffic at
+the same time. Do four cards get four times the rate of one? The processor
+of the box, an EPYC 7502, has 128 PCIe lanes, enough for eight such links,
+so the wires are there. But the four links do not end in four independent
+places. :numref:`fig_pcie_topology` showed two *host bridges*, the points at
+which PCIe attaches to the CPU, with two cards behind each, and every byte
+comes out of the same host memory. The next cell reports copies of 256 MiB
+on one card, on two cards behind one bridge, on two cards behind different
+bridges, and on all four, each as a total rate. The measurement needs every
+card of the machine, so the cell shows the recorded run and repeats only the
+single card. As a cross-check it adds `nvbandwidth`, a tool of NVIDIA's that
+drives the copy engines of each card without PyTorch.
+
+The second call of the cell measures host memory itself, with three
+operations on arrays of 2 GiB, far larger than the caches of the CPU: a sum
+that reads one array, a copy, and the *triad* $a = b + 3c$, which reads two
+arrays and writes a third. These are the operations of STREAM, the program
+by which memory bandwidth has been reported for three decades
+:cite:`McCalpin.1995`. Our version runs them as tensor operations, and the
+output calls it the torch bench, since the name STREAM belongs to the
+original program. We count bytes as STREAM does: for each operation, the
+bytes of the arrays that it reads and writes.
 
 ```{.python .input #memory-tiers-four-cards}
 %%tab pytorch
@@ -285,77 +348,144 @@ agg = d2l.hw_h2d_concurrent('box')
 dram = d2l.hw_host_mem_bench(threads=(8, 16, 32))  # read, copy, triad
 ```
 
-<!-- Placeholder (prose): fix pass F10: the torch triad at 16 threads is
-bimodal between processes on this box: about 89 GB/s or about 78 GB/s
-(fresh processes on a quiet host: 4 of 6 high; the committed run's three
-processes 77, 88.5, 89.5). Binding the OpenMP threads one per core
-(OMP_PROC_BIND=spread OMP_PLACES=cores) gave 89.4-89.6 in 3 of 3. Where
-unbound threads land (cores sharing an L3 and a CCD's link to memory) sets
-the bandwidth; the CPU AdamW time shows the same two modes (0.34 against
-0.41-0.57 ns per parameter). A sentence for the reader: pin threads before
-timing host memory. Quote the committed 89 GB/s only with the spread. -->
+The answer is no. Four cards together receive 71 GB/s, 68% of four times
+the 26 GB/s that one card receives. The two lines in between say where the
+rest is lost. Two cards behind different bridges receive 50 GB/s, 96% of
+twice one card, so they hardly notice each other. Two cards behind the same
+bridge receive 36 GB/s, 69%. The loss occurs between cards that share a
+bridge, and all four cards receive twice the rate of such a pair, to within
+2%. Something that the cards behind a host bridge have in common limits
+them to about 36 GB/s together. The bridge itself is the natural candidate,
+and the output names it. From the cards to the host the totals are lower
+still: 27 GB/s for the pair behind one bridge and 52 for all four.
+
+Host memory is not what holds the copies back. Its sum reads 124 GB/s, far
+more than the 71 that four cards draw. So the question has a definite
+answer on this machine. The host bridges bind, and neither the links nor
+the memory do. The number to keep is that a second card behind the same
+bridge adds 10 GB/s and not 26. We shall meet these bridges again in
+:numref:`sec_lm_server_paths`, with traffic in both directions.
+
+`nvbandwidth` reports 25 GB/s from host to device and 21 back for a card on
+its own, in agreement with the plateaus of our sweep, 25 and 20. The
+benchmark in PyTorch thus measures the hardware and not itself. One
+discrepancy we leave standing. The single card of this cell copies from
+device to host at 25 GB/s, where the sweep found 20 and `nvbandwidth` 21.
+The three runs used three buffers, and we have seen that buffers of small
+pages differ by this much. Do not trust the second digit of a copy rate, on
+this machine or on yours.
+
+The last lines concern host memory as a tier of its own. Eight channels of
+DDR4 memory at 3,200 megatransfers per second could carry $8 \times 25.6 =
+204.8$ GB/s. (The word "read" in that line says that the speed of the memory
+modules was read from the machine and not assumed.) The sum reaches 124
+GB/s, 60% of that. The triad reaches 90 GB/s and the copy 82, and both
+numbers leave out bytes that move. Before a core writes into a cache line,
+it first reads the line from memory, although every byte of it is about to
+be overwritten. With this *write-allocate* read the triad moves 16 bytes per
+element where STREAM counts 12, which makes 120 GB/s, and the copy moves 12
+where STREAM counts 8, which again makes about 120. Three operations give
+one answer: this memory moves about 120 GB/s, three fifths of what its
+channels could carry. The original STREAM program, compiled and run on the
+box, agrees: its triad reaches about 90 GB/s, and its copy, which the
+compiler turns into stores that skip the write-allocate read, about 120. Why
+two fifths of the channels' rate are missing we have not measured.
+
+One practical remark: the threads of such a benchmark have to be bound to
+cores, one thread per core. Left to the scheduler, ours gave two different
+rates on different launches, depending on where the threads had landed.
 
 ### Drives and Object Stores
 :label:`subsec_lm_hw_storage`
 
-<!-- Placeholder (prose): NVMe with fio. Reading a file twice measures the
-page cache, so every read uses O_DIRECT (no root needed); the file is
-written once first, so reads hit flash, not unwritten space; an NVMe drive
-is fast only for large reads at depth: queue depth (outstanding requests)
-times block size must cover the drive's internal parallelism. fio's JSON
-is read by d2l.parse_fio (bandwidth, IOPS, mean and 99th-percentile
-latency, and the sectors each drive read: disk_util). GDS (gdsio) is absent
-here; d2l.parse_gdsio is tested on NVIDIA's documented output, and
-compatibility mode is not GPUDirect: it is a bounce buffer in disguise. -->
+Below host memory the tiers stop being memory. A drive is asked for a block
+and answers after a while, and what it delivers depends on how it is asked.
+The tool for asking is `fio`, the customary benchmark for storage, and
+three rules make its numbers mean something.
 
-<!-- Placeholder (prose): the sweep (claim M3): block sizes 4 KiB to 4 MiB,
-sequential and random reads, one outstanding read or 64 for each of four
-jobs, on a 16 GiB file, each point the median of three processes. Random
-small reads are bound by IOPS, large ones by bandwidth; the knee is at
-bs = beta / IOPS. Two drives in RAID 1 hold the same bytes, so a read can
-come from either: at depth the pair reads faster than one drive's
-datasheet, so it is compared with two drives' (fio's per-drive counters
-show the split). The live check reads a
-2 GiB scratch file at two points (skipped without the fio binary or below
-10 GB free). -->
+First, the reads have to bypass the *page cache*. Linux keeps the contents
+of recently read files in spare host memory, so a second read of the same
+file measures memory and not the drive. All our reads use the flag
+`O_DIRECT`, which goes around the cache and needs no administrator rights.
+Second, the file must have been written before it is read, because a drive
+answers reads of blocks that were never written without touching its flash
+cells. Third, one number is not enough. A read has a *block size*, and
+there may be one request outstanding or many. The number of outstanding
+requests is the *queue depth*.
+
+The recorded sweep reads a file of 16 GiB in blocks of 4 KiB to 4 MiB, in
+order and at random offsets, once with a single request outstanding and
+once with four jobs that each keep 64 requests outstanding. Every point is
+the median of three runs. The box has two NVMe drives of 2 TB that mirror
+each other (RAID 1), and the datasheet of a drive promises 4.12 GB/s for
+sequential reads. The live check reads a scratch file of 2 GiB at two of
+the points. It is skipped when `fio` is not installed or when the disk is
+nearly full.
 
 ```{.python .input #memory-tiers-nvme}
 %%tab pytorch
 fio = d2l.hw_fio_sweep('box')
 ```
 
-<!-- Placeholder (prose): the object store, the book's own R2 bucket over
-the public internet: range GETs of 64 KiB to 64 MiB of one registered file,
-one stream, and eight streams at once. The first byte waits for DNS, TCP,
-TLS and the server (alpha in tens of milliseconds); one stream then
-delivers tens of MB/s; parallel streams add up, which is why loaders over
-object stores keep many requests in flight. -->
+The two solid curves, with many requests outstanding, lie on top of each
+other: at depth it makes no difference to these drives whether blocks are
+read in order or at random. Both rise in proportion to the block size and
+then turn flat. On the rising part the drives are limited by the number of
+reads that they complete, 333,000 per second for blocks of 4 KiB. On the
+flat part they are limited by bytes, 7.3 GB/s. The two limits meet where
+the block size equals the bandwidth divided by the reads per second, at
+about 22 KB, which the dotted line marks. Larger blocks get the bandwidth.
+Smaller ones get a share of it in proportion to their size.
+
+The dashed curves are the same drives asked one question at a time. They
+lie an order of magnitude lower for small blocks, and even with blocks of 4
+MiB they stay below half of the rate at depth. A flash drive serves many
+requests in parallel, and a drive that is asked one question at a time
+answers one question at a time. "NVMe is fast" is a statement about large
+reads at depth. Without those two conditions it says very little.
+
+One number is particular to the box. Its best rate, 7.3 GB/s, is more than
+a single drive delivers by its datasheet. The two drives are mirrors, so
+both hold every byte and the system reads from both: `fio` reports that the
+less busy drive served 47% of the bytes. Against two drives the measured
+rate is 88% of the datasheet. A mirror doubles reads and nothing else,
+since every write goes to both drives.
+
+The lowest tier that we can measure is an object store. An object store
+serves a file, or a range of its bytes, in answer to an HTTP request. Ours
+is the bucket from which this book's datasets are downloaded, reached over
+the public internet as any reader reaches it. The probe asks for ranges of
+64 KiB to 64 MiB of one file over a single connection, and then for eight
+ranges at the same time.
 
 ```{.python .input #memory-tiers-object-store}
 %%tab pytorch
 obj = d2l.hw_object_store('box')
 ```
 
-<!-- Placeholder (prose): the ladders with this machine's points (figure
-fig_lm_hw_tiers, computed: bandwidth and latency per tier; the GPU's shared
-memory, L2 and GDDR from sec_lm_accelerator_design's committed run, the RTX
-4090's, beside the table's A100 rows). Claim M8: measured within 20% of a
-datasheet that states the same quantity: the host link (plateau), GDDR and
-the RAID 1 pair against two drives. Not compared: the four host links
-(drawn against 4 x the ceiling; M2 answers what binds). Host DRAM is now
-compared (fix pass F5, next placeholder): its "not compared" clause and
-"its STREAM fractions" are superseded, the fractions are the torch bench's.
-The node's DRAM, CXL, LPDDR5X and the hard disk have no point here. -->
+The first byte arrives after 81 ms, and the fit puts the fixed cost
+$\alpha$ at 97 ms. Before any data can flow, a name has to be resolved, a
+connection opened and encrypted, and a request answered. This is the 60 ms
+round trip of the tier table and something more. After that a single stream
+delivers 83 MB/s. These numbers belong to one hour on one connection. The
+live check on the same machine differed from the recorded run by tens of
+percent, and a tenth of a second and somewhat under 100 MB/s is all that
+they support.
 
-<!-- Placeholder (prose): fix pass F5 (claim M8): the comparison gains the
-host-DRAM row, the torch bench's read against 8 x 25.6 = 204.8 GB/s (0.60,
-bound threads, box-storage v3; 0.54 unbound),
-labelled "read (torch bench)"; its note "DDR4-3200, read" says the DIMM
-speed was read, the configured speed (with sudo -n dmidecode -t memory, fix run 2: 3200 MT/s on all eight
-channels, one dual-rank RDIMM each; author ruling 2026-11-28 drops
-"assumed"). M8
-partly holds: GDDR and the RAID 1 pair within 20%, the host link (M1) and
-host DRAM below; the "not compared" sentence above goes. -->
+Eight streams together delivered 95 MB/s, hardly more than one. That is not
+what one expects. Loaders that read from object stores keep many requests
+in flight on the understanding that the streams add up, and here they do
+not. The simplest account is that one stream already fills most of our
+connection to the internet, which leaves little for seven more. We have not
+tested it. What parallel requests should gain in any case is the waiting:
+eight first bytes that are awaited together cost one latency, not eight.
+
+We can now put the box on the ladders. `tier_measurements` collects one
+bandwidth and one latency per tier from the results above and adds the
+GPU's own tiers from the recorded run of
+:numref:`sec_lm_accelerator_design`. `plot_tiers` draws them as dots over
+the bars of the tier table. It returns the rows for which a datasheet
+states the very quantity that we measured.
 
 ```{.python .input #memory-tiers-tiers-measured}
 %%tab pytorch
@@ -367,43 +497,185 @@ within = compare.fraction >= 0.8  # M8: within 20% of the datasheet
 assert within.tolist() == [True, False, False, True]  # GDDR, DRAM, link, NVMe
 ```
 
-<!-- Placeholder (prose): D3, the shard rule (claim M6). A read of s bytes
-takes t(s) = alpha + s / beta and so achieves s / (alpha beta + s) of the
-bandwidth; 90% needs s >= 9 alpha beta. For the host link that is a few
-megabytes, for one NVMe reader about a megabyte, for the object store tens
-of megabytes: shards are large because of alpha, not beta. -->
+The left panel is :numref:`fig_bandwidth_ladder` with the lower steps added
+and one machine marked on it, over more than five orders of magnitude from
+the shared memory of the GPU to a stream from the object store. The right
+panel does the same for latency, from nanoseconds to a tenth of a second.
+A bar without a dot is a device that we do not own. The four host links
+together are drawn against four times the ceiling of one.
+
+The table compares. GPU memory reaches 0.94 of its datasheet and the
+mirrored drives reach 0.88 of theirs. The host link reaches 0.79 and host
+memory 0.60. The assertion in the cell fixes this outcome: two tiers within
+a fifth of their datasheets, and two farther off. We can explain most of
+the link's shortfall and none of the memory's. For the reader the
+consequence is the one of :numref:`subsec_lm_hw_measure`. A datasheet
+bandwidth is a ceiling, and the share of it that a machine delivers has to
+be measured tier by tier. From here on we compute with the measured rates.
+
+One question about the lower tiers is still open: how large must a read be
+before it sees the bandwidth? The model answers in one line. A read of $s$
+bytes takes $\alpha + s/\beta$, so its average rate is
+$s / (\alpha + s/\beta)$, and as a fraction of $\beta$ this is
+
+$$
+\eta(s) = \frac{s}{\alpha\beta + s}.
+$$
+:eqlabel:`eq_lm_hw_shard_eff`
+
+The product $\alpha\beta$ is a size, the number of bytes that the tier
+could have delivered during its own latency. A read of that size gets half
+of the bandwidth; it is the $n_{1/2}$ of :numref:`subsec_hw-bytes`. Half is
+a poor target. Solving $\eta(s) = 0.9$ gives
+
+$$
+s_{90} = 9\,\alpha\beta,
+$$
+
+so a read has to be nine times the half-bandwidth size to get nine tenths
+of the rate. Take the object store in round numbers. With $\alpha = 0.1$ s
+and $\beta = 80$ MB/s the product is 8 MB. An object of 8 MB then arrives
+at 40 MB/s, and only objects of 72 MB and more arrive at 72 MB/s or better.
+`shard_rule` evaluates $s_{90}$ with the fitted values of three tiers. For
+the drives it takes a single reader with one request outstanding, the
+patient reader of the dashed curves.
 
 ```{.python .input #memory-tiers-shard-rule}
 %%tab pytorch
 rule = d2l.shard_rule(links, fio, obj)
 ```
 
-## Where Each Byte Lives
+The host link and the drive want reads of about a megabyte, and the object
+store wants 73 MB. Compare the first two rows. Their bandwidths differ by a
+factor of ten, their latencies by a factor of eight in the other direction,
+and the products nearly agree. The third row has by far the lowest
+bandwidth and by far the largest $s_{90}$. Files for slow storage are cut
+large because of its latency, and its bandwidth has little to do with it.
+This is why datasets are stored in *shards*, files of many megabytes that
+each hold many examples, and why :numref:`subsec_lm_tok_reference` wrote
+our corpus as large files of token ids and not as one file per document.
+
+## Placement of State
 :label:`subsec_lm_hw_placement`
 
-<!-- Placeholder (prose): training keeps weights, gradients, optimizer
-state and activations in GPU memory unless offloaded (16 bytes per
-parameter in mixed precision; activations recomputed or offloaded);
-serving keeps weights and the KV cache in GPU memory, then host memory,
-then shared SSD-backed stores (Mooncake, LMCache); datasets and checkpoints
-live on drives and object stores (one sentence; Chapter 23 owns the
-checkpoint write, by :numref: if the label resolves). Figure
-fig_lm_hw_state_placement (generator state-placement, illustrative): each
-kind of state by tier. -->
+So much for the tiers. What has to live on them? A training job and a
+serving job keep a handful of kinds of bytes, and these differ in two
+respects that matter here: how many bytes there are, and how often the GPU
+needs each of them. :numref:`tab_lm_hw_placement` lists them for Qwen3-8B,
+for which the number of parameters $N$ is 8.2 billion.
+
+:The state of a training job and of a serving job, for Qwen3-8B ($N$ = 8.2 billion parameters, mixed precision): its size, and how often the GPU needs every byte of it.
+:label:`tab_lm_hw_placement`
+
+| state | bytes | for Qwen3-8B | the GPU needs every byte |
+|---|---|---|---|
+| weights, bf16 | $2N$ | 16.4 GB | at least once in every step |
+| gradients, bf16 | $2N$ | 16.4 GB | within every training step |
+| master weights and two moments, fp32 | $12N$ | 98 GB | once per training step |
+| activations | grows with the tokens per step | | within the step that produced them |
+| key–value cache | $k_\textrm{KV}$ per token of context | 144 KiB per token | at every decode step of its sequence, and not at all while the sequence waits |
+| dataset, as token ids | 2 bytes per token | 2 TB per trillion tokens | once per pass over the data, in order |
+| checkpoint | the fp32 state, at least | 98 GB | never: written now and then, read after a failure |
+
+The second and third columns were the problem of the opening: the first
+three rows add up to the 131 GB that no card holds. The last column decides
+what can be done about it. Bytes that the GPU needs many times within a
+step, such as activations, have to stay next to it. Bytes that it needs
+once per step may be farther away, if a step is long. Bytes that it needs
+once per hour may be anywhere. The default placement ignores these
+differences and puts everything except the dataset and the checkpoints into
+GPU memory.
+
+In serving the same thought leads to tiers for the key–value cache. A
+conversation that waits for its user needs none of its cache until the next
+turn arrives. Meanwhile the cache occupies GPU memory that an active
+sequence could use, and capacity was what bound the decode batch in
+:numref:`sec_lm_workload_hardware`. Serving systems therefore move waiting
+caches down, to host memory first and then to drives that several servers
+share, and fetch them back when the conversation continues
+:cite:`Qin.Li.He.ea.2024`. Datasets and checkpoints live on drives and in
+object stores already. For a checkpoint the question is how long its write
+stalls training, which :numref:`sec_lm_checkpoints` answers with the
+bandwidths of this section.
+
+"Once per step" and "if a step is long" are not yet a rule. The next part of
+the section makes them one.
+
+<!-- Figure slot: fig_lm_hw_state_placement: each kind of state of the table (weights, gradients, optimizer state, activations, KV cache, dataset, checkpoints) drawn on the tier where it lives by default and on the lowest tier that the offload condition allows. -->
 
 ## The Offload Condition
 :label:`subsec_lm_hw_offload`
 
-<!-- Placeholder (prose): D1. A step of F FLOPs that needs B bytes from the
-far side of a link of bandwidth beta_l stalls unless F / P_eff >= B /
-beta_l: the FLOPs per byte moved must exceed the link's ridge P_eff /
-beta_l (the "ridge point of a link" exercise of sec_hardware, one
-sentence). Optimizer-state offload (ZeRO-Offload): per step and GPU, T
-tokens cost 6 N T FLOPs, the bf16 gradients go down (2N bytes) while the
-updated bf16 weights come up (2N bytes) on the full-duplex link: no stall
-iff T >= T_link = P_eff / (3 beta_l), independent of N. The plan's A100
-example (250 TFLOP/s, 25 GB/s: about 3,300 tokens) is quoted as the
-plan's. -->
+Let a step of the GPU consist of $F$ FLOPs, and suppose that during the
+step $S$ bytes have to cross a link of bandwidth $\beta_\textrm{link}$.
+They may be state that lives on the far side and is needed here, or results
+that are needed there. The GPU achieves $P_\textrm{eff}$ FLOP/s. If the
+transfer runs while the GPU computes, the step takes the longer of the two
+times, and the GPU never waits for the link provided that
+
+$$
+\frac{F}{P_\textrm{eff}} \;\geq\; \frac{S}{\beta_\textrm{link}},
+\qquad\textrm{that is,}\qquad
+\frac{F}{S} \;\geq\; R_\textrm{link} = \frac{P_\textrm{eff}}{\beta_\textrm{link}}.
+$$
+:eqlabel:`eq_lm_hw_offload_overlap`
+
+We call this the *offload condition*. Its right-hand side is the ridge
+point of :numref:`sec_perf_model` with the link in the place of the chip's
+memory: the number of FLOPs that the GPU can perform while one byte crosses
+the link. Its left-hand side is a property of the workload, the FLOPs that
+it performs for each byte it moves. State may live across a link when the
+work done per byte that crosses exceeds the ridge of the link. An exercise
+of :numref:`sec_hardware` asked for the ridge of a link, and here it is put
+to use.
+
+For the box the ridge is quickly computed. In
+:numref:`subsec_lm_hw_calibrate` the best bf16 matrix product of the card
+ran at $P_\textrm{eff} = 172$ TFLOP/s, and the pinned link delivers 25
+GB/s, so $R_\textrm{link}$ is about 7,000 FLOPs per byte. Against its own
+memory the same card has a ridge of 164. Host memory is forty times farther
+away than GPU memory, in the one sense of distance that matters to a
+computation.
+
+The word "provided" hides three assumptions. The transfer overlaps the
+computation completely, which takes an implementation that never makes the
+GPU wait for a byte before it is due. The link carries nothing else. And
+whoever sits at the far end keeps up. The last of the three is the one that
+will fail us.
+
+### Optimizer State in Host Memory
+:label:`subsec_lm_hw_offload_optimizer`
+
+The smallest case worth computing is also the most useful one. Keep the
+bf16 weights and gradients on the GPU, and move the fp32 master weights and
+both moments, 12 of the 16 bytes per parameter, to pinned host memory,
+where the CPU runs the optimizer. This is ZeRO-Offload
+:cite:`Ren.Rajbhandari.Aminabadi.ea.2021`. In every step the gradients
+travel down, $2N$ bytes in bf16. The CPU updates the master weights, and
+the new weights travel up in bf16, another $2N$ bytes. A PCIe link carries
+both directions at once, so each direction has $2N$ bytes to move in the
+time of one step. A step over $T$ tokens costs about $6N$ FLOPs per token
+(:numref:`sec_lm_workload_hardware`), so $F = 6NT$. The offload condition
+reads $6NT / P_\textrm{eff} \geq 2N / \beta_\textrm{link}$, or
+
+$$
+T \;\geq\; T_\textrm{link} = \frac{P_\textrm{eff}}{3\,\beta_\textrm{link}}
+= \frac{R_\textrm{link}}{3}.
+$$
+:eqlabel:`eq_lm_hw_offload_tlink`
+
+The number of parameters has dropped out. A model of twice the size has
+twice the bytes to move and twice the work per token behind which to hide
+them. The condition therefore concerns the size of a step and not the size
+of a model: an offloaded optimizer costs no time as long as each GPU
+processes enough tokens per step, and the threshold is the same for one
+billion parameters and for a hundred billion. Of the results of this
+section, this is the one to remember. As a round case, a GPU that sustains
+250 TFLOP/s behind a link of 25 GB/s needs
+$250 \cdot 10^{12} / (3 \cdot 25 \cdot 10^{9})$, about 3,300 tokens per
+step. One sequence of 4,096 tokens is enough. `offload_breakeven` is the
+formula as a function. The bytes per parameter and direction are an
+argument, since other number formats move other amounts.
 
 ```{.python .input #memory-tiers-offload-breakeven}
 %%tab pytorch
@@ -415,23 +687,29 @@ def offload_breakeven(p_eff, link_bw, bytes_per_param_per_dir=2):  #@save
     return p_eff * bytes_per_param_per_dir / (6 * link_bw)
 ```
 
-<!-- Placeholder (prose): D1', the CPU's own threshold (review H5). The CPU
-AdamW takes s_adam seconds per parameter, so overlap also needs 6 N T /
-P_eff >= N s_adam, T >= T_cpu = P_eff s_adam / 6, again independent of N.
-The update moves q bytes of host memory per parameter, counted from what
-it does: the bf16 gradient read (2) and written as fp32 (4); AdamW reads
-weight, gradient and both moments (16) and writes weight and moments (12);
-the fp32 weight read (4) and written as bf16 (2): q = 40 bytes of operands,
-counted as STREAM counts, so the bound to compare with is q / B_triad (the
-triad above, same counting). Part of each tensor's traffic stays in the 128
-MiB L3 (a 4M-parameter tensor's fp32 gradient is written and read again at
-once), so the measured s_adam can sit near or even below that bound: the
-text says "within X of the host-memory bound", not "bandwidth bound". The
-update runs on 8 threads: it is memory bound, 8 threads are within about
-15% of 32, and the offloaded run below shows what 32 cost. P_eff is 22.3's
-calibration (the best bf16 product: the rate the GPU could reach), beta_l
-the pinned host link's plateau; the cell says which threshold binds at
-that rate. -->
+Is the link the only thing that has to keep up? It is not, and it turns out
+not even to be the slowest. At the far end a CPU has to run AdamW over $N$
+parameters in every step. Let $s_\textrm{adam}$ be the time that it needs
+per parameter. Its update hides behind the step if $6NT / P_\textrm{eff}
+\geq N s_\textrm{adam}$, which gives a second threshold of the same kind,
+
+$$
+T \;\geq\; T_\textrm{cpu} = \frac{P_\textrm{eff}\, s_\textrm{adam}}{6},
+$$
+
+again without $N$. What sets $s_\textrm{adam}$? The arithmetic of AdamW
+costs a modern processor almost nothing. What takes time is the memory
+traffic. For each parameter the update reads the bf16 gradient (2 bytes) and
+writes it as fp32 (4), reads the master weight, the gradient and both
+moments (16) and writes the weight and the moments (12), then reads the new
+weight (4) and writes it as bf16 (2). That makes $q = 40$ bytes of operands.
+If all of them traveled between the cores and memory at the 90 GB/s of the
+triad, a parameter would take 0.45 ns. The next cell measures
+$s_\textrm{adam}$ on eight threads and prints both thresholds for the
+fastest that the GPU could go, the $P_\textrm{eff}$ of its best matrix
+product, which `hw_calibrate` reads from the recorded microbenchmarks. (In
+the output, `beta_l` is our $\beta_\textrm{link}$ and `B_triad` the rate of
+the triad.)
 
 ```{.python .input #memory-tiers-offload-threshold}
 %%tab pytorch
@@ -450,37 +728,62 @@ print(f'T_cpu = P_eff s_adam / 6 = {round(T_cpu, -2):,.0f} tokens per GPU: '
       f'the {"CPU" if T_cpu > T_link else "link"} binds')
 ```
 
-<!-- Placeholder (prose): the toy offloaded run (claim M5). A Qwen3-style
-model of 0.82 billion parameters (d = 2,048, 16 layers, 16 query and 8 KV
-heads, SwiGLU 5,632, vocabulary 32,768, tied), bf16 weights and gradients
-on the GPU, fp32 master weights and AdamW moments in pinned host memory (12
-bytes per parameter, about 10 GB). A step of T tokens runs micro-batches
-of 4,096 (one shorter sequence below that) with gradient accumulation and
-chunked_lm_loss. ZeRO-Offload's delayed parameter update, with its
-one-step staleness: on the last micro-batch each finished gradient goes
-down on a side stream, the CPU updates that tensor as it lands, and its new
-weights go up on another stream while the GPU already runs the next step
-on the previous weights; the update must be in before the step after
-that. The overlap window is the whole step, and the step time is predicted
-by max(t_compute, t_link, t_cpu). The toy does not train at P_eff: the
-prediction uses its own rate (the compute-only arm, about half of P_eff),
-the link alone, and the CPU update's time during the offloaded steps (the
-worker times it; box-storage v4: 0.38 s there against 0.31 s alone, about
-20% slower, with the update's threads bound one per core and the thread
-feeding the GPU on a core of its own; unbound, v2, the update ran 30-50%
-slower and the step at 1,024 tokens varied 0.35-0.47 s between runs),
-so T_link and T_cpu of the previous cell are what the GPU could reach, not
-this run's. Measured at 1,024 to 131,072 tokens: offloaded with the
-optimizer on 8 threads and on 32, compute only, and the link and the CPU
-update alone. The measured
-crossover is the corner of a fit of max(a, b T) to the offloaded steps;
-above it the offloaded step should cost what compute alone costs (the
-excess is printed). With 32 optimizer threads the GPU's own work slows
-(the busy time printed): the threads compete for cores and memory with the
-thread that launches the GPU's kernels, so a CPU optimizer should leave
-that thread its cores. GPU memory: weights,
-two staging copies, gradients and activations, about 14 GiB. Without the
-delayed update a per-layer tail stays exposed (an exercise). -->
+The update takes 0.34 ns per parameter. This is less than the 0.45 ns of
+our count, which was therefore no lower bound. Part of the traffic never
+leaves the caches: the fp32 gradient of a tensor, for one, is written and
+read again at once. The count is right to within a third, and we ask no
+more of it.
+
+The thresholds are 2,300 tokens for the link and 9,700 for the CPU. The
+link, on which the derivation spent all its care, is not the limit. The
+processor that runs Adam is four times slower than the wire that feeds it.
+More memory channels would lower the threshold of the box, and a faster link
+would not (exercise :exref:`ex_lm_hw_tiers-eight-gpus` asks what happens
+when eight GPUs share one host). Note also that $N$ has dropped out of the
+thresholds and not out of the step: 8.2 billion parameters at 0.34 ns each
+are almost 3 s of update, so an offloaded Qwen3-8B wants steps that last at
+least as long.
+
+We should also say what offloading does not do for the box. It removes 12
+of the 16 bytes per parameter. The remaining four, weights and gradients in
+bf16, come to 33 GB for Qwen3-8B, and a card of the box has 24. Offloading
+alone does not bring this model onto one of our cards, and the run that
+tests the condition uses a smaller one.
+
+### The Offloaded Run
+:label:`subsec_lm_hw_offload_run`
+
+Now the experiment. The model is a transformer in the style of Qwen3 with
+0.82 billion parameters: 16 layers of width 2,048 and a vocabulary of
+32,768 tokens, with one embedding matrix for input and output. Its bf16
+weights and gradients are on one GPU. Its master weights and moments, 12
+bytes per parameter or about 10 GB, are in pinned host memory. A step of
+$T$ tokens runs as micro-batches of 4,096 tokens with gradient
+accumulation, so the memory for activations does not grow with $T$. (Below
+4,096 tokens a step is one shorter sequence.)
+
+One detail of ZeRO-Offload makes the overlap possible, and it has a cost.
+If a step waited for its own update, the gradients that appear last, those
+of the first layer, would have to go down, be processed and come back
+before the next forward pass could start, and the GPU would stand idle
+meanwhile. The *delayed parameter update* removes the wait. While the
+gradients of step $k$ are sent down and processed, the GPU already computes
+step $k+1$ with the weights that it has. The update of step $k$ has the
+whole of step $k+1$ in which to arrive, and it is installed before step
+$k+2$. The weights that a step uses are thus one update stale. In our run
+each gradient tensor leaves on a side stream as soon as the backward pass
+has finished it, a thread on the CPU updates each tensor as it lands, and
+the new weights return on a second side stream.
+
+With a whole step as the window, the predicted time of a step is the largest
+of three times: for computing, for transferring and for updating. The run
+measures each of the three on its own, and the offloaded step at eight sizes
+from 1,024 to 131,072 tokens. One correction is needed before we compare.
+The toy does not train at $P_\textrm{eff}$, and no training step does, since
+a step is more than one ideal matrix product. The thresholds of the previous
+cell are therefore upper bounds for this run, and `plot_offload` computes
+the run's own threshold from its own times: the step size at which computing
+takes as long as the slower of transferring and updating.
 
 ```{.python .input #memory-tiers-offload-run}
 %%tab pytorch
@@ -488,17 +791,97 @@ run = d2l.hw_offload_run('box')
 d2l.plot_offload(run)  # predicted from the run's own rate and times
 ```
 
-<!-- Placeholder (prose): D2, KV load against recompute. Loading a cached
-prefix of n tokens from a tier costs alpha + n k_KV / beta; recomputing it
-costs prefill_time(n) of 22.3's ServingModel at P_eff, whose attention term
-grows with n^2. The table gives, per tier, both times at 8,192 tokens and
-the shortest prefix from which loading is at least as fast ("any": from
-one token, since recomputing even a short prefix reads every weight once;
-"never": recompute wins up to the model's 40,960-token context).
-Recompute uses 22.3's measured rates (P_eff and beta_eff); each tier its
-fitted alpha and beta from the shard rule, the drives as one reader at
-queue depth 1 (2.6 GB/s, not the 7.5 GB/s of many requests at depth).
-Mooncake and LMCache build serving engines on this rule. -->
+The run trains at 88 TFLOP/s, about half of $P_\textrm{eff}$. Its transfers
+alone take 0.09 s per step, and its update takes 0.38 s while the GPU is
+busy beside it (0.31 s when it runs alone). The CPU binds here as well, and
+the threshold of the run is the size of a step that takes 0.38 s to
+compute, 6,700 tokens.
+
+The plot shows the two regimes. Up to 4,096 tokens the offloaded step, in
+orange, takes the same time whatever its size, the time of the CPU's
+update: the GPU has finished and waits. From 8,192 tokens on it follows
+the blue line of a step that only computes. The corner between the two, as
+fitted to the measured points, lies at 6,600 tokens, against the 6,700
+predicted. The two agree to within a tenth, much better than the factor of
+1.5 that we had set as the test. Above twice that size the offloaded step
+is 0.02 s longer than the step without any optimizer. An optimizer that
+lives forty times farther from the GPU than its own memory costs two
+hundredths of a second per step, once the steps are long enough.
+
+The red curve is the same run with 32 threads for the optimizer in place of
+8, and it is slower everywhere. The last line says why. At 8,192 tokens the
+GPU's own work takes 0.45 s when it runs alone and 0.46 s beside eight
+optimizer threads, but 0.65 s beside 32. Memory limits the update, so the
+additional threads hardly speed it up, and they compete with the one thread
+that matters most, the thread that launches the kernels of the GPU. A CPU
+optimizer should use few threads, bound to cores, and leave the launching
+thread a core of its own.
+
+Two limits of the experiment should be stated. It measures time and
+nothing else. That training with weights one update stale reaches the same
+loss is a finding of the authors of ZeRO-Offload, who switch the delay on
+after the early steps of training, and we have not repeated it. And the
+link term of the formula was optimistic. At the rate of the plateau $2N$
+bytes would cross in under 0.07 s, and the run needed 0.09 s to send its
+many tensors in both directions at once. The slower CPU hid the difference
+here. Behind a faster processor it would show.
+
+### Weights and Active Caches
+:label:`subsec_lm_hw_offload_weights`
+
+The same condition says which bytes have to stay. Take the weights of a
+decoder. A decode step for a batch of $b$ sequences performs about $2N$
+FLOPs per sequence and reads all $2N$ bytes of the bf16 weights. If the
+weights lived in host memory, every step would pull $2N$ bytes across the
+link for $2Nb$ FLOPs of work, that is, $b$ FLOPs per byte. The offload
+condition then demands $b \geq R_\textrm{link}$, a batch of about 7,000
+sequences on the box. No interactive service has such a batch on one GPU;
+capacity stopped ours at 17 (:numref:`sec_lm_workload_hardware`). Weights
+can be streamed from host memory or from a drive only when nobody is
+waiting for the tokens. FlexGen :cite:`Sheng.Zheng.Yuan.ea.2023` does this
+for offline jobs, and ZeRO-Infinity
+:cite:`Rajbhandari.Ruwase.Rasley.ea.2021` extends the offloading of
+training state to drives under the same accounting. The key–value cache of
+an active sequence is in the position of the weights: a decode step reads
+all of it and performs far too little arithmetic per byte (exercise
+:exref:`ex_lm_hw_tiers-active-kv`).
+
+### Cached Prefixes
+:label:`subsec_lm_hw_kv_reuse`
+
+A cache that is not in use is another matter. Suppose that a prefix of $n$
+tokens has been computed before: a system prompt that every request shares,
+a long document, the earlier turns of a conversation. Its cache occupies
+$n\,k_\textrm{KV}$ bytes, at 144 KiB per token for Qwen3-8B. When a request
+arrives that begins with this prefix, the server can load the cache from
+the tier on which it was parked, or it can run the prefill again. Loading
+takes $\alpha + n\,k_\textrm{KV} / \beta$, with the latency and the
+bandwidth of the tier. Recomputing takes the prefill time of
+:numref:`subsec_lm_hw_cards`. Its FLOPs are $2 N_\textrm{body}\, n$ for the
+matrices of the layers, where $N_\textrm{body}$ counts their parameters,
+plus an attention term that grows with $n^2$ and equals the first term at
+the crossover length $n_\times$, about 47,000 tokens for this model. If we
+set the latency aside, loading is the faster of the two when
+
+$$
+\beta \;>\; \frac{k_\textrm{KV}\, P_\textrm{eff}}
+{2 N_\textrm{body}\,(1 + n / n_\times)}.
+$$
+:eqlabel:`eq_lm_hw_kv_breakeven`
+
+The length of the prefix enters only through the correction for attention.
+To first order the rule is a threshold on the bandwidth of the tier, and
+the length of the prefix does not matter: a tier is fast enough to hold
+caches or it is not. For Qwen3-8B, with $N_\textrm{body}$ = 6.95 billion
+and the $P_\textrm{eff}$ of the box, the threshold is 1.8 GB/s for short
+prefixes and falls to about 1 GB/s at the full context of 40,960 tokens. It
+is the offload condition once more. A prefill performs
+$2 N_\textrm{body} / k_\textrm{KV}$, about 94,000, FLOPs for every byte of
+cache that it leaves behind, and a tier may hold caches if its ridge
+$P_\textrm{eff} / \beta$ lies below that number.
+`kv_load_vs_recompute` evaluates both times, with the latency and with the
+full prefill model, and searches for the shortest prefix from which loading
+is at least as fast.
 
 ```{.python .input #memory-tiers-kv-def}
 %%tab pytorch
@@ -529,6 +912,9 @@ def kv_load_vs_recompute(cfg, n, link_bw, p_eff, chip=None,  #@save
                 crossover=grid[first] if first < len(grid) else np.inf)
 ```
 
+We apply it to a prefix of 8,192 tokens, whose cache is 1.2 GB, and to the
+three tiers of the shard table with their fitted $\alpha$ and $\beta$.
+
 ```{.python .input #memory-tiers-kv-recompute}
 %%tab pytorch
 prefix = 8192  # tokens of a cached prompt
@@ -543,18 +929,35 @@ d2l.show_table(pd.DataFrame({
                        for x in kv.values()]}, index=kv))
 ```
 
+Recomputing the prefix takes about 0.8 s. Loading its cache from host
+memory takes 49 ms, sixteen times less, and loading wins for a prefix of
+any length, because recomputing even a short prefix has to read every
+weight once. From the drive, read by one patient reader, loading takes
+about half a second. It still wins at every length, by a factor of 1.6, and
+a reader that kept many requests outstanding would do about three times
+better. From the object store loading takes 15 s and never wins within the
+context of the model. The bandwidths of the three tiers, 25, 2.5 and 0.08
+GB/s, lie far above the threshold, just above it and far below it, as the
+three outcomes require.
+
+The tiers of a key–value cache are therefore GPU memory, host memory and
+fast drives, in this order, and there they end. The table leaves two things
+out. A cache that is loaded from a drive still has to cross the host link,
+and a tier that many servers share divides its bandwidth among them. Both
+move the numbers, and neither changes the order.
+
 ## Data Loading
 :label:`subsec_lm_hw_dataloading`
 
-<!-- Placeholder (prose): a node training at a million tokens per second
-reads two megabytes per second of text (2 bytes per token in chapter 20's
-shards), three orders of magnitude below one drive (claim M4, computed and
-checked by one measured read). What is storage-bound instead:
-preprocessing (Chapter 20), multimodal data and checkpoints. The dataset
-path is about shard size (the rule above), resumable cursors (chapter 21's
-PackedStream) and per-open latency, not bandwidth. MosaicML Streaming and
-WebDataset (one sentence each) implement the shard rule over object
-stores. -->
+We have not yet asked the oldest question about storage in machine
+learning: can the drives feed the GPUs? For images the answer is often no,
+unless one takes care. For a language model one multiplication settles it.
+Our corpus is stored as token ids of two bytes each
+(:numref:`subsec_lm_tok_reference`). A server that trains at a million
+tokens per second, a generous rate for one machine, reads two megabytes per
+second. The cell measures what the drives deliver for such a file, read
+once with `O_DIRECT`, and how fast `PackedStream`, the loader of
+:numref:`sec_lm_data_path`, turns it into batches on a single core.
 
 ```{.python .input #memory-tiers-data-rate}
 %%tab pytorch
@@ -567,36 +970,692 @@ print(f'needed at 1M tokens/s: {need / 1e6:.0f} MB/s, '
 assert read['drive_bps'] > 1000 * need  # three orders of magnitude
 ```
 
-<!-- Placeholder (prose): the node campaign (C-T3, pending; claim M7):
-per-NUMA host-link sweeps on a two-socket node, GPUDirect Storage against
-a bounce buffer, a shared file system; the sentence is rewritten when the
-log is committed. -->
-<!-- Placeholder (prose and code, fix pass F14 review): the claim M7
-quantities live in the log's entry `node` (per-NUMA host-copy sums,
-GPUDirect against the bounce buffer, the shared file system, the skips),
-not in `tiers`; when the log is registered the cell below also calls
-`d2l.show_node_storage(log)` and the sentence quotes its lines. -->
+The drives deliver 2.7 GB/s to a single reader of this file, and one core
+of the loader produces more than fifty million tokens per second. The
+demand is 2 MB/s, lower by three orders of magnitude, and the assertion at
+the end of the cell holds it to that. Text pretraining is never bound by
+storage. A corpus of a trillion tokens is 2 TB, the size of the drive in
+the box.
+
+What is bound by storage lies around the training loop. The preparation of
+a corpus reads and writes the raw text many times over
+(:numref:`chap_lm_data`). Images, audio and video bring megabytes per
+example where text brings bytes per token. And a checkpoint writes the
+whole state at once. For the token stream itself, bandwidth is the wrong
+thing to optimize. Three other things matter. The shards have to be large
+enough for the tier on which they live, by the rule above. The position in
+the stream has to be a small piece of state that a restarted run can
+restore, as the cursor of `PackedStream` is. And opening a shard should
+cost one latency and not one latency per example. The libraries that stream
+datasets from object stores implement this list. WebDataset packs examples
+into tar archives that are read from front to back. MosaicML's Streaming
+writes shards of a fixed size with an index, from which a run can resume in
+the middle of an epoch.
+
+## The Same Measurements on a Data-Center Server
+:label:`subsec_lm_hw_tiers_node`
+
+Everything above was measured on one machine with consumer cards, one CPU
+socket and two drives. A second run is planned on a data-center server:
+eight A100 cards of 40 GB, two CPU sockets, a shared file system and
+GPUDirect Storage, a path on which a drive delivers its bytes into GPU
+memory without a stop in host memory. That run does not exist yet. The cell
+is ready for its log, and today it prints one status line, in which C-T3 is
+the name of the planned run in our records.
 <!-- campaign: lm-hw-node-storage-v1 -->
+<!-- When the log is registered: its entry `node` holds the per-NUMA host-copy sums, GPUDirect Storage against the bounce buffer, the shared file system and the skips; the cell then also calls `d2l.show_node_storage(log)`, and the predictions below are replaced by its lines. -->
 
 ```{.python .input #memory-tiers-node-twin}
 %%tab pytorch
 node = d2l.tier_table(d2l.hw_campaign_log('node-storage'))
 ```
 
+Here is what the log should show, and what would contradict us.
+
+The host links come first. An A100 PCIe card has the same link of the fourth
+generation with 16 lanes, so its pinned copies should settle between 24 and
+28 GB/s, between our measurement and the packet estimate. A rate above 28
+would point to an error of measurement, and a rate below 20 to an idle link
+or to a buffer in the wrong place. The second can happen on that server in a
+way that the box does not know. With two sockets, a buffer in the memory of
+one socket that is copied to a GPU of the other has to cross the connection
+between the sockets. We expect such copies to be slower and cannot say by
+how much. Equal rates from both sockets would mean that the connection has
+bandwidth to spare.
+
+Then GPUDirect Storage. One drive delivers a few GB/s, and the host link
+delivers 25. With or without the stop in host memory, the drive should bind,
+and from a single drive the two paths should deliver about the same number
+of bytes per second. What the direct path saves is the CPU's copy and the
+traffic in host memory. A direct path several times faster than the staged
+one from a single drive would contradict this reasoning. One trap is known
+in advance. If the kernel module of GPUDirect Storage is not loaded,
+NVIDIA's benchmark `gdsio` runs in a *compatibility mode*, which stages
+through host memory under the name of the direct path. The log has to say
+which mode ran.
+
+Last, the shared file system. Its latency per file should lie between the
+tens of microseconds of a local drive and the tenth of a second of the
+object store, and :eqref:`eq_lm_hw_shard_eff` then gives its shard size. We
+expect many small files to read far more slowly than the same bytes in a few
+large ones. If they do not, the rule about shards is weaker than we have
+made it sound.
+
+State that moves down a tier is still the state of one GPU, and the link
+that carries it ends at one card. The 33 GB of Qwen3-8B that have to stay
+in GPU memory did not fit a card of the box even after the optimizer had
+left. Such a model has to be divided among several GPUs. Then bytes travel
+from card to card in every step, through the very host bridges that
+limited our copies to four cards. How they get from one GPU to another, and
+how fast, is the subject of :numref:`sec_lm_server_paths`.
+
 ## Summary
 
-<!-- Placeholder (prose): 3-6 sentences; forward to sec_lm_server_paths
-(the links between devices, not tiers) and to Chapter 23's checkpoint
-writes by :numref: if the label resolves. -->
+State may live on a slower and larger tier when the GPU performs more FLOPs
+for each byte that crosses the link than the ridge of the link,
+$P_\textrm{eff} / \beta_\textrm{link}$, which is about 7,000 FLOPs per byte
+for the host link of an RTX 4090 and 164 for its own memory. For an
+optimizer in host memory the condition becomes a minimum number of tokens
+per GPU and step that does not depend on the size of the model. On the box
+the CPU's pass of AdamW sets this number and the link does not, and a
+training run with 0.82 billion parameters went from waiting to full overlap
+within a tenth of the predicted step size. The same condition keeps the
+weights and the active caches of a decoder in GPU memory, and it lets a
+waiting key–value cache be parked on any tier that delivers more than one to
+two GB/s, which admits host memory and fast drives and excludes an object
+store. The rates themselves have to be measured: a pinned copy to one card
+reaches 25 GB/s, four fifths of the PCIe line rate, a host bridge passes
+about 36 GB/s to its two cards, and host memory moves about 120 GB/s, three
+fifths of what its channels could carry. A read gets nine tenths of the
+bandwidth of a tier only above $9\alpha\beta$ bytes, a megabyte for a drive
+and tens of megabytes for an object store, which is why datasets are kept in
+large shards, and at two bytes per token text pretraining is never bound by
+storage.
 
 ## Exercises
 
-<!-- Placeholder (prose): 6-8 exercises per S/spec/22.4.md part 9: the
-batch at which KV offload to host memory overlaps decode for Qwen3-8B
-(derive); the host bandwidth the CPU Adam needs at 8 GPUs per node
-(derive); the page-cache effect with and without O_DIRECT (measure, 2
-min); the exposed tail of the offloaded run without the delayed update
-(measure, 3 min); NVMe random reads at QD 1, 8, 32 (measure, 3 min); the
-shard rule against the object store's fit (check); open: a two-tier KV
-store for the serving engine with the crossover prefix as admission
-rule. -->
+1. **An active cache across the link.** Suppose that the key–value cache of
+   every active sequence lived in pinned host memory and that each decode
+   step fetched it over the host link. A step for $b$ sequences with a
+   context of $L$ tokens then moves $b L k_\textrm{KV}$ bytes.
+    1. A decode step performs about $2 N_\textrm{act}$ FLOPs per sequence,
+       with $N_\textrm{act}$ = 7.6 billion for Qwen3-8B. Show that the
+       offload condition :eqref:`eq_lm_hw_offload_overlap` bounds the
+       context $L$ and that the batch cancels. Evaluate the bound for
+       $k_\textrm{KV}$ = 144 KiB and the ridge of the box's host link.
+    1. Decode is bound by memory bandwidth and not by FLOPs: the step takes
+       $(W + b L k_\textrm{KV}) / \beta_\textrm{eff}$, with $W$ = 15.1 GB
+       of weights and $\beta_\textrm{eff}$ = 920 GB/s
+       (:numref:`sec_lm_workload_hardware`). Require that the link, at 25
+       GB/s, needs no longer than the step. Show that this bounds the total
+       cache $b L$, and compute the bound in tokens.
+    1. What do the two bounds say about which caches a server may keep in
+       host memory?
+   :exlabel:`ex_lm_hw_tiers-active-kv`
+
+1. **Eight GPUs and one host.** Eight GPUs of one server offload their
+   optimizers to the same host memory, and each processes $T$ tokens per
+   step.
+    1. The update of one GPU's state moves $qN$ bytes of host memory per
+       step. Show that, averaged over a step, one GPU asks the host for
+       $q P_\textrm{eff} / (6T)$ bytes per second, whatever the size of the
+       model.
+    1. With $q$ = 40 bytes, GPUs that sustain 250 TFLOP/s and host memory
+       that moves 120 GB/s, how many tokens per step must each GPU process
+       so that the eight updates fit into the host's bandwidth? Compare
+       with the threshold of the link.
+    1. On the box, two cards behind one host bridge share about 36 GB/s.
+       Recompute $T_\textrm{link}$ with the $P_\textrm{eff}$ of the box for
+       the case that all four cards offload at once.
+    1. Name two changes to the server and one change to the optimizer that
+       would lower the threshold of part 2.
+   :exlabel:`ex_lm_hw_tiers-eight-gpus`
+
+1. **PCIe packets.** A PCIe packet carries $h$ = 24 bytes besides its
+   payload of $p$ bytes.
+    1. Compute the share $p / (p + h)$ of the line rate that is left for
+       data at $p$ = 128, 256 and 512 bytes, and the rates that result on a
+       link of 31.5 GB/s.
+    1. Suppose that acknowledgments and flow control take another 3%. Which
+       payload size agrees best with the 26 GB/s that we measured in huge
+       pages?
+    1. On a machine where you have administrator rights, `lspci -vv`
+       prints the negotiated payload size of a device as `MaxPayload`. Read
+       it for your GPU and repeat part 2 with your own plateau.
+   :exlabel:`ex_lm_hw_tiers-packets`
+
+1. **The page cache, measured.** Write a file of 2 GiB of random bytes to a
+   local drive. Read it three times and time each read: twice with
+   `dd if=FILE of=/dev/null bs=1M`, then once with `iflag=direct` added.
+    1. Explain the three rates. Which of them is the drive? Why is the
+       first read not a clean measurement either, on a machine that has
+       just written the file?
+    1. Which of the plots of this section would have shown host memory in
+       place of the drives if `fio` had run without `O_DIRECT`, and at
+       about what rate?
+    1. The page cache is not only a trap. Under which conditions does it
+       make the second epoch of a training run faster than the first, and
+       how large may the dataset be for that on the box?
+   :exlabel:`ex_lm_hw_tiers-page-cache`
+
+1. **Queue depth.** With `fio`, read 4 KiB blocks at random offsets of a
+   file of a few GiB with `O_DIRECT` (`--rw=randread --bs=4k --direct=1`),
+   at queue depths of 1, 8 and 32 (`--iodepth`, with an asynchronous engine
+   such as `io_uring`), for ten seconds each.
+    1. Before you run depths 8 and 32, predict their reads per second from
+       the result at depth 1, on the assumption that the drive serves
+       outstanding requests in parallel.
+    1. Where does the prediction fail on your drive? Relate the failure to
+       the limit of 333,000 reads per second that we found on the box at a
+       total depth of 256.
+    1. A loader draws documents of a few kilobytes at random from a corpus
+       on such a drive. What do your numbers say about the number of
+       reading threads it should use?
+   :exlabel:`ex_lm_hw_tiers-queue-depth`
+
+1. **The shard rule, checked.** The frame `obj` of the object-store cell
+   holds the size and the time of every range request, and `rule` holds the
+   fitted $\alpha$ and $\beta$.
+    1. For each size of the single stream, divide the measured rate by the
+       fitted $\beta$ and compare the result with the $\eta(s)$ of
+       equation :eqref:`eq_lm_hw_shard_eff`. Where is the model worst?
+    1. With $\alpha$ = 0.1 s and $\beta$ = 80 MB/s, which share of the
+       bandwidth does a range of 16 MiB get? How large would a shard have
+       to be for 99%?
+    1. A loader reads one training window of 2,048 tokens, 4 KB, per
+       request from the local drive, as the patient reader of the shard
+       table. Compute $\eta$ and the tokens per second that it delivers.
+       Is that a problem for a server that trains at a million tokens per
+       second? What does your answer say about when the rule matters?
+   :exlabel:`ex_lm_hw_tiers-shard-check`
+
+1. **Without the delay.** Consider the offloaded run without the delayed
+   parameter update: the update of a step has to be installed before the
+   next step begins. Use the run's numbers: 0.09 s for the transfers, 0.31
+   s for the update on its own, and 56 µs of computing per token.
+    1. If nothing overlapped, a step would take the sum of the three times.
+       From which step size on would the overhead be below 10%?
+    1. The gradient of a tensor exists once the backward pass has reached
+       it, so its trip down and its update can begin while the backward
+       pass continues. With which part of the step can the update overlap
+       at most? Which tensor's update is exposed whatever one does, and why
+       is that tensor an unlucky one in a model with a tied embedding of 67
+       million parameters? Estimate its exposed time from 0.34 ns per
+       parameter and the rate of the link.
+    1. Set the time that the delay saves against the staleness that it
+       introduces. For which step sizes would you train without the delay?
+   :exlabel:`ex_lm_hw_tiers-exposed-tail`
+
+1. **A cache store with two tiers.** This problem is open. A server keeps
+   waiting key–value caches in host memory and, when that is full, on a
+   local drive. A cache of $n$ tokens that is needed again saves the time
+   of recomputing it less the time of loading it.
+    1. Express the saving per hit and per byte of cache for each tier with
+       :eqref:`eq_lm_hw_kv_breakeven` and the numbers of the table. Why
+       does the length of the prefix hardly matter, and what matters in its
+       place?
+    1. Host memory is full. Propose a rule that decides which caches stay
+       there, which move to the drive and which are dropped, from the
+       probability that a cache is needed again and from its size.
+    1. The drive is shared by $r$ servers that read at the same time. How
+       does the rule of part 2 change, and at which $r$ does the drive of
+       the box stop being worth using for Qwen3-8B?
+   :exlabel:`ex_lm_hw_tiers-kv-store`
+
+<!-- slides -->
+
+::: {.slide}
+::: {.cover}
+[Dive into Deep Learning · §22.4]{.kicker}
+
+Memory and Storage Tiers<br>**tiers and their rates · the host link · drives and object stores · the offload condition · cached prefixes · shards**
+:::
+:::
+
+::: {.slide title="State That Fits No Card"}
+[The question]{.kicker}
+
+Training Qwen3-8B in mixed precision holds 16 bytes per parameter: bf16
+weights and gradients, fp32 master weights and two AdamW moments. On *the
+box*, four RTX 4090 cards in one PCIe server:
+
+@!memory-tiers-opening
+
+- Host memory would hold the state twice, and drives and object stores hold
+  far more. Each such *tier* is larger, cheaper, slower and farther away.
+- Which bytes may live one tier down without stalling the GPU?
+
+::: {.d2l-note}
+The idea: a byte may live across a link if the GPU has enough arithmetic to
+do while the byte is on its way.
+:::
+:::
+
+::: {.slide title="A Ladder of Tiers" layout="tall-output"}
+[Datasheets and publications]{.kicker}
+
+One row per tier, each with a source and a date. Cost is a rank from 9 (most
+expensive per byte) to 1. A dash means that no vendor states the number.
+
+@!memory-tiers-tier-table
+
+::: {.d2l-note}
+Each step down costs a factor of 6 to 15 in bandwidth and far more in
+latency: 90 ns for host memory, 50 µs for a drive, 60 ms for an object
+store.
+:::
+:::
+
+::: {.slide title="The Host Link: a Ceiling and a Model"}
+[Between the GPU and host memory]{.kicker}
+
+- **Ceiling.** PCIe of the fourth generation: 16 lanes at 16 Gb/s with 128
+  data bits in every 130, so $16 \times 16 \times \tfrac{128}{130} / 8 = 31.5$
+  GB/s per direction.
+- **Pinned or pageable.** Copy engines read host memory directly only from
+  pages that are locked in place. From pageable memory the driver first
+  copies into a pinned buffer of its own.
+- **A fixed cost.** A copy of $s$ bytes takes a latency plus the bytes over
+  a bandwidth:
+
+$$t(s) = \alpha + \frac{s}{\beta}$$
+
+::: {.d2l-note .rule}
+`fit_alpha_beta` fits $\alpha$ and $1/\beta$ by least squares with weights
+$1/t^2$, so that the relative error of every point counts alike, from 4 KiB
+to 1 GiB.
+:::
+:::
+
+::: {.slide title="Timing a Copy on the GPU's Clock"}
+[hw_h2d_bench]{.kicker}
+
+Copies run back to back between two CUDA events, enough of them to last a
+few milliseconds. A pinned copy is queued, a pageable copy blocks its caller.
+
+@-memory-tiers-h2d-bench[9-23]
+
+::: {.d2l-note}
+The first round warms up. The result is the median over the other rounds.
+:::
+:::
+
+::: {.slide title="Four Precautions before Timing a Tier"}
+[What a measurement of another machine needs]{.kicker}
+
+| precaution | reason | otherwise |
+|---|---|---|
+| large copies | a small copy costs its latency and little else | a sweep that stops at a few MB reports too low a rate |
+| a link under load | an idle PCIe link falls back to the first generation | the link looks eight times slower than it is |
+| a buffer at rest in memory | bytes that a core has just written are still in its caches, and the copy engine must be served from there | 18 GB/s in place of 26 for a buffer of 16 MiB |
+| bound CPU threads | where threads land decides which caches and memory paths they share | two different rates on different launches |
+
+::: {.d2l-note .warn}
+A data loader that fills a pinned buffer and ships it at once works in the
+slower case of the third row.
+:::
+:::
+
+::: {.slide title="Pinned Copies Reach Four Fifths of the Line Rate"}
+[Recorded sweep, 4 KiB to 1 GiB]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- **Pinned, host to device:** 25 GB/s (24 to 26 over the largest copies),
+  79% of 31.5. Latency 5 µs.
+- **Pinned, 2 MiB pages:** 26 GB/s in both directions at every size above
+  a megabyte.
+- **Pinned, 4 KiB pages, device to host:** falls to 20 GB/s for the largest
+  copies.
+- **Pageable:** 15 GB/s, three fifths of the pinned rate, and the caller is
+  blocked.
+:::
+
+::: {.col .fig .big}
+@!memory-tiers-host-link[out=2]
+:::
+:::
+:::
+
+::: {.slide title="The Missing Fifth: PCIe Packets"}
+[An estimate, with the payload size assumed]{.kicker}
+
+A packet carries 20 to 24 bytes besides its payload: a header of 12 or 16
+bytes, a framing token and a checksum of 4 bytes each.
+
+| payload | share left for data | of 31.5 GB/s |
+|---|---|---|
+| 128 bytes | $128/152 = 84\%$ | 26.5 GB/s |
+| 256 bytes | $256/280 = 91\%$ | 28.8 GB/s |
+| less acknowledgments and flow control | a few percent | 26 to 28 GB/s attainable |
+| measured, 2 MiB pages | 84% | 26 GB/s |
+| measured, 4 KiB pages | 79% | 25 GB/s |
+
+::: {.d2l-note}
+The link delivers about what its protocol allows. Between nothing and 3 GB/s
+remain unexplained. Why huge pages help is a conjecture: fewer address
+translations in the IOMMU.
+:::
+:::
+
+::: {.slide title="Four Cards Share Two Host Bridges" layout="tall-output"}
+[Do four cards get four times one link?]{.kicker}
+
+Copies of 256 MiB to one, two and four cards at once, as total rates, and
+host memory measured with three operations on arrays of 2 GiB.
+
+@!memory-tiers-four-cards
+
+::: {.d2l-note}
+No: 71 GB/s, 68% of four times one card. A pair behind one bridge gets 36
+GB/s, a pair behind two bridges 50. Host memory reads 124 GB/s, so the
+bridges bind and neither the links nor the memory do.
+:::
+:::
+
+::: {.slide title="Host Memory Moves About 120 GB/s"}
+[Eight channels of DDR4-3200: 204.8 GB/s on paper]{.kicker}
+
+Before a core writes a cache line it reads the line from memory. This
+*write-allocate* read moves bytes that the usual count leaves out.
+
+| operation | counted bytes per element | counted rate | moved with write-allocate |
+|---|---|---|---|
+| sum of one array | 4 | 124 GB/s | 124 GB/s |
+| copy | 8 | 82 GB/s | about 120 GB/s (12 bytes) |
+| triad $a = b + 3c$ | 12 | 90 GB/s | 120 GB/s (16 bytes) |
+
+::: {.d2l-note}
+Three operations give one answer: three fifths of the channels' rate. A
+compiled STREAM run on the box agrees. Why two fifths are missing was not
+measured.
+:::
+:::
+
+::: {.slide title="Drives: Fast for Large Reads at Depth"}
+[fio with O_DIRECT, two mirrored NVMe drives]{.kicker}
+
+::: {.cols .vc}
+::: {.col .narrow}
+- **At depth** (solid): 333,000 reads per second for small blocks, 7.3 GB/s
+  for large ones. The limits meet at about 22 KB.
+- **One request at a time** (dashed): an order of magnitude less for small
+  blocks, under half even at 4 MiB.
+- **Mirrors:** both drives serve reads, 88% of two datasheets.
+:::
+
+::: {.col}
+@!memory-tiers-nvme[out=2]
+:::
+:::
+:::
+
+::: {.slide title="An Object Store: a Tenth of a Second, Then Megabytes"}
+[Range requests over the public internet]{.kicker}
+
+Ranges of 64 KiB to 64 MiB of one file in this book's bucket, over one
+connection, then eight ranges at once.
+
+@!memory-tiers-object-store
+
+- **Latency** near 0.1 s: a name to resolve, a connection to open and
+  encrypt, a request to answer.
+- **One stream** delivers somewhat under 100 MB/s. The numbers move by tens
+  of percent from hour to hour.
+
+::: {.d2l-note .warn}
+Eight streams hardly beat one here. One stream probably fills most of our
+connection already (not tested).
+:::
+:::
+
+::: {.slide title="The Box on the Ladders"}
+[Datasheet bars, measured dots]{.kicker}
+
+Bandwidth over more than five orders of magnitude, latency from nanoseconds
+to a tenth of a second. A bar without a dot is a device that we do not own.
+
+@!memory-tiers-tiers-measured[out=2]
+:::
+
+::: {.slide title="Datasheet and Measurement"}
+[Where a datasheet states what was measured]{.kicker}
+
+@!memory-tiers-tiers-measured[out=1]
+
+- GPU memory and the mirrored drives come within a fifth of their
+  datasheets.
+- The host link reaches 0.79: mostly packet overhead.
+- Host memory reaches 0.60, and we cannot say why.
+
+::: {.d2l-note .rule}
+A datasheet bandwidth is a ceiling. The share that a machine delivers has to
+be measured tier by tier.
+:::
+:::
+
+::: {.slide title="The Shard Rule: Nine Times the Half-Bandwidth Size"}
+[How large must a read be?]{.kicker}
+
+A read of $s$ bytes takes $\alpha + s/\beta$ and gets this share of the
+bandwidth:
+
+$$\eta(s) = \frac{s}{\alpha\beta + s}$$
+
+Half at $s = \alpha\beta$, nine tenths only at $s_{90} = 9\,\alpha\beta$.
+
+@!memory-tiers-shard-rule
+
+::: {.d2l-note}
+Files for slow storage are cut large because of its latency. Its bandwidth
+has little to do with it.
+:::
+:::
+
+::: {.slide title="Kinds of State and How Often the GPU Needs Them"}
+[Qwen3-8B, 8.2 billion parameters]{.kicker}
+
+| state | bytes | the GPU needs every byte |
+|---|---|---|
+| weights and gradients, bf16 | $4N$ = 33 GB | within every step |
+| master weights and moments, fp32 | $12N$ = 98 GB | once per training step |
+| activations | grow with the tokens per step | within the step |
+| key–value cache | 144 KiB per token | every decode step, or not at all while its sequence waits |
+| dataset, token ids | 2 bytes per token | once per pass, in order |
+| checkpoint | the fp32 state | never, until a failure |
+
+::: {.d2l-note}
+How often a byte is needed, per unit of work, decides how far away it may
+live.
+:::
+:::
+
+::: {.slide title="The Offload Condition: a Link Has a Ridge"}
+[The central derivation]{.kicker}
+
+A step of $F$ FLOPs needs $S$ bytes to cross a link of bandwidth
+$\beta_\textrm{link}$, while the GPU achieves $P_\textrm{eff}$. With the
+transfer overlapped, the GPU never waits if
+
+$$\frac{F}{S} \;\geq\; R_\textrm{link} = \frac{P_\textrm{eff}}{\beta_\textrm{link}}$$
+
+- **Left:** the FLOPs that the workload performs per byte moved.
+- **Right:** the FLOPs that the GPU can perform while one byte crosses.
+- **The box:** 172 TFLOP/s over 25 GB/s is about 7,000 FLOPs per byte,
+  against 164 for the card's own memory.
+
+::: {.d2l-note .warn}
+Assumed: complete overlap, a link with nothing else to carry, and a far end
+that keeps up.
+:::
+:::
+
+::: {.slide title="An Optimizer in Host Memory"}
+[ZeRO-Offload]{.kicker}
+
+Weights and gradients stay on the GPU in bf16. Master weights and moments,
+12 of 16 bytes per parameter, move to pinned host memory, and the CPU runs
+AdamW.
+
+- **Per step:** $2N$ bytes of gradients go down while $2N$ bytes of new
+  weights come up, for $F = 6NT$ FLOPs over $T$ tokens.
+- **Condition:** $6NT / P_\textrm{eff} \geq 2N / \beta_\textrm{link}$, so
+
+$$T \;\geq\; T_\textrm{link} = \frac{P_\textrm{eff}}{3\,\beta_\textrm{link}}$$
+
+::: {.d2l-note .rule}
+$N$ has dropped out. The condition concerns the size of a step, and it is
+the same for one billion parameters and for a hundred. At 250 TFLOP/s and 25
+GB/s: about 3,300 tokens.
+:::
+:::
+
+::: {.slide title="The CPU Binds before the Link"}
+[A second threshold]{.kicker}
+
+The CPU needs $s_\textrm{adam}$ seconds per parameter, so
+$T \geq T_\textrm{cpu} = P_\textrm{eff}\, s_\textrm{adam} / 6$. The update
+moves 40 bytes of operands per parameter, 0.45 ns at the rate of the triad.
+
+@!memory-tiers-offload-threshold
+
+::: {.d2l-note}
+The measured 0.34 ns lies below the count, since part of the traffic stays
+in the caches. The processor that runs Adam is four times slower than the
+wire that feeds it. For 8.2 billion parameters an update takes almost 3 s.
+:::
+:::
+
+::: {.slide title="The Delayed Parameter Update"}
+[What makes the whole step an overlap window]{.kicker}
+
+- **Without a delay** the gradients that appear last would have to go down,
+  be processed and return before the next forward pass, with the GPU idle.
+- **With it** the GPU computes step $k+1$ on the weights that it has, while
+  the update of step $k$ travels and is computed. It is installed before
+  step $k+2$.
+- **Cost:** every step uses weights that are one update stale.
+- **Predicted step time:** the largest of the times for computing,
+  transferring and updating.
+
+::: {.d2l-note .warn}
+Our run measures time only. That stale weights reach the same loss is a
+finding of the authors of ZeRO-Offload, which we did not repeat.
+:::
+:::
+
+::: {.slide title="From Waiting to Overlap at the Predicted Step Size"}
+[0.82 billion parameters, optimizer in host memory]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- The run trains at 88 TFLOP/s. Its update takes 0.38 s, its transfers 0.09
+  s, so the CPU binds.
+- **Predicted** crossover 6,700 tokens, **measured** 6,600.
+- Above twice that size the offloaded step is 0.02 s longer than computing
+  alone.
+- **32 optimizer threads** (red) slow the GPU's own work from 0.45 to 0.65
+  s: they compete with the thread that launches its kernels.
+:::
+
+::: {.col .fig .big}
+@!memory-tiers-offload-run[out=2]
+:::
+:::
+:::
+
+::: {.slide title="Bytes That Have to Stay on the GPU"}
+[The same condition, failing]{.kicker}
+
+| state across the host link | FLOPs per byte moved | needed on the box | verdict |
+|---|---|---|---|
+| optimizer state, training | $3T$ | $T \geq 2{,}300$ tokens (CPU: 9,700) | yes, for long steps |
+| weights of a decoder, batch $b$ | $b$ | $b \geq 7{,}000$ sequences | only for offline jobs |
+| cache of an active sequence, context $L$ | about $10^5 / L$ | $L \leq 15$ tokens | no |
+| token ids of the dataset | billions | always met | any tier |
+
+::: {.d2l-note}
+Offloading removes 12 of 16 bytes per parameter. The other four are 33 GB
+for Qwen3-8B, still more than a card of 24 GB.
+:::
+:::
+
+::: {.slide title="A Parked Cache: Load or Recompute"}
+[A prefix of 8,192 tokens of Qwen3-8B, 1.2 GB of cache]{.kicker}
+
+Loading takes $\alpha + n\,k_\textrm{KV}/\beta$. Recomputing is a prefill.
+Without the latency, loading is faster when
+
+$$\beta \;>\; \frac{k_\textrm{KV}\, P_\textrm{eff}}{2 N_\textrm{body}\,(1 + n / n_\times)}$$
+
+which is 1.8 GB/s for short prefixes and about 1 GB/s at the full context.
+
+@!memory-tiers-kv-recompute
+
+::: {.d2l-note}
+Cache tiers: GPU memory, host memory, fast drives. There they end.
+:::
+:::
+
+::: {.slide title="Text Pretraining Is Never Bound by Storage"}
+[Data loading]{.kicker}
+
+A server that trains at a million tokens per second reads token ids of two
+bytes each: 2 MB/s.
+
+@!memory-tiers-data-rate
+
+- **Storage binds elsewhere:** corpus preparation, images and video,
+  checkpoints.
+- **For the token stream:** shards above $9\alpha\beta$ of their tier, a
+  cursor that a restart can restore, and one latency per shard, not per
+  example.
+:::
+
+::: {.slide title="Pending: the Same on a Data-Center Server"}
+[Predictions to check]{.kicker}
+
+Not run yet: one server with eight A100 cards, two sockets, a shared file
+system and GPUDirect Storage. The numbers of this deck are those of the box.
+
+| quantity | prediction | what would contradict it |
+|---|---|---|
+| pinned plateau of an A100 PCIe card | 24 to 28 GB/s | above 28: a measurement error; below 20: an idle link or a far buffer |
+| a buffer on the other socket | slower, by an amount we cannot state | equal rates from both sockets |
+| GPUDirect Storage, one drive | about the rate of the staged path | several times faster than staged |
+| shared file system | per-file latency between a drive's and an object store's | small files as fast as large ones |
+:::
+
+::: {.slide title="Check: Ridges, Thresholds and Shards"}
+[Check]{.kicker}
+
+1. A GPU sustains 300 TFLOP/s behind a link of 50 GB/s. What is the ridge
+   of the link, and from how many tokens per step does an offloaded
+   optimizer hide behind compute?
+2. A tier answers after 2 ms and then delivers 1 GB/s. Which read gets nine
+   tenths of its bandwidth?
+3. Why can the weights of a decoder that serves a batch of 16 not live in
+   host memory?
+
+::: {.fragment .fade-up}
+::: {.d2l-note}
+**Answers.** (1) 6,000 FLOPs per byte, and $T_\textrm{link}$ is a third of
+it, 2,000 tokens, if the CPU keeps up. (2) $9\alpha\beta = 18$ MB. (3) The
+step performs 16 FLOPs per byte of weights, and the link's ridge is
+thousands.
+:::
+:::
+:::
+
+::: {.slide title="Summary: Which Bytes May Live One Tier Down"}
+[Takeaways]{.kicker}
+
+| question | answer | numbers on the box |
+|---|---|---|
+| When may state cross a link? | FLOPs per byte moved above $P_\textrm{eff}/\beta_\textrm{link}$ | 7,000 FLOPs per byte; 164 for GPU memory |
+| Optimizer in host memory? | yes, above a step size that ignores $N$ | link 2,300 tokens, CPU 9,700 |
+| Weights, active caches? | no: $b$ FLOPs per byte of weights at batch $b$ | a batch of 7,000 would be needed |
+| A waiting cache? | on tiers above 1 to 2 GB/s | 49 ms from host memory, 0.8 s recomputed |
+| What does the host link deliver? | four fifths of the line rate, pinned | 25 GB/s; pageable 15; a bridge 36 |
+| How large is a shard? | above $9\alpha\beta$ | 1 MB for a drive, 73 MB for an object store |
+:::

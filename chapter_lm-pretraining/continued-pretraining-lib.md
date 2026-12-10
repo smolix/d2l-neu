@@ -58,9 +58,12 @@ registrations, and those of the peS2o results (`lm-cpt-runs-v1`,
 went when the trace-corpus results (`lm-cpt-runs-v2`, `lm-cpt-t1-v3`) were
 registered on 2026-11-29; the pruning tool lists the objects once no
 branch names them. The T2 arms train on recipe 2
-(`lm-cpt-qwen-manifest-v5`, uploaded 2026-11-30): complete OpenThoughts3
-traces of at most 8,192 tokens mixed with short NuminaMath-CoT solutions,
-with recipe 1's held-out set. Manifest-v4 (recipe 1) stays registered:
+(`lm-cpt-qwen-manifest-v6`, uploaded 2026-12-09): complete OpenThoughts3
+traces of at most 8,192 tokens mixed with short solutions that Qwen3-8B
+wrote for GSM8K, MATH and AQuA-RAT problems and that reach the known
+answer (`lm-cpt-short-qwen3-8b-v1`), with recipe 1's held-out set. It
+replaced `lm-cpt-qwen-manifest-v5` (2026-11-30, short NuminaMath-CoT
+solutions), whose registration went. Manifest-v4 (recipe 1) stays registered:
 the builder's check compares the rebuilt replay, general and domain
 validation shards and the held-out ids with its layout hashes (replay
 and general validation equal manifest-v1's), and the T1 slices are
@@ -76,21 +79,18 @@ d2l.DATA_HUB['lm-fwedu-replay-12m-v1'] = (
 d2l.DATA_HUB['lm-smollm3-trajectory-v1'] = (
     d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v1.json.gz',
     '03aa35aca040cab3b127e3870b45c11b147b94b7')
-d2l.DATA_HUB['lm-smollm3-trajectory-v2'] = (
-    d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v2.json.gz',
-    '2ecc37e30d3637b3a145522d78f14b9336f2c83c')
+d2l.DATA_HUB['lm-smollm3-trajectory-v3'] = (
+    d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v3.json.gz',
+    'dd97b83a90b0e4214806d53b6d91dc7abaf991b8')
 d2l.DATA_HUB['lm-cpt-t1-v3'] = (
     d2l.LM_DATA_URL + 'lm-cpt-t1-v3.json.gz',
     'cecb4cabd2a96676d33323e8307a46fdbe145fee')
-d2l.DATA_HUB['lm-cpt-runs-v3'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-runs-v3.json.gz',
-    'f612500af89da3e57ea62c01693c8216f105773b')
+d2l.DATA_HUB['lm-cpt-runs-v4'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-runs-v4.json.gz',
+    '1e4ecfa5188eefbd39421ba31bc811c3ff3b5056')
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
     'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
-d2l.DATA_HUB['lm-cpt-qwen-manifest-v5'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v5.json.gz',
-    '74b6e9a504e33a15d2513e1a1c0643028f215d6a')
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v6'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v6.json.gz',
     '0c9170e1af76089402a9c178106edc22cb542373')
@@ -105,14 +105,17 @@ d2l.DATA_HUB['lm-traces-val-v2'] = (
 The section's results. A regeneration run shows a result it has not
 computed yet as pending (with the T1 arms as the stand-in for the Qwen
 arms) instead of failing. The arms' results on the trace corpus are
-`lm-cpt-runs-v3` (recipe 2, uploaded 2026-11-30; it replaced
-`lm-cpt-runs-v2`, the arms trained on recipe 1, whose registration went)
+`lm-cpt-runs-v4` (recipe 2 on manifest-v6, uploaded 2026-12-10; it
+replaced `lm-cpt-runs-v3`, the arms trained on manifest-v5, and
+`lm-cpt-runs-v2`, trained on recipe 1, whose registrations went)
 and `lm-cpt-t1-v3` (their stored configurations name the
 data they trained on, so a result from another corpus is refused; a test
 checks that no artifact name points at a replaced key). The SmolLM3
 trajectory is
-`lm-smollm3-trajectory-v2` (bits per byte with no prefix token, the
-trace domain, calibration, GSM8K); `lm-smollm3-trajectory-v1` stays
+`lm-smollm3-trajectory-v3` (bits per byte with no prefix token, the
+trace domain, calibration, GSM8K and MATH-500 with sampled chat replies;
+it replaced the greedy `lm-smollm3-trajectory-v2`, whose registration
+went); `lm-smollm3-trajectory-v1` stays
 registered because version 2 copies its per-item cloze scores.
 
 ```{.python .input #continued-pretraining-lib-artifacts}

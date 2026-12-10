@@ -3042,16 +3042,18 @@ class PageCellsTest(unittest.TestCase):
                'lm-traces-val-v1', 'lm-cpt-t1-v2',
                'lm-pes2o-12m-v1', 'lm-pes2o-val-v1', 'lm-cpt-runs-v1',
                'lm-cpt-t1-v1', 'lm-smollm3-trajectory-v1',
-               'lm-cpt-runs-v2'}  # recipe 1's arms (replaced 2026-11-30)
+               'lm-cpt-runs-v2',  # recipe 1's arms (replaced 2026-11-30)
+               # run 4 (2026-12-10): the NuminaMath mix, its arms, greedy SmolLM3
+               'lm-cpt-qwen-manifest-v5', 'lm-cpt-runs-v3',
+               'lm-smollm3-trajectory-v2'}
         keys = {v[0] for v in d2l.PRETRAIN_ARTIFACTS.values()}
         self.assertFalse(old & keys)
         # run step (2026-11-29): the replaced keys are deregistered, except
         # SmolLM3's v1, whose cloze scores the v2 regeneration copies
         self.assertEqual(old & set(d2l.DATA_HUB),
                          {'lm-smollm3-trajectory-v1'})
-        # run 4: the results its runs write are registered after the runs
-        # (pending here); every other name is registered
-        pending = {'lm-cpt-runs-v4', 'lm-smollm3-trajectory-v3'}
+        # run 4: every name is registered
+        pending = set()
         for name in ('cpt-qwen-manifest', 'cpt-traces-12m', 'cpt-traces-val',
                      'cpt-fwedu-replay-12m', 'cpt-t1', 'cpt-runs',
                      'smollm3-trajectory'):

@@ -27043,21 +27043,18 @@ d2l.DATA_HUB['lm-fwedu-replay-12m-v1'] = (
 d2l.DATA_HUB['lm-smollm3-trajectory-v1'] = (
     d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v1.json.gz',
     '03aa35aca040cab3b127e3870b45c11b147b94b7')
-d2l.DATA_HUB['lm-smollm3-trajectory-v2'] = (
-    d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v2.json.gz',
-    '2ecc37e30d3637b3a145522d78f14b9336f2c83c')
+d2l.DATA_HUB['lm-smollm3-trajectory-v3'] = (
+    d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v3.json.gz',
+    'dd97b83a90b0e4214806d53b6d91dc7abaf991b8')
 d2l.DATA_HUB['lm-cpt-t1-v3'] = (
     d2l.LM_DATA_URL + 'lm-cpt-t1-v3.json.gz',
     'cecb4cabd2a96676d33323e8307a46fdbe145fee')
-d2l.DATA_HUB['lm-cpt-runs-v3'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-runs-v3.json.gz',
-    'f612500af89da3e57ea62c01693c8216f105773b')
+d2l.DATA_HUB['lm-cpt-runs-v4'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-runs-v4.json.gz',
+    '1e4ecfa5188eefbd39421ba31bc811c3ff3b5056')
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
     'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
-d2l.DATA_HUB['lm-cpt-qwen-manifest-v5'] = (
-    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v5.json.gz',
-    '74b6e9a504e33a15d2513e1a1c0643028f215d6a')
 d2l.DATA_HUB['lm-cpt-qwen-manifest-v6'] = (
     d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v6.json.gz',
     '0c9170e1af76089402a9c178106edc22cb542373')

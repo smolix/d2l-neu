@@ -4,7 +4,7 @@
 When we trained on four GPUs in :numref:`sec_multi_gpu_concise`, the cards
 exchanged their gradients at about 2.4 GB/s. The same cards sit in PCIe
 slots whose wires carry more than 30 GB/s in each direction, and a copy
-between pinned host memory and one card reaches about 23 GB/s
+between pinned host memory and one card reaches about 25 GB/s
 (:numref:`subsec_hw-interconnects`). One set of wires gave us three rates,
 with a factor of ten between the last two. At the time we explained the gap
 in two steps. The cards of our machine cannot address each other, so every
@@ -316,9 +316,9 @@ assert np.nanmax(mat['gbs']) < host  # every copy crosses two host links
 
 Peer access is refused, so every one of these copies was staged. A pair
 across the two bridges copies at 22 GB/s and a pair behind one bridge at
-19.5. Compare both with the 23 GB/s of a pinned copy between host memory and
+19.5. Compare both with the 25 GB/s of a pinned copy between host memory and
 a single card (:numref:`subsec_hw-interconnects`): a copy between two cards
-runs at about the rate of a copy to one. That is better than one might
+runs at 0.8 to 0.9 of the rate of a copy to one. That is better than one might
 fear. The bytes cross two links, and a copy that went all the way up before
 it started down would manage half the rate. The two legs must therefore
 overlap in time, with the driver passing the buffer along in pieces.
@@ -464,7 +464,7 @@ is refused, NCCL lets the cards meet in a buffer in host memory. On the left
 of the plot every curve rises in proportion to the message size, which is
 what a fixed time per message looks like. On the right every curve is flat,
 at 2 to 4 GB/s. The dashed line marks one pinned copy between host memory
-and a card, the rate of about 23 GB/s that we know from
+and a card, the rate of about 25 GB/s that we know from
 :numref:`subsec_hw-interconnects`, and the staged copies of the heat map
 ran just below it. On the same wires, between the same cards, a collective
 moves bytes six to ten times more slowly than a plain copy. This is the 2.4
@@ -1133,7 +1133,7 @@ this book:
 
 - **The link, by its specification:** PCIe Gen 4 with 16 lanes, 31.5 GB/s
   per direction.
-- **A pinned copy** between host memory and one card: about 23 GB/s.
+- **A pinned copy** between host memory and one card: about 25 GB/s.
 - **NCCL's all-reduce** of gradients between the cards: about 2.4 GB/s.
 - Where does the factor of ten between the last two go? And the next server
   is wired differently: which of its GPUs talk fast, and which collective
@@ -1311,7 +1311,7 @@ same load.
   refused.
 - **Left:** bandwidth rises with the size, a fixed time per message.
 - **Right:** every curve is flat at 2 to 4 GB/s.
-- **Dashed:** one pinned host copy, about 23 GB/s. The wire does not limit
+- **Dashed:** one pinned host copy, about 25 GB/s. The wire does not limit
   NCCL here.
 :::
 

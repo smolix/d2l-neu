@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:a35a401fe45d9bbc0f0a8bc6aebb4bdc5c46d4e70bb39d6e21d5980b0b4dd643",
+    "d2l_lib_fingerprint": "sha256:d646f091fa67b9e7e8ded5625aee9d4d5e0ece7fa8ca595ff2279e7c47b01a30",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -69,7 +69,7 @@
           "mime": "image/svg+xml",
           "asset": "server-paths/server-paths-gpu-matrix-1.svg",
           "bytes": 30775,
-          "sha256": "sha256:d1af7b2db7e75f14e4b4da1651c07743b9ed541aa8a608193a0ee9fd65273d9f"
+          "sha256": "sha256:fa9735ee9acb235f254f929d2b169087a7cb3ef610c243a504fdf7a7e52d4760"
         }
       ]
     },
@@ -96,8 +96,8 @@
           "type": "display_data",
           "mime": "image/svg+xml",
           "asset": "server-paths/server-paths-nccl-sweeps-1.svg",
-          "bytes": 67317,
-          "sha256": "sha256:a52229727d2ebd1fe33807cc15907984b1938dac5d3d6647c41b7084aea2fcc3"
+          "bytes": 67305,
+          "sha256": "sha256:312f6ea357fc3bb34fa444dc526731c7086da3be3d35fdf7d0083d8c546b2f60"
         }
       ]
     },

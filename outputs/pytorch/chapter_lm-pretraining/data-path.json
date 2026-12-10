@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:91097a5477c408951d7d1e8d7705da533bdea57df4239bf765f2c8127a06b3ae",
+    "d2l_lib_fingerprint": "sha256:2e3904f618aff59273966ad9b220480688b624d01e09b29e12651242b510f799",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -106,7 +106,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-window-cuts-1.svg",
           "bytes": 29390,
-          "sha256": "sha256:93de0451247bf79d87b74cbc6fe86de0261c7877699d7dd5beaf33eb8891afb2"
+          "sha256": "sha256:b6ced854b5fd39583faeab6c962caa43e92b2ffd94e47dba0af72e141715c4d9"
         }
       ]
     },
@@ -183,7 +183,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-throughput-1.svg",
           "bytes": 31278,
-          "sha256": "sha256:df9bf815a3136540f7afd87aadf4c65eddb16df827b4d8a36c7985aa067936b6"
+          "sha256": "sha256:f97cd0c4ad2c1dc602ecf8b4ae977f1b0c641d8f2c462517dd9d5fa003e8dc2c"
         }
       ]
     },
@@ -223,7 +223,7 @@
           "mime": "image/svg+xml",
           "asset": "data-path/data-path-leak-1.svg",
           "bytes": 25254,
-          "sha256": "sha256:aa8d688f02d4dbbea626d4705f565f9e9ea07c029beade1742156eb8efed38a7"
+          "sha256": "sha256:6ee03b895eb97803e0e16232a4c6a5081846aafe5ea87bc32791d00a619de1ae"
         }
       ]
     }

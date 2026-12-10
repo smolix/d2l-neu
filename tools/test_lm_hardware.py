@@ -2228,8 +2228,10 @@ class TestLiveConfigs(unittest.TestCase):
         a GPU would do so outside the lock protocol)."""
         raise AssertionError('live-check test reached the real GPU')
 
-    def run_page(self, meta, fn, *args, **kwargs):
-        """The live line(s) fn prints, as on the committed run's GPU."""
+    def run_page(self, meta, fn, *args, expect='largest difference 0%',
+                 **kwargs):
+        """The live line(s) fn prints, as on the committed run's GPU; the
+        line must end with expect."""
         gpu = meta['env']['gpu']
         out = io.StringIO()
         with mock.patch.object(torch.cuda, 'is_available', lambda: True), \
@@ -2244,7 +2246,7 @@ class TestLiveConfigs(unittest.TestCase):
             fn(*args, **kwargs)
         lines = [l for l in out.getvalue().splitlines() if 'live' in l]
         self.assertEqual(len(lines), 1, out.getvalue())
-        self.assertTrue(lines[0].endswith('largest difference 0%'), lines[0])
+        self.assertTrue(lines[0].endswith(expect), lines[0])
         return lines[0]
 
     def test_dram(self):
@@ -2368,6 +2370,13 @@ class TestLiveConfigs(unittest.TestCase):
         256 MiB point; d2h with its 256 MiB point."""
         r, meta = self.committed('box-storage', 'h2d')
         cfg, calls = meta['config'], []
+        if not r.attrs.get('evicted'):  # box-storage v3 and older (run 4)
+            with mock.patch.object(d2l, 'hw_h2d_bench', self.no_device):
+                self.run_page(meta, d2l.hw_h2d_sweep, sizes=cfg['sizes'],
+                              modes=cfg['modes'],
+                              directions=cfg['directions'],
+                              expect='cache eviction')
+            return
         plateau = d2l._h2d_plateau(r, 'h2d')[0]
         d2h = r.gbs.iloc[d2l._row(r, mode='pinned', direction='d2h',
                                   bytes=2**28)]
@@ -2385,9 +2394,10 @@ class TestLiveConfigs(unittest.TestCase):
         self.assertIn('2 points', line)
         self.assertAlmostEqual(plateau, d2l.fit_h2d(r)['beta'][
             ('pinned', 'h2d')] / 1e9, places=6)
-        # the committed sweep's own 256 MiB h2d point is below its plateau
+        # the committed sweep's own 256 MiB h2d point is near its plateau
         i = d2l._row(r, mode='pinned', direction='h2d', bytes=2**28)
-        self.assertLess(r.gbs.iloc[i], plateau)
+        self.assertLess(abs(r.gbs.iloc[i] / plateau - 1), 0.15)
+        self.assertLess(r.attrs['evict_check']['spread'], 0.02)
 
     def test_latency(self):
         r, meta = self.committed('box-microbench', 'latency')
@@ -2909,7 +2919,8 @@ class TestCommittedClaims(unittest.TestCase):
 
     def test_m1_m2_lines(self):
         """M1's plateau label names a range over copies (not an interval):
-        pinned h2d 23 GB/s, range 21-24, 73% of 31.5 (v3); M2: about 36 GB/s per
+        pinned h2d 25 GB/s, range 24-26, 79% of 31.5 (v4, host buffers out of
+        the CPU caches; v3 read 23, range 21-24); M2: about 36 GB/s per
         host bridge, four cards 98% of 2 x 36."""
         if not d2l.hw_registered('box-storage'):
             self.skipTest('box-storage is not registered yet')
@@ -2921,14 +2932,14 @@ class TestCommittedClaims(unittest.TestCase):
         d2l.plt.close('all')
         self.assertIn('the median of the copies of 256 MiB and more, and '
                       'their range', lines[0])
-        self.assertIn('beta 23 GB/s (range 21-24), 73% of 31.5', lines[1])
+        self.assertIn('beta 25 GB/s (range 24-26), 79% of 31.5', lines[1])
         lines, _ = lines_of(self, d2l._show_concurrent, agg)
         self.assertIn('per host bridge: about 36 GB/s h2d (two cards behind '
                       'it); all 4: 98% of 2 x 36', lines)
 
     def test_s1_fraction(self):
         """S1: P2P refused, GPU-to-GPU copies staged through host memory at
-        0.85-0.95 of the pinned host link (PHB pairs to NODE pairs, against
+        0.79-0.89 of the pinned host link (PHB pairs to NODE pairs, against
         the pinned h2d plateau; unrounded medians)."""
         if not (d2l.hw_registered('box-p2p')
                 and d2l.hw_registered('box-storage')):
@@ -2943,7 +2954,7 @@ class TestCommittedClaims(unittest.TestCase):
         by = d2l._by_relation(mat)
         frac = {c: by[c] / pinned for c in ('PHB', 'NODE')}
         self.assertEqual((round(frac['PHB'], 2), round(frac['NODE'], 2)),
-                         (0.85, 0.95))  # box-storage v3: 23.0 GB/s
+                         (0.79, 0.89))  # box-storage v4: 24.75 GB/s
 
     def test_s2_line(self):
         """S2: NODE pair 3.52 GB/s, PHB pair 2.42, intervals disjoint."""
@@ -3210,6 +3221,28 @@ class TestMemoryTiers(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'bound _no_such failed'):
             d2l._bound_call('_no_such', threads=1)
 
+    def test_evict_cpu_caches(self):
+        """Run 4: the eviction writes 2 x LLC with one thread pinned per
+        allowed CPU (each thread's mask set to its own CPU), leaves the
+        caller's thread count and CPU mask unchanged, and holds no scratch
+        afterwards; _llc_bytes counts each shared top-level cache once."""
+        llc = d2l._llc_bytes()
+        self.assertGreater(llc, 0)
+        cpus, pinned = d2l._allowed_cpus(), []
+        real = os.sched_setaffinity
+
+        def pin(pid, mask):
+            pinned.append(tuple(mask))
+            real(pid, mask)
+        threads, mask = torch.get_num_threads(), os.sched_getaffinity(0)
+        with mock.patch.object(d2l, '_llc_bytes', lambda: 2**20), \
+                mock.patch.object(os, 'sched_setaffinity', pin):
+            d2l._evict_cpu_caches()
+        self.assertEqual(sorted(pinned), [(c,) for c in cpus])
+        self.assertEqual(torch.get_num_threads(), threads)
+        self.assertEqual(os.sched_getaffinity(0), mask)
+        self.assertFalse(hasattr(d2l, '_EVICT_SCRATCH'))
+
     def test_h2d_plateau(self):
         """Run 3: the host link's live reference for h2d is the median of
         the pinned copies of 256 MiB and more (not the pageable or 2 MiB-page
@@ -3226,6 +3259,9 @@ class TestMemoryTiers(unittest.TestCase):
         r = pd.DataFrame(rows)
         r.attrs['spread'] = {'gbs': [0.0, 0.03, 0.0, 0.0, 0.2, 0.0, 0.0, 0.5,
                                      0.5]}
+        self.assertEqual(d2l._h2d_live(r, True),  # run 4: no 'evicted' attr
+                         'not comparable: run predates cache eviction')
+        r.attrs['evicted'] = True
         self.assertEqual(d2l._h2d_plateau(r, 'h2d'), (23.0, 0.03))
         self.assertEqual(d2l._h2d_plateau(r, 'd2h'), (20.4, 0.2))
         self.assertIsNone(d2l._h2d_plateau(r[r.bytes < 2**28], 'h2d'))

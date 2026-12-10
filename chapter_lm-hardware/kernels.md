@@ -785,6 +785,15 @@ at 8% and 14% of the library's kernel. And the prediction held: with 64-row
 tiles, which DRAM could feed at 61 TFLOP/s, the kernel runs at 146. The keys
 and values are coming from the L2.
 
+We asked at the start what keeps a fused kernel at 146 TFLOP/s on a card
+whose plain products reach 160. We can name two parts of the answer, and we
+have not measured them apart. The tiles on the diagonal compute scores that
+the mask then discards, and the useful count gives no credit for them; for
+128-row tiles at this length they are 3% of the arithmetic. The rest is the
+softmax. Between the two products of every pair of tiles the program takes
+maxima, exponentials and sums, and these run on ordinary arithmetic units
+while the tensor cores wait.
+
 The table also carries a warning. The slowest configurations run at less
 than half the speed of the fastest, and they are not exotic: a 64-row tile
 on 8 warps. So the sizes need to be understood, and the compiler gives us
@@ -905,8 +914,8 @@ only about 35% of that chip. The H100 has a unit that copies tiles from
 memory into shared memory on its own, the Tensor Memory Accelerator. The new
 kernel specializes its warps: some only issue such copies and the others
 only compute, so that loading and arithmetic overlap, and the softmax of one
-tile runs while the tensor cores multiply the next. A variant in an 8-bit
-format is added. The paper reports up to 75% of the peak rate of the H100.
+tile runs while the tensor cores multiply the next, which removes the wait
+that we met in our own kernel. A variant in an 8-bit format is added. The paper reports up to 75% of the peak rate of the H100.
 Neither the RTX 4090 nor the A100 has the copy unit, so this kernel stays
 prose here.
 

@@ -466,7 +466,7 @@ what a fixed time per message looks like. On the right every curve is flat,
 at 2 to 4 GB/s. The dashed line marks one pinned copy between host memory
 and a card, the rate of about 25 GB/s that we know from
 :numref:`subsec_hw-interconnects`, and the staged copies of the heat map
-ran just below it. On the same wires, between the same cards, a collective
+ran below it. On the same wires, between the same cards, a collective
 moves bytes six to ten times more slowly than a plain copy. This is the 2.4
 GB/s of :numref:`sec_multi_gpu_concise` again, now for every placement and
 operation, and the plot adds what one number could not say: the wire is not

@@ -816,8 +816,8 @@ Recall against the gap comes last, at 16K and inside the old window at 4K,
 with Wilson bands. The cell contains the definition of reach as a
 function. It prints the reach of each arm at seed 0, and each arm's far
 recall minus the recall of the unscaled base in the last octave of its own
-window, 2K to 4K back. The grey curve and the last three lines belong to
-Qwen3-0.6B-Base.
+window, 2K to 4K back. PI without training has no reach at all. The grey
+curve and the last four lines belong to Qwen3-0.6B-Base.
 
 ```{.python .input #long-context-recall-grid}
 %%tab pytorch

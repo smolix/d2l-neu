@@ -708,12 +708,12 @@ other scales.
 
 ### The Length Schedule
 
-We now train. An *arm* is one run of an experiment whose runs differ in a
-single setting. We have three, each starting from the final checkpoint of
-the reference run and each reading 100M tokens, about 3% of what the model
-had read before. Two arms train at 16K from the first step, one with PI
-and one with YaRN. The third is a progressive YaRN arm that reads its
-first 40M tokens at 8K with scale 2 and the rest at 16K with scale 4.
+We now train. There are three arms, runs that differ only in how the window
+is extended. Each starts from the final checkpoint of the reference run and
+reads 100M tokens, about 3% of what the model had read before. Two arms
+train at 16K from the first step, one with PI and one with YaRN. The third
+is a progressive YaRN arm that reads its first 40M tokens at 8K with scale
+2 and the rest at 16K with scale 4.
 
 The recipe follows from the situation. The model is trained already, so
 the learning rate is low: $10^{-4}$, a sixth of the peak of the reference

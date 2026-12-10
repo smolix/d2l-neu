@@ -934,8 +934,8 @@ $6n^2$ FLOPs of products, so the width of a layer is the arithmetic
 intensity of its casts, in FLOPs per byte. And $P/\beta_{\textrm{mem}}$ is
 the ridge point of :numref:`sec_perf_model`, about 164 FLOPs per byte for
 bf16 on the RTX 4090. With $r = 2$ and $\kappa = \eta = 1$ the crossover
-lies at $n^* \approx 330$: under ideal casts, fp8 would be worth its while
-for every layer wider than twice the ridge point. Real casts are less tidy.
+lies at $n^* \approx 330$: under ideal casts, fp8 would win for every
+layer wider than twice the ridge point. Real casts are less tidy.
 The two backward products need $\mathbf{X}$ and $\textrm{d}\mathbf{Y}$ in a
 second memory layout, and the two transposed copies read and write another
 $4Mn$ bytes, which moves the crossover to $n^* \approx 550\kappa$. As for
@@ -1044,8 +1044,8 @@ bounded in every arm. It is trained on 20 million tokens in the manner of
 the reference run: AdamW with fp32 master weights, a learning rate that
 warms up, stays constant and decays, and a compiled training step.
 
-An *arm* is one of a set of runs that differ in a single setting. There are
-five here.
+As in :numref:`sec_lm_reference_model`, an arm is one of a set of runs that
+differ in a single setting. There are five here.
 
 - `bf16` is the baseline, with four seeds. Nobody trains in fp32 any more,
   and a speedup against fp32 would be bf16's own.

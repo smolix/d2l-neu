@@ -51,9 +51,9 @@ Before we explain anything, let us ask the finished log for the worst moment
 of the run: the step whose gradient norm is largest in relation to the
 median of the hundred steps before it. Should that event be mild, less than
 three times the median, the cell turns to a second run that we meet near
-the end of the section, the same model trained for 500 steps at ten times
-the learning rate, and reports the step at which its loss lies furthest
-above that of the reference run.
+the end of the section: the same model, trained for 500 steps at ten times
+the learning rate. For that run it reports the step at which the loss lies
+furthest above that of the reference run.
 
 ```{.python .input #reference-model-opening}
 %%tab pytorch
@@ -1235,12 +1235,13 @@ that is the day to hold out items.
 One run gives one point: a model of one size, trained on one number of
 tokens, with one final loss. To say how the loss depends on size and on
 data we need more points, and branch points make them affordable. The
-*ladder* consists of three smaller models trained with the same recipe, of
-25, 54 and 88 million parameters. Each is trained on about 20 tokens per
-parameter, and two decays branched from its stable phase finish it at about
-10 and 5 tokens per parameter as well. The two early branch points of the
-reference run do the same for the reference model. This gives twelve
-finished points from four runs and eight short decays.
+*ladder* consists of three smaller models of 25, 54 and 88 million
+parameters, trained with the same recipe at half the batch. Each is trained
+on about 20 tokens per parameter, and two decays branched from its stable
+phase finish it at about 10 and 5 tokens per parameter as well. The two
+early branch points of the reference run do the same for the reference
+model. This gives twelve finished points from four runs and eight short
+decays.
 
 ```{.python .input #reference-model-ladder}
 %%tab pytorch
@@ -2157,9 +2158,9 @@ Four things are varied, as the tuple `ARMS` in the cell lists them:
 - the number of the 64 sequences that are replaced: all of them in a random
   batch, and 1, 8 or 64 in an n-gram batch.
 
-Six arms have a twin with gradient clipping at 1.0 from the saved state on.
-All other replays run without clipping, and all run at a constant rate of
-$10^{-3}$.
+Six arms are run a second time with gradient clipping at 1.0 from the saved
+state on. All other replays run without clipping, and all run at a constant
+rate of $10^{-3}$.
 
 Two limits should be stated before the results. Replays are not exact to
 the bit on this GPU. Two replays of one state with the same batches differ
@@ -2478,7 +2479,7 @@ memory for the squared gradient, clipping and clean data help.
 ::: {.cover}
 [Dive into Deep Learning · §21.2]{.kicker}
 
-The Reference Pretraining Run<br>**predicted log columns · MFU · seed spread · checkpoints and the ladder · attention-logit growth · QK-norm and QK-clip · bad batches**
+A run read from its log, one predicted column at a time<br>**predicted log columns · MFU · seed spread · checkpoints and the ladder · attention-logit growth · QK-norm and QK-clip · bad batches**
 :::
 :::
 

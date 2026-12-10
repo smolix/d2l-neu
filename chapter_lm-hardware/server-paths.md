@@ -728,24 +728,38 @@ print(f'NCCL all-to-all / all-reduce busbw at {S / 2**20:.0f} MiB: '
 Both patterns take longer than either graph allows: 24 ms for the
 all-to-all, where the tree predicts 10 and the star 14, and 39 ms for the
 ring, against 18 and 29. The star was the pessimistic graph, and the box is
-slower still. A bridge that passed 28 GB/s in each direction, independently
-of everything else, cannot explain these times. Look at the totals in the
-last column instead. The twelve flows of the all-to-all move 33 GB/s in all
-and the four flows of the ring 42, and the concurrent pairs earlier moved
-25, 28 and 35. Whatever the pattern, the box moves a few tens of gigabytes
-per second of staged copies in total. That is what a budget shared by all
-staged copies would look like. The data do not say where the budget sits:
-in host memory, in the driver's staging code, or in the bridges themselves,
-whose two directions need not be independent. We have not measured which.
+slower still. A bridge that passes 28 GB/s in each direction, independently
+of the other direction, cannot explain these times.
 
-On such a machine a pattern costs roughly its total bytes divided by one
-shared rate, and the ring, which moves $6S$ in all where the all-to-all
-moves $3S$, is the slower of the two. The all-to-all on the box is limited
-by everything at once, which is another way of saying that the box has no
-bisection to speak of. It cannot test :eqref:`eq_lm_hw_bisection`. The
-counting behind the equation is exact, as the previous cell showed. A
-measurement of it needs fast links below a slower uplink, and we come to
-such a machine at the end of the section.
+Look at the totals in the last column instead. The twelve flows of the
+all-to-all move 33 GB/s in all and the four flows of the ring 42, and the
+concurrent pairs earlier moved 25, 28 and 35. Whatever the pattern, the box
+moves a few tens of gigabytes per second of staged copies in total, which
+is what a budget shared by all of them would look like.
+
+One observation narrows the search for that budget. Every staged byte
+climbs through one bridge and descends through one, so in a symmetric
+pattern each bridge passes the total rate, both directions counted: 33 and
+42 GB/s here, 35 for the two pairs that each stayed behind their own
+bridge, and 39 for a single copy behind one bridge, which uses its bridge
+twice at 19.5. A host bridge with one capacity of 35 to 40 GB/s for its two
+directions together would produce all four numbers to within a tenth, and
+the slowness of the pair behind one bridge with them. This is the simplest
+account we have, and we have not tested it against the others, host memory
+and the driver's staging code. (For copies between host memory and several
+cards, :numref:`sec_lm_memory_tiers` finds a host bridge to be the limit,
+and not host memory.)
+
+Whatever the budget turns out to be, every flow draws on it, wherever the
+flow starts and ends. A pattern then costs roughly its total bytes divided
+by one shared rate, and the ring, which moves $6S$ in all where the
+all-to-all moves $3S$, is the slower of the two. On the box the all-to-all
+is limited by everything at once, since there is no cut that some flows
+cross and others avoid. A machine like that has no bisection to speak of,
+and it cannot test :eqref:`eq_lm_hw_bisection`. The counting behind the
+equation is exact, as the previous cell showed. A measurement of it needs
+fast links below a slower uplink, and we come to such a machine at the end
+of the section.
 
 The derivation also says which kind of training needs which kind of
 machine. Data parallelism runs one all-reduce of the gradients per step. A
@@ -872,9 +886,9 @@ the default path is the SM-driven copy through shared memory and not the
 link. Between two groups of GPUs a ring all-reduce puts $2(k-1)S/k$ bytes
 on the uplink and an all-to-all $kS/4$, which is why expert parallelism
 needs a switch with full bisection bandwidth while data parallelism
-tolerates a tree. The box has one staging path that all copies share and
-cannot test this count; the measurements on an NVLink server are
-predictions that two runs will settle.
+tolerates a tree. The box cannot test this count, because all of its staged
+copies draw on one budget of a few tens of GB/s whatever the pattern; the
+measurements on an NVLink server are predictions that two runs will settle.
 
 ## Exercises
 
@@ -947,15 +961,21 @@ predictions that two runs will settle.
        before you measure.
    :exlabel:`ex_lm_hw_paths-pinning`
 
-1. [code] **One process or several.** `hw_staged_patterns` issues all flows
-   of a pattern from one Python process, with one thread and one stream per
-   flow.
-    1. Time the all-to-all pattern of staged copies on your GPUs in that
-       way, and again with one process per source GPU, started together.
-       Does the total rate change?
-    1. We could not say where the budget that all staged copies share is
-       located. What would each of the two outcomes tell you about it?
-   :exlabel:`ex_lm_hw_paths-processes`
+1. [code] **Where the budget sits.** The text offers three places for the
+   budget that all staged copies share: a host bridge whose two directions
+   share one capacity, host memory, and the driver's staging code.
+    1. Two GPUs behind one host bridge copy to each other at the same time,
+       0 to 1 and 1 to 0. Use the numbers of this section to predict the
+       total rate if a bridge has one capacity for both directions
+       together, and if its two directions are independent. If you have
+       such a machine without peer access, measure.
+    1. `hw_staged_patterns` issues all flows of a pattern from one Python
+       process, with one thread and one stream per flow. Time the
+       all-to-all pattern in that way and again with one process per source
+       GPU, started together. Does the total rate change?
+    1. What would each outcome of the two experiments tell you about the
+       three candidates?
+   :exlabel:`ex_lm_hw_paths-budget`
 
 1. **Before blaming the wire.** A colleague reports that an all-reduce
    between two data-center GPUs joined by an NVLink bridge runs at 3 GB/s of
@@ -1264,8 +1284,8 @@ the times that a tree and a star through host memory predict:
 ::: {.d2l-note}
 NCCL's ratio of 0.94 cannot choose: the three graphs predict 0.96, 1.00 and
 1.00. The copies are slower than either graph allows and total a few tens
-of GB/s whatever the pattern: one budget that all staged copies share.
-Where it sits was not measured.
+of GB/s whatever the pattern: one budget that all staged copies share,
+perhaps a bridge's capacity for both directions together. Not tested.
 :::
 :::
 
@@ -1340,5 +1360,5 @@ $2(k-1)S/k = 1.9S$.
 | What if peer access is refused? | copies are staged through host memory | 19.5 to 22 GB/s; 18 to 19 µs |
 | What limits NCCL on the box? | the SM-driven copy through shared memory | 2 to 4 GB/s; 5 times more with copy engines |
 | Which collective needs a switch? | the all-to-all: $kS/4$ on an uplink | ring: below $2S$ |
-| Can the box test this? | no: one budget shared by all staged copies | 24 and 39 ms against 10 to 29 predicted |
+| Can the box test this? | no: all staged copies draw on one budget | 24 and 39 ms against 10 to 29 predicted |
 :::

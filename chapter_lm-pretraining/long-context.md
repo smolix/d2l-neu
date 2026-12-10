@@ -850,7 +850,9 @@ every length, with one reservation: the books of PG-19 are public and are
 probably among its training data, which flatters its loss. Its needle
 recall is not affected, since the needles are random.
 
-Recall against the gap comes last, and we bring one question to it. The
+### Retrieval before and after Training
+
+We turn to recall against the gap, and we bring one question to it. The
 unscaled model lost its recall in the last octave of its window, 2K to 4K
 back. Has the extension removed that collapse, or only moved it to the
 last octave of the new window? The left panel shows the arms at 16K and
@@ -951,8 +953,10 @@ Until then the result stands as measured: under this recipe, training at
 by gap before training and after it, because no loss in the table would
 have shown what was lost.
 
+### The Gain on Repeated Words
+
 The third measurement is the long-context gain, per octave of the gap
-between a rare token and its previous occurrence.
+between a rare word and its previous occurrence.
 
 ```{.python .input #long-context-gain}
 %%tab pytorch

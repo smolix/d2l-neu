@@ -52,13 +52,15 @@ import pandas as pd
 :label:`subsec_lm_hw_power`
 
 What does a chip spend its watts on? One part is drawn whether or not
-anything is computed: transistors leak, memory holds its contents, fans
-turn, and the voltage regulators lose a share of whatever passes through
-them. This is the *static* power $P_s$. The other part is *dynamic*. Every
-time a gate switches, a charge proportional to the supply voltage $V$ moves
-through that voltage, which takes an energy proportional to $V^2$, and gates
-switch at the rate of the clock $f$. Dynamic power is therefore proportional
-to $V^2 f$.
+anything is computed: transistors leak, memory holds its contents and fans
+turn. This is the *static* power $P_s$. We shall treat it as a constant,
+which is a simplification, since leakage itself falls with the voltage. The
+other part is *dynamic*. Every time a gate switches, a charge proportional
+to the supply voltage $V$ moves through that voltage, which takes an energy
+proportional to $V^2$, and gates switch at the rate of the clock $f$.
+Dynamic power is therefore proportional to $V^2 f$. (The voltage regulators
+of a board lose a share of whatever passes through them, which adds to both
+parts.)
 
 Voltage and clock are not independent. A circuit switches faster at a higher
 voltage, and to a first approximation the highest clock that it sustains is
@@ -72,20 +74,22 @@ P(f) \;=\; P_s + k f^3
 $$
 :eqlabel:`eq_lm_hw_power_model`
 
-with a constant $k$ in watts per GHz cubed. (In this section $P$ is a power
-in watts, as the outputs print it. The peak FLOP rate, which the rest of the
-chapter calls $P$, is written $P_\textrm{peak}$ here.) The cube is the
-reason why the last few hundred megahertz of a chip cost so many watts.
+with a constant $k$ in watts per GHz cubed. The cube is the reason why the
+last few hundred megahertz of a chip cost so many watts. A word on the
+letter: in this section $P$ is a power in watts, as physics and our outputs
+write it, and the peak FLOP rate, which the rest of the chapter calls $P$,
+is written $P_\textrm{peak}$.
 <!-- Figure slot: fig_lm_hw_power_model: static plus cubic dynamic power against the clock, the power limit as a horizontal line, and the work per joule with its maximum at f* -->
 
 A datasheet does not state what a chip draws. It states a *thermal design
 power* (TDP), the heat that the cooling must be able to carry away, and the
 board enforces a limit with a power limiter that lowers clock and voltage
-when a load would exceed it. On the cards of the box, as this chapter calls
-the four RTX 4090 cards in one PCIe server on which this book is built
-(:numref:`fig_pcie_topology`), the limit is a setting: 450 W by default,
-movable between 150 and 510 W (:numref:`subsec_lm_hw_measure`). What a card
-draws under a given load is a question for a measurement.
+when a load would exceed it. Our measurements run on the box, as this
+chapter calls the PCIe server with four RTX 4090 cards on which this book is
+built (:numref:`fig_pcie_topology`). On its cards the limit is a setting:
+450 W by default, movable between 150 and 510 W
+(:numref:`subsec_lm_hw_measure`). What a card draws under a given load is a
+question for a measurement.
 
 The card reports its own power through NVML, the library behind
 `nvidia-smi`. On this generation of cards the reading `power.draw` is an
@@ -182,8 +186,7 @@ several clocks. `dvfs_fit` takes such a sweep. The model is linear in its
 two unknowns $P_s$ and $k$, with regressors 1 and $f^3$, so the fit is
 ordinary least squares. The function also returns what the fit will be
 judged against: the clock with the least measured energy per FLOP and the
-clock, if any, at which the measured power curve steepens. Two of its
-precautions concern the instrument, and we come to them with the data.
+clock, if any, at which the measured power curve steepens.
 
 ```{.python .input #energy-cost-dvfs-fit-def}
 %%tab pytorch
@@ -228,11 +231,11 @@ Holding a clock fixed means locking it: `nvidia-smi -lgc f,f` sets the
 lowest and the highest clock that the card may choose to the same value. The
 command needs administrator rights, and a locked clock stays locked until
 somebody resets it, so no cell of this book locks one. The cell below reads
-a recorded sweep of one card of the box: nine locks from 600 to 3,000 MHz in
-steps of 300 MHz, each with a 10-second window of the matrix product and of
-two workloads that we meet in a moment, repeated in three processes. Expect
-a single minimum of the energy per FLOP, as derived, and look for how far
-below the card's usual clock it lies.
+a recorded sweep of one card of the box. It has nine locks from 600 to 3,000
+MHz in steps of 300 MHz, and at each lock a 10-second window of the matrix
+product, repeated in three processes. Expect a single minimum of the energy
+per FLOP, as derived, and look for how far below the card's usual clock it
+lies.
 
 ```{.python .input #energy-cost-dvfs}
 %%tab pytorch
@@ -249,9 +252,10 @@ $f^* = 1.73$ GHz, where the model draws 252 W. The measurement disagrees.
 The least energy per FLOP is at the 2.10 GHz lock, more than one step of the
 sweep above $f^*$. The model misses, and the plot shows how. Up to 2.1 GHz
 the measured power (circles) rises along a straight line. Above that clock
-it rises 1.8 times as steeply. The cubic, which has to pass through both
-parts, lies above the lowest point and below those in the middle, and it
-puts its optimum (the dotted line) where the data are still straight.
+it rises 1.8 times as steeply, and we call this bend the *knee* of the power
+curve. The cubic, which has to pass through both parts, lies above the
+lowest point and below those in the middle, and it puts its optimum (the
+dotted line) where the data are still straight.
 
 The cubic law rests on a bold assumption: that the voltage follows the clock
 all the way down. No circuit permits that. Below some voltage a circuit
@@ -266,6 +270,15 @@ the two regimes. Our power curve has this shape, and its least energy is at
 its knee, as the third line of the output says. We did not measure the
 voltage, however. The voltage floor is a reading that is consistent with the
 power curve, and no more than that.
+
+The same shape accounts for a number that should have made us uneasy. The
+fit puts the static power at 168 W, and the idle card drew 64 W. This 168 W
+is the value of the cubic at a clock of zero, where nothing was measured. A
+cubic is nearly flat at low clocks, so it arrives there at about the power
+of the lowest locks, whereas a straight line through the lower points keeps
+falling and ends far below. The $P_s$ of the fit is a parameter of the
+loaded card: it holds whatever the card draws under the product that does
+not grow as the cube of the clock. It is no measurement of a card at rest.
 
 Two lines of the output concern the instrument. The locks at 2.70 and 3.00
 GHz both ran at 2.56 GHz, because the product reaches the power limit before
@@ -284,24 +297,29 @@ exact clock matters little. What matters is to know on which side of the
 knee a load runs.
 
 The last line of the output says that this sweep has not been run on a
-data-center card ("C-T2" is our name for the planned measurements on one
-A100 PCIe card with 40 GB). We can state what we expect of it. If the
-reading above is right, the least energy per FLOP of the A100 will again lie
-where its power curve bends, wherever a cubic fit puts $f^*$. If its power
-curve shows no knee within the sweep, the cubic should find the minimum to
-within one step of 300 MHz. One sweep on that card decides between the two.
-Until it has been run, nothing in this section is a statement about an A100.
+data-center card (C-T2 is the code of that planned run, on one A100 PCIe
+card with 40 GB). Our reading of the curve says what to look for there, and
+it can fail. If a voltage floor lies within the sweep of the A100, its power
+curve will bend as ours did, and its least energy per FLOP will lie at the
+bend, wherever a cubic fit puts $f^*$. If its voltage follows the clock
+throughout, the curve will show no knee, and $f^*$ will lie within one step
+of the measured minimum. A knee with the minimum elsewhere would refute the
+reading, and so would a smooth curve whose minimum the cubic misses by more
+than a step. The sweep on that card has eight locks from 360 to 1,410 MHz,
+150 MHz apart. Until it has been run, nothing in this section is a statement
+about an A100.
 <!-- campaign: lm-hw-a100-clocksweep-v1 -->
 
 The sweep itself is a short function, and we show it because the order of
 its steps is the method: lock, measure, and restore the default clocks in a
 `finally` clause, whatever happened in between. A clock left locked by a
 script that crashed is a poor present for the next user of the machine. The
-helper `hw_smi_card` wraps `nvidia-smi` for one card and adds a second
-guard: if another user's process appears on the card while its clock is
-locked, the clock is reset at once and the window is measured again later.
-Where the driver refuses the lock, the function raises a `PermissionError`
-and changes nothing.
+helper `hw_smi_card` wraps `nvidia-smi` for one card and checks, before it
+locks, that no other user's process runs there. The helpers behind
+`_sweep_rows`, which take the windows, keep watching: if such a process
+appears while the clock is locked, the clock is reset at once and the window
+is measured again later. Where the driver refuses the lock, the function
+raises a `PermissionError` and changes nothing.
 
 ```{.python .input #energy-cost-clock-sweep-def}
 %%tab pytorch
@@ -328,13 +346,25 @@ def hw_clock_sweep(clocks, workloads, device=0):  #@save
 There are two ways to make a card draw less. A *clock lock* fixes the clock,
 as in the sweep. A *power cap* lowers the power limit, with
 `nvidia-smi -pl`, and leaves the choice of clock to the limiter. Do the two
-cost the same? The sweep ran two more workloads to find out: a training step
-of 8,192 tokens on the reference model of :numref:`sec_lm_reference_model`,
-of which more below, and a decode step of Qwen3-0.6B for a single user. The
-first table lists the locks from the top down. For each workload it gives
-the time of a step and its ratio "x" to the time at the default clocks,
-together with a noise level. A ratio that differs from one by less than the
-noise means nothing.
+cost the same? The sweep ran two more workloads to find out. One is a
+training step of 8,192 tokens on the reference model of
+:numref:`sec_lm_reference_model`, a decoder with 138 million parameters. The
+other is the decode step of Qwen3-0.6B for a single user that we met in the
+first table.
+
+What should a lock do to them? The derivation said that a step that memory
+bandwidth alone bounds would not notice the clock, and the decode step is
+our candidate. It is not a pure read of weights, however. Reading the 1.2 GB
+of weights of Qwen3-0.6B takes about 1.3 ms at the copy rate of this card,
+about 920 GB/s (:numref:`sec_lm_workload_hardware`), and the steps of so
+small a model consist largely of many small kernels besides. We should
+therefore not expect the decode step to ignore the clock. At most it may
+mind the clock less than training does.
+
+The first table lists the locks from the top down. For each workload it
+gives the time of a step and its ratio "x" to the time at the default
+clocks, together with a noise level. A ratio that differs from one by less
+than the noise means nothing.
 
 ```{.python .input #energy-cost-clock-effect}
 %%tab pytorch
@@ -344,34 +374,30 @@ effect = d2l.clock_effect(sweep, caps=False)  # against the default clocks
 Every lowered lock slows both workloads, and by nearly the same factor: 1.02
 and 1.03 at 2,700 MHz, 1.17 and 1.19 at 2,100 MHz, 2.1 and 2.0 at 900 MHz.
 (The last row of the table, the 600 MHz lock, is the one that the card
-misreported. It ran at about 740 MHz.) Two things are to be read from the
-table.
+misreported. It ran at about 740 MHz.)
 
-First, neither step follows the clock all the way. At 900 MHz, a third of
-the clock that either load runs at by default, both take about twice as long
-and not three times as long. A good part of each step waits for something
-other than the SMs.
+Neither step follows the clock all the way. At 900 MHz, a third of the clock
+that either load runs at by default, both take about twice as long and not
+three times as long. A good part of each step waits for something other than
+the SMs.
 
-Second, and against what the derivation may have led us to expect, the
-decode step is no more indifferent to the clock than the training step. The
-derivation spoke of a step that memory bandwidth alone bounds, and this step
-is not one. It takes 3.4 ms, of which reading its 1.2 GB of weights accounts
-for about 1.3 ms at the copy rate of this card, about 920 GB/s
-(:numref:`sec_lm_workload_hardware`). The remainder belongs to the many
-small kernels of which the steps of so small a model largely consist. The
-sweep therefore contains no workload that is purely bandwidth-bound, and the
-statement that such a step does not notice the clock remains untested here.
-Qwen3-8B at batch one would be a fairer test, since reading its weights is
-most of its step. We expect a lock to slow it much less than it slows
-training, and an exercise invites readers who may lock clocks to check.
+The decode step, for its part, slows as much as the training step, and not
+less. It takes 3.4 ms at the default clocks, so the read of its weights is
+less than two fifths of it, and that share does not set it apart: the two
+steps evidently contain about the same share of work that follows the
+clock. The sweep thus has no step that memory bandwidth alone bounds, and
+that half of the derivation is not tested by it. Qwen3-8B at batch one would
+be a fair test, since reading its weights is most of its step. We expect a
+moderate lock to slow it much less than it slows training, down to the clock
+below which the SMs can no longer keep the memory busy, and an exercise
+invites readers who may lock clocks to check.
 
 The second table repeats the comparison under power caps, with the clocks
 left to the card. If a cap is only a limit, a load that draws less than the
-cap should not notice it. The ratios of this table are taken against its own
-first row, the default limit of 450 W, measured in the same session. The
-line under the table gives the reason: between two sessions of the sweep the
-same setting differed by 0.3 to 0.4%, which is more than the noise of the
-decode step. Compare settings that were measured together.
+cap should not notice it. The ratios are taken against the table's own first
+row, the default limit of 450 W as measured together with the caps, because
+between two sessions of the sweep the step time of one setting drifted by a
+few tenths of a percent, which is more than the noise of the decode step.
 
 ```{.python .input #energy-cost-cap-effect}
 %%tab pytorch
@@ -386,25 +412,40 @@ W, and a limit above the draw has nothing to limit. At 150 W it slows by 6%.
 The training step, which draws 357 W without a cap, is untouched at 375 W,
 takes 4% longer at 300 W and 21% longer at 225 W, and twice as long at 150
 W. A cap is a limit and a lock is a setting. A cap slows only the workloads
-that reach it, while a lock slows everything that runs on the card. Whoever
-sets one lock for a machine that trains at night and serves by day has made
-the usual mistake.
+that reach it, while a lock slowed both of ours. Consider a machine that
+trains at night and serves by day. A lock at 2,100 MHz and a cap of 225 W
+cost its training step about the same, a sixth to a fifth more time. The
+lock makes the decode step of the day a fifth longer as well, and the cap
+leaves it as it was.
 
 The table also contains the energy of a training step, if we multiply the
 power by the time. At the default limit a step draws 357 W for 160 ms, which
-is 57 J. At 225 W it draws 223 W for 194 ms, 43 J: a quarter less energy for
-a fifth more time. The limiter holds the card near 1.9 GHz there, close to
-the knee that the matrix product found. At 150 W a step takes 48 J, more
-than at 225 W, since the clock has fallen far below the knee and the static
-power is drawn for twice as long. The energy of a real training step has its
-minimum in the middle, as that of the matrix product did. Zeus
-:cite:`You.Chung.Chowdhury.2022` measures this trade of energy against time
-for whole training jobs and tunes the power limit automatically.
+is 57 J. At 300 W it takes 49 J, a seventh less, for 4% more time. At 225 W
+it draws 223 W for 194 ms, 43 J: a quarter less energy for a fifth more
+time. The limiter holds the card near 1.9 GHz there, close to the knee that
+the matrix product found. At 150 W a step takes 48 J, more than at 225 W,
+since the clock has fallen far below the knee and the static power is drawn
+for twice as long. The energy of a real training step has its minimum in the
+middle, as that of the matrix product did. Zeus
+:cite:`You.Chung.Chowdhury.2023` measures this trade of energy against time
+for whole training jobs and tunes the power limit, together with the batch
+size, automatically.
 
-So what should one do? If energy or a power budget is the constraint, cap
-the card and leave its clock alone. For a card that serves small batches a
-cap at half the default limit costs nothing that we can measure, and for one
-that trains, the first 150 W below the default cost 4% of the speed.
+So what should one do? If the constraint is a power budget, cap the card. A
+cap touches only the loads that reach it: our card kept its speed for a
+single user down to half the default limit, and its training step gave up 4%
+of its speed for the first 150 W. A serving card is not always so light a
+load, though. Prefill is compute-bound and a large batch draws more than a
+single user does, so both may meet a cap that one user never feels.
+
+For energy the answer is less tidy. A cap saves energy on the loads that
+reach it and on no others, since a load that draws less than the cap keeps
+its full draw. A lock lowers the draw of every load, the light ones
+included, and whether it lowers their energy depends on whether the draw
+falls faster than the step slows. For the training step it does, as the
+table of locks shows once power and time are multiplied. For the decode step
+the table cannot say, since it does not print the power of that step, and we
+leave the question to the reader who may lock clocks.
 
 ## Energy per Token
 :label:`subsec_lm_hw_energy_token`
@@ -458,18 +499,22 @@ $$
 The sequences of a batch share one read of the weights, and the first term
 falls as $1/b$. Each sequence reads its own cache, and the second term is a
 floor that no batch lowers. The two are equal at
-$b = W / (L k_\textrm{KV})$. For Qwen3-0.6B, with 1.19 GB of weights and
-114,688 bytes of cache per token, this knee lies near 20 sequences at 512
-tokens of context and near 5 at 2,048.
+$b = W / (L k_\textrm{KV})$, which we call the *crossover batch*. (The
+output prints it as a knee. We keep that word for the bend of the power
+curve.) For Qwen3-0.6B, with 1.19 GB of weights and 114,688 bytes of cache
+per token, the crossover batch lies near 20 sequences at 512 tokens of
+context and near 5 at 2,048.
 
 The cell measures the curve. It runs Qwen3-0.6B with random weights, which
 take a GPU as long as trained ones (:numref:`sec_lm_workload_hardware`), at
 batches from 1 to 128 and at both contexts. Each point is a five-second
 window of steps replayed from a CUDA graph, so that no Python runs between
 the kernels. One point is missing: 128 sequences of 2,048 tokens would need
-30 GB of cache on a card with 24 GB. On the logarithmic axes of the plot,
-expect a slope near $-1$ to the left of each knee and a flatter curve to its
-right, and expect the power to change far less than the rate.
+30 GB of cache on a card with 24 GB. What should the curve look like on the
+logarithmic axes of the plot? The formula is a sum, so its slope lies
+between $-1$ and 0 everywhere: expect it steep to the left of each crossover
+batch and shallow to its right. Expect also that the power changes far less
+than the rate.
 
 ```{.python .input #energy-cost-decode-energy}
 %%tab pytorch
@@ -494,31 +539,30 @@ At 512 tokens of context a token takes 0.67 J for a single user and 0.036 J
 in a batch of 64, a nineteenth. The token rate rose 27-fold while the power
 rose from 190 to 270 W, a factor of 1.4. Of all results in this section this
 one matters most, and it has nothing to do with the choice of chip. The same
-card, the same model and the same clock differ by more than an order of
+card, the same model and the same settings differ by more than an order of
 magnitude in joules per token, depending only on how many users share a
 step. For a sense of scale, a million tokens at batch one take 0.67 MJ,
 enough to bring two litres of water from 20 °C to the boil. In a batch of 64
 the same million tokens warm the water by four degrees.
 
-The slopes follow the formula more closely than one might expect. To the
-left of the knee the energy falls with an exponent of $-0.84$ at 512 tokens
-and $-0.82$ at 2,048, and to the right with $-0.32$ and $-0.22$. Neither is
-$-1$ or 0, and neither should be: :eqref:`eq_lm_hw_decode_energy` is a sum,
-and near the knee both of its terms count. Averaged over the batches on
-either side of the knee, the formula itself gives exponents of $-0.7$ to
-$-0.8$ and of about $-0.2$. In the plot the dotted lines mark the two knees
-and the dashed curves the power. The longer context flattens earlier and at
-a higher level, since each of its sequences reads four times the cache.
+The slopes are close to those of the formula. Averaged over the measured
+batches on either side of a crossover batch, :eqref:`eq_lm_hw_decode_energy`
+gives exponents of $-0.7$ to $-0.8$ to the left and of about $-0.2$ to the
+right. We measure $-0.84$ at 512 tokens and $-0.82$ at 2,048 to the left,
+and $-0.32$ and $-0.22$ to the right. In the plot the dotted lines mark the
+two crossover batches and the dashed curves the power. The longer context
+flattens earlier and at a higher level, since each of its sequences reads
+four times the cache.
 
 The level is another matter. At batch one the formula accounts for about two
 fifths of the measured 0.67 J, because the step of this small model is more
-than a read of its weights, as the lock table showed. A fixed cost per step,
-whatever its origin, is shared among the batch as the weights are, and so
-the shape survives. Note also what did not happen. The curve does not
+than a read of its weights, as we saw under the locks. A fixed cost per
+step, whatever its origin, is shared among the batch as the weights are, and
+so the shape survives. Note also what did not happen. The curve does not
 flatten because the arithmetic units fill up. For this small model that
 could occur only below about 60 tokens of context (the critical context of
-:numref:`sec_lm_workload_hardware`), so at our contexts its decode is bound
-by bytes at every batch.
+:numref:`sec_lm_workload_hardware`), so at our contexts its decode never
+becomes bound by arithmetic, at any batch.
 
 ### Energy of a Training Token
 
@@ -539,15 +583,15 @@ $$
 For a given model and chip, the mean power and the MFU are all that a job
 can change.
 
-The cell trains the reference model of :numref:`sec_lm_reference_model`, a
-decoder with 138 million parameters, here with random weights, on one card.
-Its sequences have 4,096 tokens and come in micro-batches of two. The step
-keeps master weights in fp32, computes in bf16, uses a fused AdamW, and runs
-eagerly. One step has 8,192 tokens, or 32,768 accumulated over four
-micro-batches. The MFU in the table counts causal attention at half and
-refers to the datasheet peak of 165 TFLOP/s. The previous chapter prints its
-MFU with the full attention term, so the two must not be compared without
-conversion.
+Does a real training step reach the power limit, as the matrix product did,
+and does the size of a step change the energy of a token? The cell trains
+the reference model, with random weights, on one card. It computes in bf16
+and runs its step eagerly, on micro-batches of two sequences of 4,096
+tokens: once with a single micro-batch per step, which is 8,192 tokens, and
+once with four, which is 32,768. The MFU in the table counts causal
+attention at half and refers to the datasheet peak of 165 TFLOP/s. The
+previous chapter prints its MFU with the full attention term, so the two
+must not be compared without conversion.
 
 ```{.python .input #energy-cost-train-energy}
 %%tab pytorch
@@ -557,14 +601,14 @@ assert np.allclose(tr.j_per_token_counter, tr.power_w / tr.tokens_per_s,
                    rtol=0.05)  # E3: the counter's J/token is W / (tokens/s)
 ```
 
-The card trains about 51,000 tokens per second at about 365 W, which is 7 mJ
-per token, however the step is accumulated, at an MFU of 0.36. A million
-training tokens of this model take 7 kJ, about two watt-hours. The draw is
-well below the limit of 450 W. A real training step is not one large matrix
-product, and this one never meets the limiter, which is why a cap of 375 W
-changed nothing in the table of caps. The energy counter agrees with the
-trace to within 0.1%, so the one-second averaging of the reading does no
-harm over a steady window.
+The answer to both questions is no. The card trains about 51,000 tokens per
+second at about 365 W, which is 7 mJ per token, however the step is
+accumulated, at an MFU of 0.36. A million training tokens of this model take
+7 kJ, about two watt-hours. The draw is well below the limit of 450 W. A
+real training step is not one large matrix product, and this one never meets
+the limiter, which is why a cap of 375 W changed nothing in the table of
+caps. The energy counter agrees with the trace to within 0.1%, so the
+one-second averaging of the reading does no harm over a steady window.
 
 It is instructive to convert these numbers into joules per FLOP. At 365 W
 and 0.36 of 165 TFLOP/s, the whole board, memory and fans included, spends
@@ -583,7 +627,7 @@ power conversion take their share, and the ratio of the total power of a
 facility to the power of its computing equipment is called its *power usage
 effectiveness* (PUE) :cite:`Barroso.Holzle.Ranganathan.2019`. Our price
 table below assumes 1.54, the average of an industry survey, so an energy
-bill is the energy of the chips times about one and a half.
+bill is the energy of the computing equipment times about one and a half.
 
 A second effect exists only at scale. Synchronous training makes every chip
 of a job do the same thing at the same time. All compute, then all wait for
@@ -592,26 +636,28 @@ checkpoint. A waiting chip draws far less than a computing one: our card
 moved between 64 and 448 W. When tens of thousands of chips move together,
 the draw of a whole site swings in the rhythm of the training step. The
 report on Llama 3 names this among the operational difficulties of its
-training :cite:`Grattafiori.Dubey.Jauhri.ea.2024`, and a utility likes it
-even less when the rhythm meets a critical frequency of its equipment
+training :cite:`Grattafiori.Dubey.Jauhri.ea.2024`. A utility likes it even
+less, because the rhythm can fall on a frequency to which the equipment of
+the grid is sensitive, and damage it
 :cite:`Choukse.Warrier.Heath.ea.2025`. Each remedy gives something up.
 Software can keep waiting chips busy with filler work, which wastes energy.
 A GPU can be told to hold a floor under its draw and to change its draw only
 gradually, which wastes energy as well. Storage in the rack can absorb the
 swing, which takes hardware.
 
-The opposite observation goes by the name of *energy bloat*
+A related waste goes by the name of *energy bloat*
 :cite:`Chung.Gu.Jang.ea.2024`. A step lasts as long as its slowest chain of
-computations, its critical path (:numref:`sec_lm_distributed_profiling`). A
-stage of a pipeline that finishes early does nothing but wait, and so do the
+computations, which is called its critical path. A stage of a pipeline that
+finishes early does nothing but wait, and so do the
 other chips of a job while one of them straggles. Such a computation could
 have run at a lower clock and arrived just in time, with less energy and no
 loss of time. The clock lock that served so poorly as one setting for a
 whole machine has its use here, applied to the computations that have slack.
 
 Emissions, finally, are energy times the carbon intensity of the electricity
-that supplied it, and this intensity differs by a large factor between
-places and between the hours of a day :cite:`Patterson.Gonzalez.Le.ea.2021`.
+that supplied it. This intensity differs by a factor of five to ten between
+places, even within one country
+:cite:`Patterson.Gonzalez.Le.ea.2021`, and it changes with the hour as well.
 Where and when a job runs can therefore matter more for its emissions than
 how efficiently it runs.
 
@@ -636,11 +682,11 @@ prices = d2l.hw_prices()
 
 A rent is the median over the providers whose number stands in parentheses.
 The rent of the RTX 4090 is that of a marketplace, on which owners of
-consumer cards offer them by the hour. Four kinds of row are assumptions:
-the price of a four-card server like the box, the cost of operating a chip,
-the PUE, and the life over which a purchase is written off, 35,040 hours or
-four years. Whatever we conclude from an assumption is conditional on it,
-and we say so each time.
+consumer cards offer them by the hour. Five rows are assumptions: the price
+of a four-card server like the box, the cost of operating a chip in such a
+box and in a data center, the PUE, and the life over which a purchase is
+written off, 35,040 hours or four years. Whatever we conclude from an
+assumption is conditional on it, and we say so each time.
 
 Now the division. A GPU-second costs $c_s$ dollars, the price of a GPU-hour
 divided by 3,600. In that second a chip trains
@@ -659,16 +705,19 @@ $$
 Serving needs no count of FLOPs, since :numref:`sec_lm_workload_hardware`
 measured token rates directly. Let a GPU produce $T_\textrm{gpu}$ tokens per
 second at its operating point, and let it serve during a fraction $u$ of the
-hours that are paid for. Then
+hours that are paid for, its *utilization*. Note the change of meaning: in
+:numref:`subsec_lm_hw_frontier` $u$ was the rate at which one user sees
+tokens, and from here on it is the utilization, as the code and the outputs
+of this section write it. Then
 
 $$
 c_\textrm{serve} \;=\; 10^6\, \frac{c_s}{T_\textrm{gpu}\, u} .
 $$
 :eqlabel:`eq_lm_hw_cost_serve`
 
-MFU, $g$ and $u$ are three names for one thing, the part of what was paid
-for that did work, and the price of a token is inversely proportional to
-each of them.
+MFU, $g$ and $u$ each measure a share of what was paid for that did useful
+work: of the arithmetic, of the wall time and of the hours. The price of a
+token is inversely proportional to each of them.
 
 ```{.python .input #energy-cost-cost-defs}
 %%tab pytorch
@@ -731,16 +780,25 @@ print(f'goodput g = {g:.2f} ({g_source})')
 The five rows are of three kinds, and they do not merit the same trust. The
 first row is measured: the reference model on the four cards of the box,
 with the MFU of the previous chapter's run converted to the convention of
-this section. It is a different run from the single-card measurement above,
-with its own step configuration, and the two MFUs are not one quantity
-measured twice.
+this section. Its 0.43 is higher than the 0.36 of the single card above.
+This does not mean that four cards are more efficient than one, since more
+cards add communication and nothing that speeds a card up. The two runs
+differ in their step: the single card ran it eagerly on micro-batches of
+two, whereas the previous chapter's run compiles its step and uses
+micro-batches of four, the largest that fit a card. We did not separate the
+two effects. What the pair of numbers does show is that an MFU belongs to a
+step configuration as much as to a model and a chip.
 
 The second row cannot be had at any price, because the training state of
 Qwen3-8B does not fit a card with 24 GB. Its MFU of 0.71 comes from the
 truncated models of :numref:`sec_lm_workload_hardware`, extended to the full
 depth, and it is an upper bound, since a single card spends nothing on
 communication. The row shows what the arithmetic of a consumer card would
-cost if memory were no object.
+cost if memory were no object: about a quarter of what the row of the H100
+shows. The row is no offer, since the run cannot happen. It tells us what
+one rents with a data-center chip, namely the memory that holds the training
+state and the links that divide it among chips. Its arithmetic alone could
+be had for less.
 
 The last three rows are conditional. No data-center chip was measured for
 this book, and the MFU of these rows is a stated 0.4, about what the report
@@ -749,10 +807,10 @@ on Llama 3 gives for its training on H100s
 everything in these rows depends on it, the chip with the highest rent has
 the lowest cost per token. From the A100 to the B200 the rent grows about
 threefold and the peak rate sevenfold, and the cost of a token falls to less
-than half. A chip should be compared by its price per FLOP that it delivers,
-and its price per hour says little. Whether a B200 reaches the MFU of an
-A100 on the same model is another matter, and :numref:`sec_lm_networks` gave
-a reason for doubt: a faster chip makes its own links look slower.
+than half. Chips should be compared by the price of the FLOPs that they
+deliver, and not by their price per hour. Whether a B200 reaches the MFU of
+an A100 on the same model is another matter, and :numref:`sec_lm_networks`
+gave a reason for doubt: a faster chip makes its own links look slower.
 
 ### Cost of Serving
 
@@ -785,7 +843,11 @@ print(f'prefill of {n:,}-token prompts: ${C_prefill:.3f} per M tokens, '
 From batch 1 to batch 16 the price of a generated token falls to about a
 twelfth, while each user's stream slows from 52 to 38 tokens per second, by
 about a quarter. This is the energy result again, now in dollars, and the
-advice is the same: fill the batch as far as the promised latency allows.
+advice is the same: fill the batch as far as the promised latency allows. On
+this card memory ends the descent before latency does, since 17 such
+sequences fill its 24 GB (:numref:`sec_lm_workload_hardware`). The sixteen
+users of our opening were nearly all that it could hold.
+
 The utilization enters as bluntly as the batch does. A GPU that serves
 during half of its paid hours doubles the price of every token, and a fleet
 that is sized for the peak of the day stands idle for much of the night.
@@ -793,18 +855,21 @@ that is sized for the peak of the day stands idle for much of the night.
 The last line prices the prompt. A token of prompt costs less than a
 hundredth of a generated token at batch one and about a fifteenth of one at
 batch 16, because prefill is compute-bound and takes its 2,048 tokens
-through the weights in a single pass. This asymmetry is the reason why
+through the weights in a single pass. This asymmetry is one reason why
 providers list separate prices for input and for output tokens. A prefix
-that is found in a cache need not be prefilled at all, so a hit rate $h$
-removes that fraction of the prefill cost, half of it at the 50% of the
-cell. We count the loading of a cached prefix as costing nothing here.
-:numref:`sec_lm_memory_tiers` weighs loading against recomputing.
+that is found in a cache need not be prefilled at all, so a cache that holds
+the prefix of every second prompt, the hit rate `h` of the cell, removes
+half of the prefill cost. We count the loading of a cached prefix as costing
+nothing here. :numref:`sec_lm_memory_tiers` weighs loading against
+recomputing.
 
-The same division prices any design. For the SRAM-only chips of
-:numref:`sec_lm_accelerator_design` we counted $N_c\, t_\textrm{stage}$
-chip-seconds per token. Multiplied by the price of a chip-second this is the
-cost of a token, provided that every one of the $N_c$ chips always has a
-token to work on. An exercise works out what an idle pipeline costs.
+The same division prices any design. :numref:`sec_lm_accelerator_design`
+described chips that hold the weights of a model in their own SRAM, spread
+over $N_c$ chips through which a token passes in turn, and counted
+$N_c\, t_\textrm{stage}$ chip-seconds per token for them. Multiplied by the
+price of a chip-second this is the cost of a token, provided that every one
+of the $N_c$ chips always has a token to work on. An exercise works out what
+an idle pipeline costs.
 
 ### Owning and Renting
 
@@ -850,8 +915,9 @@ midpoint of a wide range, against the median of its on-demand rents. The
 calculation is deliberately simple, and three of its simplifications should
 be named. It charges the rated power in every hour, used or not, although an
 idle card draws a fraction of it, as our first table showed. It leaves out
-the host, whose processors, memory and fans draw a good part of the power of
-a server. And it knows neither a resale value nor a cost of capital.
+the power of the host, whose processors, memory and fans draw a good part of
+that of a server, and for the H100 the price of the host as well. And it
+knows neither a resale value nor a cost of capital.
 
 To see how far the answer can be trusted, the cell moves the inputs by up to
 30%. The interval comes from 10,000 draws in which all seven inputs vary
@@ -896,18 +962,23 @@ Estimate how many hours of a week your chip would work before you buy it,
 and then distrust the estimate. Most of us are optimists about our own
 utilization.
 
-Calculators of this kind tend to fail by a factor of 3,600 or of a million,
-in the conversion of hours or of tokens. The library therefore runs the
-three functions once on arguments that carry their units and prints what
-comes out.
+A cost calculator can go wrong in two ways. It can divide the wrong
+quantities, dollars per hour by FLOPs, say, where FLOPs per second were
+meant. Or it can be off by a factor that carries no unit, and calculators of
+this kind tend to fail by a factor of 3,600 or of a million, in the
+conversion of hours or of tokens. A check of units catches the first kind of
+mistake and not the second. The library runs the three functions once on
+arguments that carry their units and prints what comes out.
 
 ```{.python .input #energy-cost-units}
 %%tab pytorch
 d2l.check_cost_units()
 ```
 
-The functions return dollars per token and per hour, and a pure number for
-$u^*$, as the formulas claim.
+The units are those that the formulas claim: dollars per token, which the
+functions multiply by a million, dollars per hour, and a pure number for
+$u^*$. For the factors without a unit the better test is a number that can
+be checked by hand, such as the count of GPU-hours above.
 
 Every dollar figure for a data-center chip in this section stands on two
 numbers that we did not measure: the MFU that a model reaches when its work
@@ -919,22 +990,18 @@ every step is the subject of :numref:`chap_lm_parallelism`.
 ## Summary
 
 The energy of a token is the power of a chip divided by its token rate, and
-its price is the price of a chip-hour divided by the same rate, so
-utilization sets both before the choice of chip does. The power of a card is
-far from constant: ours draws 64 W with an open context, about 190 W
-decoding for one user and its limit of 450 W only on a large matrix product,
-and its least energy per FLOP lies at the knee of its power curve near 2.1
-GHz and not where a cubic model puts it. A power cap slows only the loads
-that reach it, whereas a clock lock slows every load, decode included.
-Batching lowers the energy of a decoded token nineteenfold between batches
-of 1 and 64, and a training token of the reference model takes about 7 mJ at
-an MFU of 0.36. A million tokens cost
-$10^6 c_s F_\textrm{tok} / (\textrm{MFU} \cdot g \cdot P_\textrm{peak})$ to
-train and $10^6 c_s / (T_\textrm{gpu} u)$ to serve, and owning is cheaper
-than renting above the utilization $h_\textrm{own} / r$, which by our dated
-rows is about a quarter for an H100 and about two thirds, with a wide
-interval, for a consumer card. The rows for data-center chips rest on an
-assumed MFU and an assumed goodput.
+its price is the price of a chip-hour divided by the tokens of that hour, so
+how busy a chip is sets both before the choice of chip does. What a card
+draws depends on its load, and under a heavy load the power limit chooses
+the clock. On our card the least energy per FLOP lay at the knee of the
+power curve and not where a cubic model put it. A power cap slows only the
+loads that reach it and saves energy only on those, whereas a clock lock
+slowed both of our loads, decode included. Batching matters most: between
+batches of 1 and 64 the energy of a decoded token fell to a nineteenth.
+Owning is cheaper than renting above the utilization $h_\textrm{own} / r$,
+which by our dated rows is low for an H100 at on-demand rents and high and
+uncertain for a consumer card. Every dollar figure for a data-center chip
+rests on an assumed MFU and an assumed goodput.
 
 ## Exercises
 
@@ -949,14 +1016,15 @@ assumed MFU and an assumed goodput.
        which factor do the two cases differ?
     1. Qwen3-8B occupied 90 such chips. How many concurrent streams does the
        design need to come within a factor of two of its best energy per
-       token? Compare this with the 17 sequences that fill an RTX 4090 at
-       2,048 tokens of context. Which of the two designs depends more on
-       being busy?
+       token? Compare this with the 17 sequences of Qwen3-8B that fill an
+       RTX 4090 at 2,048 tokens of context. Which of the two designs depends
+       more on being busy?
    :exlabel:`ex_lm_hw_energy-sram`
 
 1. **Electricity against purchase.**
     1. Derive the price of electricity at which the energy that a chip draws
        at its rated power over its life costs as much as the chip itself.
+       Count the energy at the meter, that is, multiplied by the PUE.
     1. Evaluate this price for the two chips of the tornado plot from the
        inputs that `d2l.owned_inputs(prices, specs)` returns. For which of
        them does the electricity row of the price table lie above it? Relate
@@ -1048,7 +1116,7 @@ assumed MFU and an assumed goodput.
    :exlabel:`ex_lm_hw_energy-conventions`
 
 1. **The price of a request.** A request has $n$ tokens of prompt, of which
-   a fraction $h$ is found in a prefix cache, and generates $m$ tokens.
+   a fraction $q$ is found in a prefix cache, and generates $m$ tokens.
     1. Write its price at batch $b$ from the serving table and the prefill
        line of this section.
     1. At batch 16 and without a cache, at which ratio $n / m$ does the
@@ -1068,9 +1136,11 @@ assumed MFU and an assumed goodput.
        have a knee, and is the least energy per FLOP at the knee or at
        $f^*$?
     1. At three of the locks, time a decode step for one user of the largest
-       model whose weights fit your card. By how much does it slow, compared
-       with the matrix product? Does the result agree with our expectation
-       for a step that is mostly a read of the weights?
+       model whose weights fit your card, and record its power. By how much
+       does it slow, compared with the matrix product? Does the result agree
+       with our expectation for a step that is mostly a read of the weights?
+       Does the lock lower the energy of a decoded token, which no cap above
+       the draw of this step can do?
     1. From your measurements, choose a power cap for a card that trains at
        night and serves single users by day, and justify it.
    :exlabel:`ex_lm_hw_energy-sweep`
@@ -1101,8 +1171,8 @@ division gives both costs of a token, and utilization sets both.
 ::: {.slide title="Static and Dynamic Power"}
 [The power of a chip]{.kicker}
 
-- **Static power $P_s$:** leakage, memory, fans and regulator losses, drawn
-  whether or not anything is computed.
+- **Static power $P_s$:** leakage, memory and fans, drawn whether or not
+  anything is computed. Treated as a constant here.
 - **Dynamic power:** a switching gate moves a charge proportional to the
   voltage $V$ through that voltage, at the rate of the clock $f$, so it is
   proportional to $V^2 f$.
@@ -1158,7 +1228,7 @@ joule, at 57% of the rate.
 ::: {.cols .vc}
 ::: {.col}
 - **Fit:** $P_s = 168$ W and $k = 16.2$ W/GHz$^3$, so $f^* = 1.73$ GHz
-  (dotted).
+  (dotted). This $P_s$ belongs to the loaded card: at rest it draws 64 W.
 - **Measured:** the least energy per FLOP (star) is at the 2.10 GHz lock,
   more than one step above $f^*$.
 - **Shape:** the power is a straight line up to 2.1 GHz and 1.8 times as
@@ -1193,8 +1263,9 @@ Below some voltage a circuit stops working, and then only the clock can fall.
 ::: {.d2l-note .warn}
 The two highest locks ran at 2.56 GHz, since the power limit undercuts a
 lock. At the lowest lock the card reported 600 MHz and computed at the rate
-of 0.74 GHz. On an A100 the sweep is not run yet: we expect its least energy
-at the knee of its own power curve.
+of 0.74 GHz. On an A100 the sweep is not run yet. We expect its least energy
+at the knee of its power curve, or, if the curve has no knee, within one
+step of $f^*$ (150 MHz there).
 :::
 :::
 
@@ -1209,7 +1280,8 @@ for one user, at each lock.
 ::: {.d2l-note}
 At a third of the clock both take about twice as long. This decode step is
 3.4 ms, of which the read of the weights is about 1.3 ms: it is not purely
-bandwidth-bound, and the sweep has no load that is.
+bandwidth-bound, and the sweep has no load that is. For one that is, such as
+Qwen3-8B for one user, we expect a moderate lock to cost much less.
 :::
 :::
 
@@ -1229,13 +1301,13 @@ A cap is a limit and a lock is a setting. Decode for one user draws about
 [Power times time, from the table of caps]{.kicker}
 
 The energy has its minimum in the middle. At 225 W the limiter holds the
-card near 1.9 GHz, close to the knee. If energy or a power budget binds, cap
-the card and leave the clock alone.
+card near 1.9 GHz, close to the knee. For a power budget, cap the card. A
+cap saves energy only on the loads that reach it.
 
 | cap | power | step | energy per step | against 450 W |
 |---|---|---|---|---|
 | 450 W (default) | 357 W | 160 ms | 57 J | |
-| 300 W | 297 W | 166 ms | 49 J | 14% less |
+| 300 W | 297 W | 166 ms | 49 J | 14% less, 4% slower |
 | 225 W | 223 W | 194 ms | 43 J | 24% less, 21% slower |
 | 150 W | 151 W | 321 ms | 48 J | 15% less, twice as slow |
 :::
@@ -1263,8 +1335,9 @@ $$E_\textrm{tok} = \frac{\bar P}{\beta}\left(\frac{W}{b} + L k_\textrm{KV}\right
 
 - **Shared term** $W / b$: the weights are read once per step.
 - **Floor** $L k_\textrm{KV}$: every sequence reads its own cache.
-- **Knee** at $b = W / (L k_\textrm{KV})$: about 20 sequences at 512 tokens
-  and 5 at 2,048 (dotted). The power (dashed) rises far less than the rate.
+- **Crossover batch** $b = W / (L k_\textrm{KV})$, where the two terms are
+  equal: about 20 sequences at 512 tokens and 5 at 2,048 (dotted; "knee" in
+  the output). The power (dashed) rises far less than the rate.
 :::
 
 ::: {.col .fig}
@@ -1281,7 +1354,7 @@ $$E_\textrm{tok} = \frac{\bar P}{\beta}\left(\frac{W}{b} + L k_\textrm{KV}\right
 ::: {.d2l-note}
 From batch 1 to 64 the rate rises 27-fold and the power 1.4-fold. A million
 tokens at batch one take 0.67 MJ, which boils two litres of water; at batch
-64 they warm it by four degrees. Same card, same model, same clock.
+64 they warm it by four degrees. Same card, same model, same settings.
 :::
 :::
 
@@ -1300,11 +1373,11 @@ matrix product at the limit.
 :::
 
 ::: {.slide title="Power beyond the Chip"}
-[From the card to the building; directions only]{.kicker}
+[From the card to the building]{.kicker}
 
 | effect | what happens | consequence or remedy |
 |---|---|---|
-| PUE | cooling and power conversion draw on top of the chips | the bill is chip energy times about 1.5 (assumed 1.54) |
+| PUE | cooling and power conversion draw on top of the computing equipment | the bill is its energy times about 1.5 (assumed 1.54) |
 | power swing | all chips compute, then all wait for a collective | filler work, a floor on GPU draw, storage in the rack |
 | energy bloat | computations off the critical path finish early and wait | run them at a lower clock, at no cost in time |
 | carbon | energy times the carbon intensity of the grid | where and when a job runs matters |
@@ -1320,9 +1393,10 @@ matrix product at the limit.
 $$c_\textrm{train} = 10^6\, \frac{c_s\, F_\textrm{tok}}{\textrm{MFU} \cdot g \cdot P_\textrm{peak}}, \qquad c_\textrm{serve} = 10^6\, \frac{c_s}{T_\textrm{gpu}\, u}$$
 
 ::: {.d2l-note .rule}
-MFU, $g$ and $u$ are three names for the part of what was paid for that did
-work. Check with $F_\textrm{tok} = 6N$: a billion parameters and a trillion
-tokens at an MFU of 0.4 take about 4,200 H100-hours.
+MFU, $g$ and $u$ each measure a share of what was paid for that did useful
+work: of the arithmetic, of the wall time, of the hours. Check with
+$F_\textrm{tok} = 6N$: a billion parameters and a trillion tokens at an MFU
+of 0.4 take about 4,200 H100-hours.
 :::
 :::
 
@@ -1340,9 +1414,10 @@ No price is quoted outside this table. Replace the rows and run again.
 @!energy-cost-train-cost
 
 ::: {.d2l-note .warn}
-Row 1 is measured. Row 2 cannot be run: the state of Qwen3-8B does not fit
-24 GB. Rows 3 to 5 assume an MFU of 0.4; under it the chip with the highest
-rent has the lowest cost per token (rent 3 times, peak rate 7 times).
+Row 1 is measured, with a compiled step (the eager step on one card reached
+0.36). Row 2 cannot be run: the state of Qwen3-8B does not fit 24 GB. Rows 3
+to 5 assume an MFU of 0.4; under it the chip with the highest rent has the
+lowest cost per token (rent 3 times, peak rate 7 times).
 :::
 :::
 
@@ -1388,7 +1463,7 @@ $$u^* = \frac{h_\textrm{own}}{r}$$
 | rent over the cost of an owned hour | about 1.5 (marketplace) | about 4 (on demand) |
 | widest bars after the rent | PUE, power, electricity | life, purchase price |
 | reading | cheap to buy, costly to run: owning may never pay | costly to buy, cheap to run: owning pays if busy two fifths of the time |
-| rests on | assumed server price, PUE, life | assumed life and operations |
+| rests on | assumed server price, PUE, life | assumed life, operations and PUE |
 :::
 
 ::: {.slide title="Check: Clocks, Joules and Break-Even"}
@@ -1417,8 +1492,8 @@ $(1/150) / (2/500) \approx 1.7$ times the work per joule.
 | question | answer | in numbers |
 |---|---|---|
 | What does a card draw? | between idle and its limit, by load | 64 W, 193 W, 448 W of 450 W |
-| Where is the least energy per FLOP? | at the knee of the power curve | 2.10 GHz; the cubic says 1.73 GHz |
-| Cap or lock? | a cap slows only loads that reach it | decode unchanged to 225 W, training 21% slower |
+| Where is the least energy per FLOP? | on our card, at the knee of the power curve | 2.10 GHz; the cubic says 1.73 GHz |
+| Cap or lock? | a cap slows only loads that reach it; a lock slowed both of ours | decode unchanged to 225 W, training 21% slower |
 | What sets joules per decoded token? | the batch | 0.67 J at batch 1, 0.036 J at batch 64 |
 | What sets joules per training token? | power over MFU | 7 mJ at an MFU of 0.36 |
 | What sets the price of a token? | chip-hour price over tokens per hour | a twelfth from batch 1 to 16 |

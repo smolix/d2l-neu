@@ -10,18 +10,21 @@ would have served us better.
 :numref:`sec_scaling-laws` gave a rule for this choice. The loss of a
 language model falls as a power law in its parameters and in its training
 tokens, and for a fixed amount of training compute the lowest loss is
-reached with roughly twenty tokens per parameter. That section ended on an
-awkward fact. The small models that people release and run, of a few billion
-parameters or fewer, were trained on hundreds or thousands of tokens per
-parameter. Their makers knew the rule. Why did they not follow it?
+reached with roughly twenty tokens per parameter. The same section noted
+that the small models which people release and run, of a few billion
+parameters or fewer, do not follow the rule. They were trained on hundreds
+or thousands of tokens per parameter. Their makers knew the rule, and the
+section gave their reason in a sentence: a model is paid for twice, once
+when it is trained and again for every token that it generates, and the
+rule counts the first bill only. The second bill grows with the size of the
+model and with the number of tokens that its users will ask for. When that
+number is large, a smaller model that was trained for longer reaches the
+same loss at a lower total cost.
 
-The reason is that a model is paid for twice: once when it is trained, and
-again for every token that it generates. The rule counts the first bill
-only. The second grows with the size of the model and with the number of
-tokens that its users will ask for. When that number is large, a smaller
-model that was trained for longer reaches the same loss at a lower total
-cost. In this section we write both bills into one objective and solve it.
-That is the easy part, and it takes one line of calculus.
+How much smaller should the model be, and how far can the answer be
+trusted? Both questions were left open, and they are the subject of this
+section. We write the two bills into one objective and solve it. That is
+the easy part, and it takes one line of calculus.
 
 The answer is only as good as three things that enter it, and the rest of
 the section examines them in turn. A generated token does not cost what a
@@ -49,6 +52,8 @@ import pandas as pd
 from scipy import optimize, special
 ```
 
+## The Compute-Optimal Rule and Released Models
+
 Let us begin with the rule and with our own model.
 :numref:`sec_scaling-laws` wrote the validation loss of a model with $N$
 parameters that was trained on $D$ tokens as
@@ -60,11 +65,13 @@ $$
 
 The first term is a floor that no model reaches. The second is what a model
 loses for being of finite size, and the third is what it loses for having
-read a finite amount of text. Training costs about $6N$ floating-point
+read a finite amount of text. The form is due to
+:citet:`hoffmann2022training` and is called the Chinchilla law, after the
+model that they trained by it. Training costs about $6N$ floating-point
 operations (FLOPs) per token, so a budget of $C$ FLOPs admits every pair
 with $6ND = C$, and :numref:`sec_scaling-laws` gave the pair with the lowest
 loss in closed form. Two sets of constants are in use, those published by
-:citet:`hoffmann2022training` and a later refit of the same runs by
+Hoffmann et al. and a later refit of the same runs by
 :citet:`Besiroglu.Erdil.Barnett.ea.2024`. The next cell evaluates the closed
 form under both at the compute of the reference run and sets the result
 beside what we trained. In the code and in its printed fits the floor
@@ -140,15 +147,15 @@ over its life. We call this number the *demand*. A generated token costs a
 forward pass, $2N$ FLOPs, where a training token costs $6N$ for the forward
 and the backward pass together. (A token that the model reads as part of a
 prompt costs the same forward pass and may be counted as demand.) The
-lifetime cost of the model is therefore
+lifetime cost of the model in FLOPs is therefore
 
 $$
-C_{\textrm{life}}(N, D) = N\,(6D + 2D_{\textrm{inf}})
+C_{\textrm{life}}(N, D) = N\,(6D + 2D_{\textrm{inf}}).
 $$
 :eqlabel:`eq_lm_bud_cost`
 
-FLOPs, an objective proposed by :citet:`Sardana.Portes.Doubov.ea.2024`. A
-second change comes with it. The rule of :numref:`sec_scaling-laws` fixed
+This is the objective that :citet:`Sardana.Portes.Doubov.ea.2024` proposed.
+A second change comes with it. The rule of :numref:`sec_scaling-laws` fixed
 the compute and asked for the lowest loss. A model that is built to be used
 has a quality to reach, so we now fix the loss at a target $\ell$ and ask
 for the lowest cost. The candidates are the pairs $(N, D)$ on the contour
@@ -188,7 +195,10 @@ closed form of :numref:`sec_scaling-laws` in another guise. With demand the
 bracket exceeds one, so $\Delta_N$ must be larger in relation to
 $\Delta_D$: the optimal model is smaller, concedes more loss to its size,
 and recovers it with tokens. This is the whole effect, and everything else
-in this section is a question of how large it is.
+in this section is a question of how large it is. (Exercise
+:exref:`ex_scaling-laws-training-for-inference` of
+:numref:`sec_scaling-laws` reaches the same condition with a Lagrange
+multiplier.)
 
 The condition has one solution, and we can say where it lies. Let $N$ grow
 along the contour. The left side falls with $\Delta_N$. On the right,
@@ -209,17 +219,21 @@ text makes a smaller model reach the target.
 Let us work one case by hand. Hoffmann et al. published $L_\infty = 1.69$,
 $A = 406.4$, $B = 410.7$, $\alpha = 0.34$ and $\beta = 0.28$. For a target
 of $\ell = 2.0$ nats there are 0.31 nats to divide. Without demand the
-balance $0.34\,\Delta_N = 0.28\,\Delta_D$ gives
-$\Delta_N = 0.31 \cdot 0.28 / 0.62 = 0.14$ and $\Delta_D = 0.17$. Inverting
-the two power laws, $N = (406.4/0.14)^{1/0.34} \approx 15.3$ billion
-parameters and $D = (410.7/0.17)^{1/0.28} \approx 1.2$ trillion tokens, or
-79 tokens per parameter. The wall stands at
-$N_{\min} = (406.4/0.31)^{1/0.34} \approx 1.5$ billion parameters. With
-demand there is no closed form, since $D$ now enters the bracket of
-:eqref:`eq_lm_bud_foc` as well, and we solve for $\log N$ numerically. In the code
-below, `a` and `b` are $\Delta_N$ and $\Delta_D$, and `solve_optimum` looks
-for the sign change of the condition between the wall and a point far
-enough to its right.
+balance $\alpha\Delta_N = \beta\Delta_D$ assigns to $\Delta_N$ the share
+$\beta/(\alpha + \beta)$ of this allowance, so that
+$\Delta_N = 0.31 \cdot 0.28 / 0.62 = 0.14$ and $\Delta_D = 0.17$. The term
+with the larger exponent takes the smaller share, since each percent of
+cost removes more of it. Inverting the two power laws gives
+$N = (406.4/0.14)^{1/0.34} \approx 15.3$ billion parameters and
+$D = (410.7/0.17)^{1/0.28} \approx 1.2$ trillion tokens, or 79 tokens per
+parameter. The wall stands at
+$N_{\min} = (406.4/0.31)^{1/0.34} \approx 1.5$ billion parameters.
+
+With demand there is no closed form, since $D$ now enters the bracket of
+:eqref:`eq_lm_bud_foc` as well, and we solve for $\log N$ numerically. In
+the code below, `a` and `b` are $\Delta_N$ and $\Delta_D$, and
+`solve_optimum` looks for the sign change of the condition between the
+wall and a point far enough to its right.
 
 ```{.python .input #budgets-solve-optimum}
 %%tab pytorch
@@ -300,13 +314,18 @@ more than half of the inference bill.
 
 Under the refit of Besiroglu et al. the direction is the same and the level
 is not. Its optimal models are three times as large and read a quarter of
-the tokens per parameter, at every demand in the table. (Hoffmann's ratio
-was 28 at the compute of our reference model and is 79 here because its two
-exponents differ, which lets the optimal ratio drift upward with the
-budget. The exponents of the refit are nearly equal, and its ratio stays
-near twenty.) Neither set of constants describes our model, or any model
-that the reader is likely to train. Both were fitted to the same runs of one
-family of models on one corpus with one tokenizer. What carries over is the
+the tokens per parameter, at every demand in the table.
+
+A reader who was promised twenty tokens per parameter may stop at the 79 of
+the first row. Under Hoffmann's own constants the twenty is not a constant
+at all. Their two exponents differ, and this lets the optimal ratio drift
+upward with the budget: it was 28 at the compute of our reference model and
+is 79 at a budget some forty thousand times larger. The exponents of the
+refit are nearly equal, and its ratio stays near twenty at every budget.
+
+Neither set of constants describes our model, or any model that the reader
+is likely to train. Both were fitted to the same runs of one family of
+models on one corpus with one tokenizer. What carries over is the
 structure: demand moves the optimum along the contour toward the wall, at a
 rate that the exponents set. The numbers of the table illustrate this
 structure. They are not properties of real models and should not be quoted
@@ -349,7 +368,7 @@ not.
 
 The second is that a small demand changes nothing. The curve for $10^{11}$
 tokens can hardly be told from the curve for none. Demand begins to matter
-when the inference bill is comparable with the training bill, and since a
+when the inference bill is comparable with the training bill. Since a
 generated token costs a third of a training token, this happens when the
 model generates a few times as many tokens as it has read.
 
@@ -364,14 +383,20 @@ designs marked by crosses at equal height. Here it is about
 $2.3 \times 10^{12}$ tokens, roughly twice what the larger model read in
 training. Below it the smaller model does not recover its extra training.
 
+One caution belongs here. We have treated the demand as a property of the
+task, the same for every model that reaches the loss. A smaller model may
+need a longer prompt or more tokens of reasoning for the same task, and
+this raises the very demand that made it attractive.
+
 ### Disagreement between the Two Fits
 
 We have two sets of constants, and they give different answers. How
 different, measured against the decision we are trying to make? The next
 cell computes the optimal tokens per parameter for demands from $10^9$ to
-$10^{14}$ under both fits. At each demand it asks whether the two fits
-differ by more than a tenfold change of the demand would move either of
-them.
+$10^{14}$ under both fits. A planner can err in two ways: about the
+constants, and about the demand. The cell compares the two errors. At each
+demand it sets the gap between the two fits beside the change that a
+tenfold larger demand would make under either fit.
 
 ```{.python .input #budgets-ratio-band}
 %%tab pytorch
@@ -396,13 +421,13 @@ d2l.plot_ratio_band(demand, ratio)
 ```
 
 The two curves run side by side: at every demand the fits differ by a
-factor of about four. For every demand up to about $7 \times 10^{11}$
-tokens this is more than a tenfold change of the demand does to either
-curve. In that range it is worth less to know how much the model will be
-used than to know which constants are right. Beyond it the demand takes
-over. From $10^{12}$ to $10^{13}$ tokens the optimal ratio grows fourfold
-under either fit, while the factor of four between the fits stays where it
-was.
+factor of about four. Up to about $7 \times 10^{11}$ generated tokens,
+misjudging the demand by a factor of ten moves the optimal ratio by less
+than the choice between the two fits does. In that range it is worth less
+to know how much the model will be used than to know which constants are
+right. Beyond it the demand takes over. From $10^{12}$ to $10^{13}$ tokens
+the optimal ratio grows fourfold under either fit, while the factor of four
+between the fits stays where it was.
 
 For this reason the section names no optimal ratio. When two designs
 compare one way under one fit and the other way under the other, the
@@ -417,10 +442,9 @@ however, the FLOP count itself deserves a second look.
 The objective :eqref:`eq_lm_bud_cost` prices a generated token at a third
 of a training token, because it counts FLOPs. GPU time, however, is billed
 by the second, and a second of decoding performs far fewer FLOPs than a
-second of training. :numref:`subsec_kv-cache-prefill-decode`
-gave the reason: a step that produces one token per sequence reads every
-weight of the model from memory in order to do a small amount of arithmetic
-with it.
+second of training. :numref:`subsec_kv-cache-prefill-decode` gave the
+reason: a step that produces one token per sequence reads every weight of
+the model from memory in order to do a small amount of arithmetic with it.
 
 ### A Decode Roofline
 
@@ -503,17 +527,25 @@ question is how close a real decoder comes to it.
 
 The function `d2l.decode_rates` returns measurements that were made once,
 on one RTX 4090 with nothing else running on it, and that are distributed
-with the book. For each model and for batches of 1, 8, 32 and 128 sequences,
-a cache is filled with 1,024 positions and 128 further tokens are decoded,
-each step timed. The step is the ordinary PyTorch code of the model, called
-*eager* in the output. It is recorded once as a CUDA graph and replayed, so
-that the host does not launch every kernel separately
-(:numref:`subsec_comp-overhead`). The table prints tokens per second, and
-its last column divides the rate at batch 1 by the roofline. This roofline
-differs from the previous cell's in two details. A step of the measurement
-reads the whole cache buffer of $1{,}024 + 128$ positions. And the
-bandwidth is the 918 GB/s that a large copy reaches on this card, which we
-measure in the next subsection, in place of the datasheet's number.
+with the book. For each model and for batches of 1, 8, 32 and 128
+sequences, a cache of 1,024 positions is filled with random keys and
+values, and 128 further tokens are decoded. The time of a step does not
+depend on what the cache contains. The time of the 128 steps is divided by
+128, and the table reports the median of three repeats.
+
+The step is a plain PyTorch function written for this measurement, and the
+output calls it *eager*. The word here means that the operations are those
+of the model as written, none of them fused by a compiler. It does not
+mean that Python launches them one by one: the step is recorded once as a
+CUDA graph and replayed, so that the host does not launch every kernel
+separately (:numref:`subsec_comp-overhead`).
+
+The table prints tokens per second, and its last column divides the rate
+at batch 1 by the roofline. This roofline differs from the previous cell's
+in two details. A step of the measurement reads the whole cache buffer of
+$1{,}024 + 128$ positions. And the bandwidth is the 918 GB/s that a large
+copy reaches on this card, which we measure in the next subsection, in
+place of the datasheet's number.
 
 ```{.python .input #budgets-decode-rates}
 %%tab pytorch
@@ -551,9 +583,9 @@ why the number of parameters alone is a poor measure of serving cost.
 The dash in the last row is a limit of another kind. The 4B model with 128
 caches does not fit into the 24 GB of the card. Capacity decides which
 batches exist, and bandwidth decides how fast they run. In the plot the
-dashed rooflines bend over as the cache grows, and the measured curves
-close in on them. The longer a step takes, the less its fixed costs
-matter, and these fixed costs are our next subject.
+dashed rooflines bend over as the cache grows, and the measured curves of
+the three smaller models close in on them. The longer a step takes, the
+less its fixed costs matter, and these fixed costs are our next subject.
 
 ### Anatomy of a Batch-1 Step
 
@@ -570,9 +602,9 @@ reads every byte and writes it, so it moves twice the size of the buffer.
 The second is that a step consists of many operations, a sequence of
 several hundred to more than a thousand kernels: matrix products,
 normalizations, additions, the rotations of the position encoding, the
-copies that write into the cache.
-:numref:`sec_perf_model` showed that an operation launched from Python
-costs some ten microseconds before it does any work, and
+copies that write into the cache. :numref:`sec_perf_model` showed that an
+operation launched from Python costs some ten microseconds before it does
+any work, and
 :numref:`subsec_comp-overhead` that a CUDA graph removes the part of this
 that the host contributes. Something remains, because every kernel must
 still start, run and finish on the GPU. We measure the remainder with a
@@ -623,8 +655,7 @@ A large copy reaches 918 GB/s, 91% of the datasheet, and the quartiles of
 its twenty repeats round to the same number. This is the bandwidth that
 belongs in the roofline, and the previous table already used it. A kernel
 in a CUDA graph costs 0.85 microseconds even when it has almost nothing to
-do. That is less than a tenth of
-a launch from Python, and it is not zero.
+do. That is less than a tenth of a launch from Python, and it is not zero.
 
 Now the first table. The reference model has 277 MB of weights and launches
 770 kernels per step. Reading its bytes takes 0.32 ms, and starting its
@@ -634,10 +665,12 @@ model the weights have grown thirtyfold and the kernels have merely
 doubled, so the bytes take 8.9 ms and the kernels 1.35 ms. Along the table
 the share of the fixed cost in the measured step falls from about a half to
 about an eighth. This is why the smallest model misses its roofline by the
-most: a narrower model does not launch fewer kernels. (The four models have
-18, 28, 28 and 36 blocks, and each launches about 44 kernels per block.)
-The two terms are equal when the bytes of the weights take as long as the
-kernels. For a thousand kernels that is
+most: a narrower model does not launch fewer kernels. The four models have
+18, 28, 28 and 36 blocks, and each launches about 44 kernels per block,
+whatever its width.
+
+When are the two terms equal? When the bytes of the weights take as long
+as the kernels. For a thousand kernels that is
 $0.85\,\textrm{ms} \times 918\,\textrm{GB/s} \approx 780$ MB, or 390
 million parameters in bf16. Below roughly 400 million parameters a batch-1
 decoding step on this card consists mostly of kernels starting.
@@ -646,22 +679,24 @@ The two terms do not explain everything. Their sum lies within 15% of the
 measured step for the two larger models and falls short by about a quarter
 for the two smaller ones, by 0.4 ms for the reference model and 0.7 ms for
 Qwen3-0.6B. Divided by the number of kernels, the shortfall is close to
-half a microsecond per kernel in every row. A kernel that does real work
-evidently costs more to start and to finish than one that adds two numbers.
-More than that our model cannot say, and we have not measured where this
-time goes.
+half a microsecond per kernel in every row. It is as if a kernel that does
+real work cost more to start and to finish than one that adds two numbers.
+That is a guess. The two larger models would show the same shortfall if
+their kernels read the weights at less than the bandwidth of a copy, and
+we have not measured where this time goes.
 
 The second table shows what can be done. Compilation cuts the number of
 kernels to about a third, and the step becomes shorter by half for the
 reference model and by a sixth for the 4B model. The compiled step of the
 4B model takes 9.4 ms against 8.9 ms for its bytes alone. At this size a
 decoder that fuses its kernels runs within a few percent of the bandwidth
-bound, and whatever is left to gain must come from moving fewer bytes. The
-dedicated engine is faster than the eager step for the three Qwen3 models,
-by a third for the smallest and a seventh for the largest, and for the two
-larger ones it matches the compiled step to within a few percent. For the
-reference model it is slower than our plain eager step, 1.42 against 1.34
-ms. A serving engine does work on the host at every step, such as
+bound, and whatever is left to gain must come from moving fewer bytes.
+
+The dedicated engine is faster than the eager step for the three Qwen3
+models, by a third for the smallest and a seventh for the largest. For the
+two larger ones it matches the compiled step to within a few percent. For
+the reference model it is slower than our plain eager step, 1.42 against
+1.34 ms. A serving engine does work on the host at every step, such as
 scheduling requests and sampling tokens. A likely reason is that this work,
 invisible beside the 9 ms of a 4B model, is no longer small beside 0.3 ms
 of weights. We did not measure it separately.
@@ -673,27 +708,39 @@ time, the kernels matter more than the bytes, and the step should be
 compiled. For a model of several billion parameters the step is its bytes.
 There the options are a larger batch and weights that take fewer bytes.
 
+For the budget the anatomy carries a warning. The lifetime objective
+charges a generated token in proportion to $N$, so that a model of half
+the size generates at half the cost. At batch 1 and below a few hundred
+million parameters this is not what the card does. A narrower model
+launches as many kernels, and its step is hardly shorter. In that regime
+the objective promises a saving from small models that the GPU does not
+deliver.
+
 ### The Optimum in GPU-Seconds
 
 We can now state both bills in one unit, seconds of an RTX 4090, and solve
 the problem again. For training we take the measured throughput of the
 reference run, whose model FLOPs utilization (MFU) was 0.55
-(:numref:`sec_lm_reference_model`), and assume that a model of another size
+(:numref:`sec_lm_reference_model`). We assume that a model of another size
 trains at the same utilization, so that its seconds per token are
 proportional to $N$. For decoding we assume that the model is served at
-batch 32. Here we cannot use the measurements directly, because the optima
+batch 32 and not at batch 1. A demand that is large enough to matter comes
+from many users at once, and a server collects their requests into
+batches. Here we cannot use the measurements directly, because the optima
 lie between 5 and 15 billion parameters and the largest model that we
 could measure on this card has 4 billion. We therefore use the roofline
 :eqref:`eq_lm_bud_roofline` at batch 32, with the cache of the 4B model,
 as a formula for the dependence on $N$, and multiply it by the fraction
-$\eta$ of this roofline that the 4B model reached. (A power law through the
-four measured rates would do worse. It would continue the slope of the
+$\eta$ of this roofline that the 4B model reached. What is left of the
+kernel costs at this batch is contained in $\eta$. (A power law through
+the four measured rates would do worse. It would continue the slope of the
 small models, whose steps at batch 32 are mostly cache, into a range where
 the steps are mostly weights.)
 
 Both assumptions are bold. A model of ten billion parameters cannot be
-trained on a card with 24 GB of memory at all, and we price it as if it
-could. The calculation is made in the currency of this card, not on it.
+trained on one card with 24 GB of memory at any useful speed, and we price
+it as if it could. The calculation is made in the currency of this card,
+not on it.
 
 ```{.python .input #budgets-measured-optimum}
 %%tab pytorch
@@ -735,29 +782,56 @@ The last line explains the table. Training ran at 0.55 of the peak
 arithmetic of the card. Decoding at batch 32 reached 0.77 of its roofline
 for the 4B model, and that roofline is a bound of memory: 1,684 tokens per
 second at $2N$ FLOPs each are about 14 TFLOP/s, less than a tenth of the
-peak. A FLOP of decoding thus costs several times the seconds of a FLOP of
-training, and a generated token weighs more than the third of a training
-token at which the FLOP count put it. The optimum moves accordingly. At
+peak.
+
+What does this do to the two prices? Take the 4B model. A generated token
+costs 1/1,684 of a second, or 0.6 ms. The reference run needed 3.8 hours on
+four cards for 3.15 billion tokens (:numref:`sec_lm_reference_model`),
+which is about 17 microseconds of GPU time per token. The 4B model is 29
+times as large, so at the same utilization one of its training tokens
+would take about 0.5 ms. In seconds of this card a generated token thus
+costs about as much as a training token, where the FLOP count said a
+third.
+
+The optimum moves accordingly, and by less than one might now expect. At
 $10^{12}$ and $10^{13}$ generated tokens the optimal model is about a sixth
 and a fifth smaller than under the FLOP count. At $10^{11}$ tokens the two
 agree to within 4%, since so small a demand hardly moved the optimum in the
-first place.
+first place. Why is the shift so modest, when the weight of a generated
+token has tripled? For two reasons. A part of the decoding time does not
+shrink with the model. At batch 32 the step of the 4B model reads about
+5 GB of cache beside 8 GB of weights, and the calculation charges the same
+cache to a model of any size. Only the part of the price that grows with
+$N$ can move the optimum, and this part is about 0.7 of a training token:
+twice the third of the FLOP count, not three times. And the optimum
+responds gently to demand in any case. We saw above that a tenfold demand
+shrinks the optimal model by less than half.
 
-The direction of this shift is general. Decoding is bound by memory where
+The demand of this calculation counts generated tokens only. A prompt is
+processed in one pass over all its positions, which is bound by arithmetic
+as training is (:numref:`subsec_kv-cache-prefill-decode`). Its tokens
+should therefore stay close to the third of a training token that the FLOP
+count gave them. We did not measure a prefill here.
+
+The direction of the shift is general. Decoding is bound by memory where
 training is mostly arithmetic, so a count of seconds moves the optimum
 further toward small models than a count of FLOPs does. The size of the
-shift belongs to this card, this batch, this context and this decoder.
+shift belongs to this card, this batch, this context and this decoder. On
+another accelerator the bandwidth, the peak and their ratio are different,
+and a large model is spread over several devices. What the rates depend on
+is the subject of :numref:`chap_lm_hardware`.
 
 ## Repeated Data
 
 Every optimum of this section asks for more tokens than the rule did: 600
-per parameter in place of 79 in our small case, and thousands in
-:numref:`tab_lm_bud_released`. Where do they come from? Good text is finite
-(:numref:`chap_lm_data`), and a run that needs more tokens than it has must
-read some of them again. :numref:`subsec_lm_mix_temperature` introduced the
-estimate of :citet:`Muennighoff.Rush.Barak.ea.2023` for what a repeated
-token is worth. If $U$ unique tokens are read for $E$ epochs, that is, with
-$R = E - 1$ repetitions, the model learns about as much as from
+per parameter in place of 79 in the worked case under Hoffmann's constants,
+and thousands in :numref:`tab_lm_bud_released`. Where do they come from?
+Good text is finite (:numref:`chap_lm_data`), and a run that needs more
+tokens than it has must read some of them again.
+:numref:`subsec_lm_mix_temperature` introduced the estimate of
+:citet:`Muennighoff.Rush.Barak.ea.2023` for what a repeated token is worth.
+If $U$ unique tokens are read for $E$ epochs, that is, with $R = E - 1$
+repetitions, the model learns about as much as from
 
 $$
 D' = U + U R^* \left(1 - e^{-R/R^*}\right)
@@ -765,7 +839,9 @@ $$
 :eqlabel:`eq_lm_bud_effective`
 
 fresh tokens, where $R^* \approx 15.4$ is a constant that the authors
-fitted to their runs. The form is a summary of experiments and has no
+fitted to their runs. (The $E$ of this subsection counts epochs, as in
+:numref:`subsec_lm_mix_temperature`. It is not the `E` of the code, which
+is the floor $L_\infty$.) The form is a summary of experiments and has no
 derivation. Its derivative is what a planner needs. One more epoch at
 epoch $E$ adds $dD'/dE = U e^{-(E-1)/R^*}$ effective tokens, so the worth
 of an epoch, measured in epochs of fresh text, decays exponentially on a
@@ -796,13 +872,25 @@ d2l.plot(epochs, [epochs * U, eff(epochs), np.full_like(epochs,
 ```
 
 The fourth epoch is still worth 0.82 of a fresh one. The sixteenth is worth
-0.38 and the fortieth 0.08, so that twelve epochs at that stage teach as
-much as one epoch of new text. In the plot the effective tokens leave the
-dotted line of fresh data early and flatten under the dashed limit
-$U(1 + R^*) = 16.4\,U$. No number of passes over a corpus is worth more
-than reading sixteen corpora of its size once. The approach to the limit is
-expensive, too: the worth of ten epochs of fresh text takes 14.5 epochs of
-repeated text.
+0.38 and the fortieth 0.08, a twelfth of a fresh epoch. The value keeps
+falling, so from the fortieth epoch on it takes about 26 further passes to
+learn as much as from one epoch of new text, and all the passes that could
+ever follow are worth 1.2 epochs together. In the plot the effective tokens
+leave the dotted line of fresh data early and flatten under the dashed
+limit $U(1 + R^*) = 16.4\,U$. However often a corpus is read, it is never
+worth more than 16.4 corpora of its size read once. The approach to the
+limit is expensive, too: the worth of ten epochs of fresh text takes 14.5
+epochs of repeated text.
+
+When does this bite? Suppose that a budget like the largest of
+:numref:`tab_lm_bud_released`, 36 trillion tokens, had to be drawn from a
+pool of 9 trillion, about the size of the pool described in
+:numref:`subsec_lm_mix_cases`. (The pairing is ours: the budget is one
+model's and the pool another's.) That is four epochs, and by
+:eqref:`eq_lm_bud_effective` they are worth 3.7 epochs of fresh text. A
+loss of some 7% will cost no planner any sleep. The warning concerns runs
+that go into tens of epochs, and those are the runs of people with little
+text.
 
 For the budget this means that the $D$ of the contour counts effective
 tokens, while the training bill counts the tokens that are processed, $UE$.
@@ -820,10 +908,12 @@ published sets disagree by a factor of four. Whoever plans a real run fits
 the law to small runs of their own and extrapolates. We are in a position
 to try this. :numref:`subsec_lm_ref_ladder` left us the *ladder*: three
 smaller models of 25, 54 and 88 million parameters, trained with the recipe
-of the reference model, and the reference model itself. Each of the four is
-finished at about 5, 10 and 20 tokens per parameter, the two shorter
-budgets by a decay of the learning rate that branches from the stable phase
-of the run. Can twelve runs tell us the constants?
+of the reference model at half its batch, and the reference model itself.
+Each of the four is finished at about 5, 10 and 20 tokens per parameter.
+The two shorter budgets were finished by a decay of the learning rate that
+branches from the stable phase of the run, the stretch of constant
+learning rate between warmup and decay. Can twelve runs tell us the
+constants?
 
 ### The Ladder's Points
 
@@ -911,20 +1001,19 @@ def fit_law(N, D, L, init=None, seed=0):
     return (*np.exp(fit.x[:3]), *fit.x[3:])
 ```
 
-One detail of `fit_law` decides whether the intervals of this section can
-be believed, and it is easy to miss. The summed loss of a good fit is about
-$10^{-5}$ here. The two stopping rules of SciPy's L-BFGS routine are
-absolute at this scale, a gradient below $10^{-5}$ or a decrease below
-about $2 \times 10^{-9}$, so with its default settings the routine stops
-within a few iterations of the point where it started. For a single fit the
-result then depends on the starting point. For the refits below, which
-start from the main fit, it is worse. Every refit would stay close to its
-start, and the spread of the refits, which is our measure of uncertainty,
-would come out far too small. An optimizer that stops early manufactures
-confidence. The settings in `TOL` tighten both rules. The main fit then
-evaluates the objective at the 4,500 starting points of Hoffmann et al.'s
-grid and refines the eight best. Later refits start from the main fit and
-from seven random perturbations of it, and refine the best two.
+One detail of `fit_law` is easy to miss, and the rest of the section
+depends on it. The objective is tiny. A point whose residual is 0.01 in the
+logarithm contributes about $10^{-5}$ to it, and all twelve points together
+about $10^{-4}$. SciPy's L-BFGS routine stops when no component of the
+gradient exceeds $10^{-5}$, or when a step lowers the objective by less
+than about $2 \times 10^{-9}$. Neither threshold shrinks with an objective
+that is itself so small. With its default settings the routine therefore
+declares convergence early, while the fit is still close to its starting
+point, and the result depends on where it started. The settings in `TOL`
+tighten both rules by many orders of magnitude. The main fit then evaluates
+the objective at the 4,500 starting points of Hoffmann et al.'s grid and
+refines the eight best. We shall meet the stopping rules again when the
+fit is repeated many times.
 
 ```{.python .input #budgets-fitting-the-chinchilla-form-2}
 %%tab pytorch
@@ -944,18 +1033,19 @@ residual and at the floor. The residual is 0.05 nats, several times the
 seed spread of 0.012 nats that the small preset showed in
 :numref:`subsec_lm_ref_noise`. The points do not scatter about the fitted
 surface by chance alone. Over this range they do not quite have its shape.
+Most of the misfit sits in two points, the shortest and the longest budget
+of the reference model, which is also the one size that was trained at
+twice the batch of the others.
+
 And a floor of 2.89 lies only 0.125 nats below the best model of the ladder.
 It says that no model, however large and however long it is trained, could
-improve on our 138 million parameters by more than an eighth of a nat.
-Nobody who has used a larger model will believe that. With so high a floor
-the remaining losses are small, and the exponents must be steep to produce
-them. A lower floor with gentler exponents might describe the twelve points
-almost as well. Whether it would is a question that we can put to the
-procedure itself.
-
-(The call `d2l.show_ladder_label` at the top of this cell and of the
-following ones prints a warning when the points are a stand-in for the
-ladder. Here it prints nothing.)
+improve on our 138 million parameters by more than an eighth of a nat. That
+is hard to believe. The last step of the ladder alone, from 88 to 138
+million parameters at about twenty tokens each, lowered the loss by 0.15
+nats. With so high a floor the remaining losses are small, and the
+exponents must be steep to produce them. A lower floor with gentler
+exponents might describe the twelve points almost as well. Whether it would
+is a question that we can put to the procedure itself.
 
 ### Recovery of Known Exponents
 
@@ -965,7 +1055,14 @@ Would the procedure find the exponents again? This is a question about the
 procedure and about the design, that is, about which sizes and budgets
 were run. It can be answered without training anything. The cell simulates
 200 ladders at the same twelve pairs $(N, D)$, with Gaussian noise of the
-size of the residual, and refits each.
+size of the residual, and refits each. A refit does not repeat the search
+over the grid. It starts from the fitted constants and from seven random
+perturbations of them, and refines the best two.
+
+This is where the stopping rules matter most. All refits start in the
+same place. If they stopped early they would all stay near it, and their
+spread, which is our measure of uncertainty, would come out far too small.
+An optimizer that stops early manufactures confidence.
 
 ```{.python .input #budgets-recovery}
 %%tab pytorch
@@ -980,13 +1077,14 @@ for j, name in enumerate(('α', 'β')):
           f'90% range [{lo:.2f}, {hi:.2f}]{pinned}')
 ```
 
-In the median the procedure is right: 0.74 for $\alpha$ and 0.84 for
-$\beta$, against 0.74 and 0.82. But we have one ladder, which is one draw,
-and the draws are far apart. Nine in ten of the recovered values of
-$\alpha$ lie between 0.04 and 2.44, a factor of sixty. The token exponent
-$\beta$ is held between 0.63 and 1.04, which is better and still a range of
-0.4. The cell reports both as not pinned, by its rule that a 90% range
-should be no wider than 0.3.
+In the median the refits return what was put in: 0.74 for $\alpha$ and
+0.84 for $\beta$, against 0.74 and 0.82. This is no great feat, since
+every refit started at the true constants. And we have one ladder, which
+is one draw, and the draws are far apart. Nine in ten of the recovered
+values of $\alpha$ lie between 0.04 and 2.44, a factor of sixty. The token
+exponent $\beta$ is held between 0.63 and 1.04, which is better and still
+a range of 0.4. The cell reports both as not pinned, by its rule that a
+90% range should be no wider than 0.3.
 
 The difference between the two exponents has a plain cause. The tokens of
 the ladder vary by a factor of 25, and every size is seen at three budgets.
@@ -995,8 +1093,8 @@ power law is nearly a straight line in $\log N$. A line has two parameters,
 and the law spends three on it: the floor $L_\infty$, the constant $A$ and
 the exponent $\alpha$. They can be traded against each other with little
 change in the fit. Note how generous the test was. The law was true by
-construction, the noise was Gaussian, and the exponent could still not be
-recovered.
+construction, the noise was Gaussian, every refit started from the true
+constants, and the exponent could still not be recovered.
 
 ### Intervals for the Exponents
 
@@ -1049,7 +1147,9 @@ budget, the largest model with the most tokens. We withhold it, fit the
 other eleven points with a full search, and predict the twelfth. The
 interval comes from the bootstrap resamples that happened not to contain
 the point, each with noise of the size of the residual added to its
-prediction.
+prediction. It is less clean than the prediction: those refits started
+from the fit to all twelve points, and so the interval is not quite blind
+to the point that it is meant to cover.
 
 ```{.python .input #budgets-withheld}
 %%tab pytorch
@@ -1072,18 +1172,21 @@ The prediction is 3.10 nats, the measurement 3.015, and the interval from
 side, for a run with nearly twice the tokens of any run that it saw. The
 same fit could not tell an exponent of 0.1 from an exponent of 2. Both
 statements hold at once, and the trade-off between floor, constant and
-exponent is the reason. Many combinations of the three describe almost the same
-surface over the region of the data. They agree about
-losses there and nearby, and they disagree about the constants. A scaling
-law fitted to a small ladder is a fair predictor of losses and a poor
-witness to its own constants.
+exponent is the reason. Many combinations of the three describe almost the
+same surface over the region of the data. They agree about losses there
+and nearby, and they disagree about the constants. A scaling law fitted to
+a small ladder is a fair predictor of losses and a poor witness to its own
+constants.
 
 We should not make too much of the prediction either. Its interval is
-0.14 nats wide on either side, which is the difference between two
-adjacent sizes of the ladder. And in the plot the fitted curves of the
+0.14 nats wide on either side, which is the difference between the two
+largest sizes of the ladder. And in the plot the fitted curves of the
 three larger sizes lie within about a tenth of a nat of each other at the
 right edge. The fit expects little from further size, and the withheld run
-did better than that.
+did better than that. The fit to all twelve points expects no more. We
+noted that it misses this very point, and it does so by nearly as much. A
+fit that minimizes absolute deviations does not bend toward a single
+point, whether it sees the point or not.
 
 ### Plateau Points
 
@@ -1094,10 +1197,18 @@ two for each size, and the output calls them *plateau points*. It is
 tempting to use them: twenty points in place of twelve, at no cost. But a
 model whose learning rate has not decayed is not a finished model. In the
 reference run the decay alone lowered the loss by about 0.11 nats
-(:numref:`sec_lm_reference_model`). :citet:`kaplan2020scaling` read the
-losses of their short budgets from such checkpoints, and mainly for this
-reason they concluded that data helps less than it does
-(:numref:`sec_scaling-laws`). The cell adds the eight states to the fit.
+(:numref:`sec_lm_reference_model`), nine times the seed spread.
+
+The warning is an old one. :citet:`kaplan2020scaling` read the losses of
+their short budgets off the intermediate checkpoints of one long schedule,
+and Hoffmann et al. pointed out that such losses are too high and make
+data look less useful than it is (:numref:`sec_scaling-laws`). Later
+reanalyses attribute most of the disagreement between the two studies to
+other causes, among them whether the embedding was counted and how the
+small models were tuned
+:cite:`Pearce.Song.2024,Porian.Wortsman.Jitsev.ea.2024`. That an
+unfinished point is biased is not in dispute. The cell adds the eight
+states to the fit.
 
 ```{.python .input #budgets-plateau}
 %%tab pytorch
@@ -1116,12 +1227,16 @@ else:
           f'({shift[1] / sd[1]:+.1f} SDs)')
 ```
 
-With the plateau points $\alpha$ jumps from 0.74 to 2.45, which is 2.1
-standard deviations of the bootstrap, and $\beta$ falls from 0.82 to 0.63,
-which is within its spread. As in the study of Kaplan et al., the
-unfinished points make tokens look less useful, and here they also triple
-the size exponent. A point enters a scaling fit as a finished run or not at
-all.
+With the plateau points $\alpha$ moves from 0.74 to 2.45 and $\beta$ from
+0.82 to 0.63. Neither move settles anything. The new $\alpha$ is the upper
+end of the bootstrap interval that we computed without the plateau points,
+and the new $\beta$ lies well inside its interval. The output counts 2.1
+standard deviations for $\alpha$, but for an interval as lopsided as this
+one a standard deviation is a poor yardstick. A ladder that cannot name
+its exponents cannot show a bias in them either. The case against the
+plateau points is the direct one: 0.11 nats between an unfinished model
+and a finished one, which is more than twice the residual of the fit. A
+point enters a scaling fit as a finished run or not at all.
 
 ### The Lifetime Optimum under the Ladder's Fit
 
@@ -1167,8 +1282,9 @@ above that the optimal size falls with the demand for any positive
 exponents, so it does in each of the 946 usable fits. The ladder adds
 nothing to this statement and takes nothing away from it. What we wanted
 from the ladder is the level, and here the intervals speak plainly. Without
-demand the optimal ratio lies between 4.5 and 393. At $10^{12}$ tokens it
-lies between 177 and 10,742. Every row spans a factor of more than forty.
+demand the optimal ratio lies between about 5 and 400. At $10^{12}$ tokens
+it lies between about 200 and 11,000. Every row spans a factor of more
+than forty.
 
 The first row needs a warning. It says that the cheapest route to a loss of
 3.015 is a model of 258 million parameters with 23 tokens each, which is
@@ -1190,34 +1306,23 @@ five in size. Hoffmann et al. trained more than 400 models over a range of
 more than two hundred in size, and two readings of their runs still differ
 by a factor of four.
 
-The measured half of the section has a limit of its own. The decode rates,
-the 918 GB/s, the 0.85 microseconds per kernel and the MFU of 0.55 are
-numbers about one kind of GPU, and the lifetime optimum inherited all of
-them. On another accelerator the bandwidth, the peak and their ratio are
-different, a large model is spread over several devices, and the optimum
-moves again. One more quantity was held fixed that is not fixed: a smaller
-model may need a longer prompt or more tokens of reasoning for the same
-task, which raises the very demand that made it attractive. What the rates
-depend on is the subject of :numref:`chap_lm_hardware`.
-
 ## Summary
 
 A model is paid for twice, in training and for every token that it
 generates. When both bills are counted, the cheapest model that reaches a
-given loss is smaller and reads more tokens per parameter than the rule for
-training compute prescribes, and the first-order condition
+given loss is smaller and reads more tokens per parameter than the training
+rule prescribes, and the first-order condition
 $\alpha\Delta_N = \beta\Delta_D\,(1 + D_{\textrm{inf}}/3D)$ says by how
 much. The minimum is shallow, with a wall on the side of small models, and
-the two published sets of constants place it a factor of four apart. In
-GPU-seconds a generated token costs more than its FLOPs suggest, because
-decoding is bound by memory and, at batch 1, by a fixed cost per kernel; on
-our card this moved the optimum a further sixth to a fifth toward small
-models. Repeated text loses value with every epoch and is never worth more
-than about sixteen corpora of fresh text. Fitted to our twelve runs, the
-law predicted a withheld loss to 0.08 nats and left its exponents and the
-optimal ratio undetermined over nearly two orders of magnitude: a small
-ladder can check the form of a scaling law, and it cannot supply the
-constants.
+the two published sets of constants disagree about its tokens per
+parameter by a factor of four. Decoding is bound by memory: in seconds of
+our GPU a generated token cost about as much as a training token, not a
+third of one, which moved the optimum a further sixth to a fifth toward
+small models. Repeated text loses value with every epoch and is never worth
+more than about sixteen corpora of fresh text. Fitted to our twelve runs,
+the law predicted a withheld loss to 0.08 nats and left its exponents
+undetermined: a small ladder can check the form of a scaling law, and it
+cannot supply the constants.
 
 ## Exercises
 
@@ -1279,16 +1384,29 @@ constants.
        candidate point to the twelve pairs $(N, D)$, simulate, and compare
        the 90% ranges of $\alpha$.
 
+1. **A premature stop.** Rebind `TOL = dict(maxiter=5000)`, so that
+   SciPy's default stopping rules apply, and run the recovery cell again
+   without refitting `params`.
+    1. How wide are the 90% ranges of the two exponents now? Compare them
+       with the ranges in the text.
+    1. The simulated ladders are the same as before. Why are the ranges
+       narrower, and which of the two results should you believe?
+    1. A paper reports a scaling exponent with a narrow bootstrap interval.
+       Which details of the fit would you ask for before you believe the
+       interval?
+
 1. **The optimum under other prices.** The optimum in GPU-seconds used an
    MFU of 0.55, a serving batch of 32 and $\eta = 0.77$.
-    1. Recompute the three ratios of the table for an MFU of 0.3 (scale
-       `train.seconds` by $0.55/0.3$) and for $\eta = 0.5$. Which of the two
-       matters more, and why do they act in opposite directions?
+    1. Recompute the three ratios of the table for an MFU of 0.3 (rebind
+       `train = train._replace(seconds=train.seconds * 0.55 / 0.3)`) and,
+       separately, for $\eta = 0.5$. Which of the two matters more, and
+       why do they act in opposite directions?
     1. Replace the batch of 32 by 1 and by 128 in `decode_seconds`. Explain
        the direction of the change with the two terms of $t_{\textrm{mem}}$.
-    1. Derive the size at which the fixed cost of the kernels equals the
-       time of the bytes in :eqref:`eq_lm_bud_step`, and evaluate it for a
-       compiled step with 250 kernels.
+    1. The text states that below about 400 million parameters a batch-1
+       step consists mostly of kernels starting. Is this still true of the
+       compiled step? Use the second table of the anatomy cell, and say
+       what the answer means for the reference model.
 
 1. **Active and total parameters.** In a mixture-of-experts model each
    token passes through a small part of the feed-forward weights, so the
@@ -1308,9 +1426,8 @@ constants.
     1. Fit the fifteen points with `fit_law` and compute bootstrap
        intervals for $\alpha$ and $\beta$ as in this section.
     1. Give three reasons why these exponents cannot be compared with those
-       of the ladder, even where the intervals overlap. Consider the unit
-       of the loss, the corpus, the parameters that $N$ counts, and the two
-       decimals to which the losses were printed.
+       of the ladder, even where the intervals overlap. Consider what each
+       of the two fits measured, and how.
 
 <!-- slides -->
 
@@ -1461,8 +1578,8 @@ structure, never a property of real models.
 ::: {.col}
 - The two published fits are readings of the same runs and differ by a
   factor of about four in the optimal ratio at every demand.
-- Up to about $7 \times 10^{11}$ generated tokens this is more than a
-  tenfold change of the demand does to either curve.
+- Up to about $7 \times 10^{11}$ generated tokens, a tenfold error in the
+  demand moves the optimal ratio by less than the choice of fit does.
 - No single optimal ratio can be named. A comparison of two designs that
   flips between the fits is undecided.
 :::
@@ -1493,9 +1610,9 @@ $$r_{\textrm{dec}} = \frac{b}{\max(t_{\textrm{mem}},\, t_{\textrm{cmp}})}, \qqua
 ::: {.slide title="Measured Rates against the Roofline"}
 [Measured inference cost]{.kicker}
 
-One RTX 4090; 1,024 cached tokens, 128 decoded; eager PyTorch step replayed
-as a CUDA graph; `r2` is the reference model. Roofline at the 918 GB/s
-that a large copy reaches.
+One RTX 4090; 1,024 cached tokens, 128 decoded; the step is plain PyTorch
+without fusion ("eager"), replayed as a CUDA graph; `r2` is the reference
+model. Roofline at the 918 GB/s that a large copy reaches.
 
 @!budgets-decode-rates[out=1]
 
@@ -1546,7 +1663,7 @@ $$t_{\textrm{step}} \approx \frac{Nw + Tk}{\beta_{\textrm{mem}}} + n_k\,c$$
 :::
 :::
 
-::: {.slide title="Two Constants of the Card, Two Tables" layout="tall-output"}
+::: {.slide title="Kernel Starts Dominate Small Models at Batch 1" layout="tall-output"}
 [Measured inference cost]{.kicker}
 
 Times in ms; `kernels` counts the GPU operations of one step; dedicated is
@@ -1566,16 +1683,19 @@ within about 5% of its bytes.
 [Measured inference cost]{.kicker}
 
 Both bills in seconds of one RTX 4090: training at the reference run's
-utilization, scaled in proportion to $N$; decoding at batch 32 from the
-roofline times the fraction $\eta$ that the 4B model reached.
+utilization, scaled in proportion to $N$; decoding at batch 32, as a busy
+server would, from the roofline times the fraction $\eta$ that the 4B
+model reached.
 
 @!budgets-measured-optimum
 
 ::: {.d2l-note}
-Training used 0.55 of the peak arithmetic; decoding at batch 32 uses less
-than a tenth, so a generated token weighs more than a third of a training
-token. The optimal model is a sixth to a fifth smaller at $10^{12}$ and
-$10^{13}$ tokens. The size of the shift belongs to this card and batch.
+For the 4B model a generated token takes 0.6 ms and a training token at
+the reference run's utilization about 0.5 ms: about equal, where the FLOP
+count said a third. Only the part that grows with $N$ moves the optimum,
+about 0.7 of a training token, so the optimal model is a sixth to a fifth
+smaller at $10^{12}$ and $10^{13}$ tokens. The size of the shift belongs to
+this card and batch.
 :::
 :::
 
@@ -1610,16 +1730,18 @@ tokens per parameter: twelve points, five constants, seven degrees of
 freedom.
 
 - **Procedure of Hoffmann et al.:** fit $\log\mathcal{L}$ with a Huber
-  loss, L-BFGS from a grid of 4,500 starts, keep the best.
-- **Pitfall:** the summed loss is about $10^{-5}$, and default stopping
-  rules are absolute at that scale. Refits that stop near their start make
-  every interval too narrow.
+  loss; evaluate a grid of 4,500 starts and refine the eight best with
+  L-BFGS.
+- **Pitfall:** the objective is about $10^{-4}$, and SciPy's default
+  stopping thresholds do not shrink with it. Refits that stop near their
+  common start make every interval too narrow.
 
 @!budgets-fitting-the-chinchilla-form-2
 
 ::: {.d2l-note .warn}
-A floor of 2.89 nats, 0.125 below our best model, is not credible, and the
-residual is several times the seed spread of 0.012 nats.
+A floor of 2.89 nats, 0.125 below our best model, is hard to believe: the
+last step in size alone gained 0.15 nats. The residual is several times
+the seed spread of 0.012 nats.
 :::
 :::
 
@@ -1647,8 +1769,9 @@ contains almost everything confirms nothing.
 ::: {.col}
 - **Withheld:** the reference model at its full budget; the other eleven
   points are fitted with a full search.
-- **Result:** predicted 3.10 nats with an interval of 2.96 to 3.25,
-  measured 3.015.
+- **Result:** predicted 3.10 nats, measured 3.015, an error of 0.08. The
+  interval of 2.96 to 3.25 comes from refits that started at the
+  twelve-point fit.
 - **Reading:** many combinations of floor, constant and exponent describe
   the same surface near the data. They agree about losses and disagree
   about constants.
@@ -1671,9 +1794,10 @@ points**: more data for the fit, at no cost.
 
 ::: {.d2l-note .warn}
 A model whose learning rate has not decayed is not finished: in the
-reference run the decay alone was worth about 0.11 nats. The unfinished
-points make tokens look less useful and triple the size exponent, the error
-of the first published scaling study.
+reference run the decay alone was worth about 0.11 nats, nine times the
+seed spread. The exponents move, but only within intervals that were
+already too wide to show a bias. The 0.11 nats are the case against
+plateau points.
 :::
 :::
 
@@ -1700,15 +1824,16 @@ on the reference model's size follows.
    floor. Without demand, how are they divided, and why?
 2. Reading 277 MB of weights at 918 GB/s takes 0.30 ms. Why does the
    reference model's batch-1 step take 1.34 ms?
-3. A corpus is read for 40 epochs. How many more epochs equal one epoch of
-   fresh text?
+3. After 40 epochs over a corpus, how many further epochs teach as much
+   as one epoch of fresh text?
 
 ::: {.d2l-note .fragment .fade-up}
 1. $\alpha\Delta_N = \beta\Delta_D$ gives $\Delta_N = 0.31 \cdot 0.28/0.62 = 0.14$
    and $\Delta_D = 0.17$: the larger exponent takes the smaller share.
-2. 770 kernels at 0.85 µs add 0.66 ms, and real kernels cost about half a
-   microsecond more than empty ones.
-3. About twelve: the marginal epoch is worth $e^{-39/15.4} = 0.08$.
+2. 770 kernels at 0.85 µs add 0.66 ms, and the step takes about half a
+   microsecond more per kernel than this count explains.
+3. About 26. The 40th epoch is worth $e^{-39/15.4} = 0.08$ and the value
+   keeps falling: all later epochs together are worth 1.2.
 :::
 :::
 
@@ -1720,8 +1845,8 @@ on the reference model's size follows.
 | lifetime cost | $N(6D + 2D_{\textrm{inf}})$ at a target loss | smaller model, more tokens per parameter |
 | optimum | $\alpha\Delta_N = \beta\Delta_D(1 + D_{\textrm{inf}}/3D)$ | shallow minimum, wall at $N_{\min}$ |
 | published constants | two fits of the same runs | optimal ratio differs fourfold |
-| decode step | bytes over bandwidth plus $n_k c$ | a quarter to four fifths of the roofline |
-| GPU-seconds | measured MFU and decode rate | optimum a sixth to a fifth smaller |
+| decode step, batch 1 | bytes over bandwidth plus $n_k c$ | a quarter to four fifths of the roofline |
+| GPU-seconds, batch 32 | measured MFU and decode rate | optimum a sixth to a fifth smaller |
 | repeated data | $D' \le 16.4\,U$ | 40th epoch worth 0.08 |
 | twelve-point fit | five constants | loss predicted, exponents not pinned |
 :::

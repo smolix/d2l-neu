@@ -1,0 +1,300 @@
+{
+  "schema": 1,
+  "source": "chapter_lm-pretraining/long-context.md",
+  "framework": "pytorch",
+  "provenance": {
+    "framework_version": "torch==2.11.0",
+    "d2l_lib_fingerprint": "sha256:633110240c796e26ff308a7cb594fa8d17a7392b00d944a44246b084d1d86881",
+    "venv": "lm",
+    "packages": {
+      "transformers": "transformers==5.22.2"
+    },
+    "max_inline_bytes": 0
+  },
+  "cells": {
+    "long-context-imports": {
+      "code_fingerprint": "sha256:8a0aa9231c4f1dc0ea6f972c462d387fea4e5f75503e6a4f67819f9291e2aa89",
+      "kind": "text",
+      "outputs": []
+    },
+    "long-context-imports-extra": {
+      "code_fingerprint": "sha256:e14870bcf7afc0317dc8c1d8599d4ba94fe71152dadebae34a17279bbfc91811",
+      "kind": "text",
+      "outputs": []
+    },
+    "long-context-opening": {
+      "code_fingerprint": "sha256:5e5588f15409eabb9ab3d9f4d463afa0d18f9514d3b7abdfc60a3c181dc9f1b4",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "trained window (4K): recall 85% [77%, 91%] 128-256 back, 18% [13%, 25%] 2-4K back (chance 12.5%)\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "PI at 16K, no training: loss by position 0-4K 4.89, 4-8K 4.91, 8-12K 4.91, 12-16K 4.90\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "recall at 128-256 back, query at 16K: 23% [16%, 33%]\nrecall at 8K-16K back: 10% [6%, 18%]\nreading: loss flat beyond 4K; recall above chance 128-256 back, at chance 8-16K back\n"
+        }
+      ]
+    },
+    "long-context-rope-inv-freq": {
+      "code_fingerprint": "sha256:7f353c244f5d2dfd9459bde850a35bb2962a477ed00f0b1f648471bd2840661c",
+      "kind": "text",
+      "outputs": []
+    },
+    "long-context-scheme-checks": {
+      "code_fingerprint": "sha256:843b0747dd75016e7d2a44a9986ac8910c79389b1e064501cfad43b85014c0cb",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "s = 1: max |Δ| 3.7e-09\nPI equals θ/s: True\nYaRN pairs: 9 interpolated, 12 blended, 11 untouched\nyarn_mscale(4) = 1.1386\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "vs Transformers (truncate=False): 3.7e-09; truncate=True differs by 1.0e-03\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "long-context/long-context-scheme-checks-1.svg",
+          "bytes": 28245,
+          "sha256": "sha256:8e55bb7f65e2b8bdc6af22d01c7501f56d243f194053e6d7dd94a8b23b8d002c"
+        }
+      ]
+    },
+    "long-context-attention-share": {
+      "code_fingerprint": "sha256:79c1a55d68dc9f20f3cce4e2bb79282a46186d8b13674d076deea4194d8a4005",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "F, dense attention: 1.51 / 2.19 / 3.55 GFLOP per token at 4K / 8K / 16K\nattention share: 0.45 / 0.62 / 0.77 (causal half: 0.29 / 0.45 / 0.62)\n40M of 100M tokens at 8K: -15% of the arm's compute\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "FlopCounterMode at 16K (dense scores as well): ratio 1.000\n16K windows, no document mask: ×2.35 the FLOPs of 4K windows\n"
+        }
+      ]
+    },
+    "long-context-recall-task": {
+      "code_fingerprint": "sha256:880aedac86da6fb9f5256b5f44722c4a593dbf12e3cfa1e359c806c072d31b22",
+      "kind": "text",
+      "outputs": []
+    },
+    "long-context-task-checks": {
+      "code_fingerprint": "sha256:12e53768ec5e1916c985e5e2dbb481e7de27ea8aba68714de5d264bb2dc8a322",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "window: 16,384 tokens, 8 needles, gaps 34 to 16,000; 359 keys, 1,829 values\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "oracle copier: 100%, 100% at 4K, 16K; the pilot checks hold at both\n"
+        }
+      ]
+    },
+    "long-context-format-table": {
+      "code_fingerprint": "sha256:ddb6bc7796e5733aa33f1717eb0dc2d8bf9f0373176f31bcf524380ed15d44b8",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "          model          template           one-hop   template − one-hop\n         oracle 1.00 [0.98, 1.00] 1.00 [0.98, 1.00] +0.00 [+0.00, +0.00]\n             t1 0.02 [0.01, 0.05] 0.44 [0.37, 0.51] -0.42 [-0.49, -0.35]\n             r2 0.13 [0.09, 0.18] 0.69 [0.63, 0.75] -0.56 [-0.64, -0.48]\nQwen3-0.6B-Base 0.99 [0.97, 1.00] 0.97 [0.94, 0.99] +0.02 [+0.00, +0.04]\n"
+        }
+      ]
+    },
+    "long-context-reach-train": {
+      "code_fingerprint": "sha256:adf998e56287d6c16e22e0be4b72f8a71ca6579f405412dd49435e31884f4815",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "copying appears between steps 509 and 1,017 (t1) and by step 1,000 (r2)\nr2 reach at 4K (steps 1,000 → 6,000): 1,024, 1,024, 1,024, 1,024, 2,048; non-decreasing\nr2 recall 256-1K back, step 6,000 − step 1,000: +0.10 [+0.07, +0.13] (paired by query)\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "long-context/long-context-reach-train-1.svg",
+          "bytes": 60031,
+          "sha256": "sha256:311c974109d70181719b01931fd15e9ae6afcdd1e8f4e0c38688df47a476ec55"
+        }
+      ]
+    },
+    "long-context-measures": {
+      "code_fingerprint": "sha256:6e23ceaee17d1e23afe2ffdce8a9c9ddf78badbd217df9fb2ba702151cd4027f",
+      "kind": "text",
+      "outputs": []
+    },
+    "long-context-measure-checks": {
+      "code_fingerprint": "sha256:a5b217aeadd0283e5b3bc2b21ae73a1befda7285f510955a7ed0620dd2850ec6",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "bucket means average to the total: |Δ| 0.0e+00\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "long-context gain: oracle +7.62 nats, unigram 0.000\n"
+        }
+      ]
+    },
+    "long-context-data": {
+      "code_fingerprint": "sha256:da4cbe55f81a4626cb42b3d1fc643d15b8cadb9e59f82863bb38414afe1cc9ba",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "             part documents      tokens median length               source\nPG-19 train books       456  50,280,429        80,603           PG-19 (PD)\nlong peS2o papers       858  10,008,565        10,590    peS2o v2 (ODC-By)\n     short replay    97,699 100,001,469           615 FineWeb-Edu (ODC-By)\n PG-19 test books       100  10,624,080        74,314           PG-19 (PD)\n"
+        }
+      ]
+    },
+    "long-context-zeroshot": {
+      "code_fingerprint": "sha256:5af57406ac5162a3776d5721a9399b5aebab7a99714f6a82bd9237d3c999762d",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "        scheme loss 0-4K loss 12-16K 12-16K − 0-4K recall 128-256 recall 8-16K reach\n          none 3.55±0.07   6.13±0.08    +2.58±0.08      0.14±0.05    0.15±0.04     0\n            PI 4.92±0.07   4.94±0.07    +0.02±0.05      0.16±0.05    0.10±0.04     0\n           NTK 3.62±0.07   3.97±0.07    +0.35±0.05      0.17±0.05    0.13±0.04     0\n          YaRN 3.59±0.07   3.58±0.07    -0.01±0.04      0.81±0.05    0.12±0.04 8,192\nYaRN, mscale 1 3.61±0.07   3.62±0.07    +0.00±0.04      0.55±0.07    0.10±0.04     0\nnone at 4K (control): recall 128-256 0.78 [0.73, 0.83], 2-4K 0.18 [0.14, 0.22]; reach 1,024\nYaRN − PI, same windows: loss 0-4K -1.33 [-1.37, -1.29], recall 32-512 +0.64 [+0.60, +0.67]\nYaRN − NTK, same windows: loss 0-4K -0.03 [-0.03, -0.02], recall 32-512 +0.63 [+0.60, +0.66]\n"
+        }
+      ]
+    },
+    "long-context-schedule": {
+      "code_fingerprint": "sha256:3b77821d5cca0a9d1672eb2b06af613ee94ab266638d5924861f1f04e5d03999",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "arm        stage 1              stage 2              tokens  seeds\nPI         16K × 100M, s = 4    -                    100     3\nYaRN       16K × 100M, s = 4    -                    100     3\nYaRN-prog  8K × 40M, s = 2      16K × 60M, s = 4     100     1\n"
+        }
+      ]
+    },
+    "long-context-arms": {
+      "code_fingerprint": "sha256:c21107354fd5d3ce6e84b6cfbe577becafe4b3d1e52698b7fec716f7fa3b89cf",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "               arm     val 4K (Δ) NLL 12-16K 16K − 4K ctx near  far  reach detect.\n      PI (3 seeds) 3.060 (+0.034)      3.170 -0.021±0.003 0.67 0.25    512   8,192\n    YaRN (3 seeds) 3.040 (+0.014)      3.146 -0.020±0.003 0.80 0.26  4,096   8,192\nYaRN-prog (1 seed) 3.040 (+0.014)      3.145 -0.020±0.003 0.80 0.26  2,048   8,192\n              base 3.026 (+0.000)      4.945 +0.017±0.002 0.13 0.09      0       0\n   Qwen3-0.6B-Base              -          -            - 0.97 0.77 16,384  16,384\nYaRN-prog − YaRN, seed 0 of each (single seed): loss 12-16K +0.000 [-0.001, +0.0002]\n  near +0.00 [-0.005, +0.01], far -0.01 [-0.01, +0.001]\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "long-context/long-context-arms-1.svg",
+          "bytes": 53135,
+          "sha256": "sha256:2c48277a888156b972b912bc382731cccb99d1bfb8b6203847ba76cb24d662e5"
+        }
+      ]
+    },
+    "long-context-position": {
+      "code_fingerprint": "sha256:4d0b090049df529f7d017eb97009e98208e53ebdf5af7e3f2a78857b89bd3414",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "long-context/long-context-position-1.svg",
+          "bytes": 76021,
+          "sha256": "sha256:856804abec87ac8716477f2cd06467c4abab9f7b88019c908611687ebbd4413c"
+        }
+      ]
+    },
+    "long-context-recall-grid": {
+      "code_fingerprint": "sha256:ea094199cf2a647195e4d0f0a81c1823bf3c020431f69a4ae3e4752fee2e9a5b",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "PI: reach 512, detectable to 8,192; far − base top octave +0.07 [+0.03, +0.11]\nYaRN: reach 4,096, detectable to 8,192; far − base top octave +0.09 [+0.05, +0.13]\nYaRN-prog: reach 2,048, detectable to 8,192; far − base top octave +0.08 [+0.04, +0.12]\nPI, zero-shot: reach 0, detectable to 0\nQwen3-0.6B-Base: reach 16,384, detectable to 16,384\nQwen3-0.6B-Base at 16K by gap: 32-64 0.99 [0.96, 1.00], 64-128 0.99 [0.96, 1.00],\n  128-256 0.98 [0.95, 0.99], 256-512 0.94 [0.91, 0.97], 0.5-1K 0.93 [0.89, 0.95],\n  1-2K 0.89 [0.85, 0.93], 2-4K 0.85 [0.80, 0.89], 4-8K 0.78 [0.72, 0.83], 8-16K 0.76 [0.70, 0.81]\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "long-context/long-context-recall-grid-1.svg",
+          "bytes": 61997,
+          "sha256": "sha256:f665422f0c67dd7c172f314e1f18a08d56457376c30208685b65d0ec122f6820"
+        }
+      ]
+    },
+    "long-context-gain": {
+      "code_fingerprint": "sha256:ada58c651586888bae6b018242b7cf1ca7cf33e910f3c21b13c6d5ca2168f8d7",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "      arm   256-512    0.5-1K      1-2K      2-4K      4-8K     8-16K\n       PI 1.49±0.12 0.99±0.10 0.62±0.08 0.38±0.04 0.23±0.03 0.11±0.02\n     YaRN 1.48±0.12 0.97±0.10 0.60±0.08 0.38±0.04 0.22±0.03 0.10±0.02\nYaRN-prog 1.48±0.12 0.97±0.10 0.60±0.08 0.37±0.04 0.22±0.03 0.09±0.02\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "long-context/long-context-gain-1.svg",
+          "bytes": 39794,
+          "sha256": "sha256:1201e4b0572286ae7386a1b3610aba1e32e82b9abab3075938531211940284ff"
+        }
+      ]
+    },
+    "long-context-first-steps": {
+      "code_fingerprint": "sha256:463c64903c04a1831d66b42e35db140bd6662275d0dfb379b3538fbd7280e33e",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "      arm  seed     loss near recall  far recall     gain\n       PI     0      17M         50M not reached      17M\n       PI     1      17M         67M not reached      17M\n       PI     2      17M         67M not reached      17M\n     YaRN     0 at start    at start    at start at start\n     YaRN     1 at start    at start    at start at start\n     YaRN     2 at start    at start    at start at start\nYaRN-prog     0      50M         50M         50M      50M\n"
+        }
+      ]
+    },
+    "long-context-short-cost": {
+      "code_fingerprint": "sha256:099daacaebc32dfb9386e945296ba976b573b464f2a79f933bd18ca26f5fc6e7",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "      arm              Δ val loss                 Δ suite        Δ near recall\n       PI +0.034 [+0.033, +0.035] -0.008 [-0.013, -0.002] -0.08 [-0.10, -0.07]\n     YaRN +0.014 [+0.013, +0.015] -0.005 [-0.009, +0.000] +0.00 [-0.01, +0.01]\nYaRN-prog +0.014 [+0.013, +0.015] -0.004 [-0.010, +0.001] -0.01 [-0.02, +0.00]\n"
+        }
+      ]
+    },
+    "long-context-t1": {
+      "code_fingerprint": "sha256:5b5953b5f98f676cfc3baa31f9d76c8e16021220e7443a5d5e7e0fc830379c2e",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "               arm     val 1K (Δ) NLL 3-4K near at 4K far at 4K reach 32-64 at 1K\n      PI (5 seeds) 4.121 (+0.042)    4.061       0.47      0.25     0   0.60±0.03\n    YaRN (5 seeds) 4.083 (+0.004)    4.013       0.57      0.30   512   0.69±0.03\nYaRN-prog (1 seed) 4.083 (+0.004)    4.013       0.58      0.29   512   0.69±0.03\n              base 4.079 (+0.000)    5.295       0.13      0.12     0   0.76±0.03\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "YaRN − PI, T1 (5 seeds): loss -0.049 [-0.054, -0.043] (windows)\n  near +0.10 [+0.09, +0.11] (windows), far +0.05 [+0.04, +0.06] (windows)\nYaRN − PI, T2 (3 seeds): loss -0.024 [-0.027, -0.022] (seeds)\n  near +0.13 [+0.12, +0.15] (windows), far +0.01 [-0.003, +0.03] (seeds)\n"
+        }
+      ]
+    }
+  }
+}

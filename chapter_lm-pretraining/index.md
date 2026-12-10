@@ -1,36 +1,75 @@
 # Pretraining
 :label:`chap_lm_pretraining`
 
-The reader has trained the GPT of :numref:`sec_gpt` for an afternoon on one GPU and read its loss curve. A real pretraining run lasts days, is interrupted and resumed, spikes at hour six, runs its matrix multiplications in eight bits, is continued on new data after it finishes, and is read almost entirely from its logs. This chapter builds the parts of that run that an afternoon never exercises, and trains the reference model that later chapters shard, fine-tune, quantize and serve.
+The last language model that we trained from nothing was the small GPT of
+:numref:`sec_gpt`. It read a single text file on one GPU, and its training
+was over before anything had the time to go wrong. Since then we have
+measured models that others trained (:numref:`chap_lm_pretrained`) and
+prepared the text that such models learn from, down to the token files on
+disk (:numref:`chap_lm_data`). The step from those files to a checkpoint we
+have not yet taken. What is there in a pretraining run that so short a run
+never shows, and how would we know that each part of it works?
 
-<!-- Author brief, copied verbatim from the Language Models part plan
-(docs/llm/language_models_part_plan.md, "Chapter 4 Pretraining").
-Blueprint: docs/llm/blueprints/ch04_pretraining.md.
-The plan is a specification, not book text; this comment is replaced
-when the chapter is written.
+The architecture will not tell us, for it is the transformer that we know.
+What is new is the run. It lasts hours or days, so it is interrupted and
+must go on with the batch at which it stopped. Nobody watches it, and
+whether it went well is decided afterwards, from a log. It may compute in
+eight bits where we used sixteen, and long after it has ended it may be
+continued on new text or on longer inputs. For years this craft stayed
+inside the few laboratories that could afford such runs. Several have since
+published theirs whole, with configurations, logs and intermediate
+checkpoints, so that it can now be taught from evidence.
 
-**Label:** `chap_lm_pretraining` · 6 sections · T0 to T2 live, with one T3 job per release.
-**Hook:** The reader has trained the GPT of `sec_gpt` for an afternoon on one GPU and read its loss curve. A real pretraining run lasts days, is interrupted and resumed, spikes at hour six, runs its matrix multiplications in eight bits, is continued on new data after it finishes, and is read almost entirely from its logs. This chapter builds the parts of that run that an afternoon never exercises, and trains the reference model that later chapters shard, fine-tune, quantize and serve.
-**Route:** How does a data path stay exact across an interruption, and what does packing cost (4.1)? What do a run's logs say, and why does a run spike at a high learning rate (4.2)? When can the arithmetic drop to eight or four bits, and what must stay in sixteen (4.3)? What does a new domain cost in what the model already knew (4.4)? How is a longer window trained, and how is it measured (4.5)? Where is the optimum once the tokens the model will generate are part of the bill (4.6)?
-**Out of scope:** Optimizers, schedules and batch size (`sec_adamw`, `sec_scheduler`, `sec_muon`, `sec_batch_size`), width transfer (`sec_scaling`), the Chinchilla fit (`sec_scaling-laws`), mixed precision and gradient accumulation (`sec_memory_precision`, `sec_numerics`), clipping, EMA, z-loss and the rewind-and-skip protocol (`sec_practice`), QK-norm (`sec_transformer-block`) and QK-clip (`sec_muon`), document masks and FlexAttention (`sec_attention-scoring-functions`, `sec_windowed-linear-attention`), and position interpolation and YaRN (`sec_positional-information`) are restated in one sentence each, never re-taught. The corpus, its filtering and the tokenizer are Chapter 3 (`chap_lm_data`); multi-node execution is Chapter 6 (`chap_lm_parallelism`); memory and storage tiers are 5.4 and checkpoint I/O is 6.9; quantization for inference is 7.5 and Chapter 11.
-**Writer notes:**
-- *Running models and artifacts.* The chapter produces **the reference model**: a 138M-parameter decoder (138,442,752 parameters; 18 blocks, width 768, 12 query heads and 4 key-value heads of dimension 64, SwiGLU width 2,048, tied embeddings, RoPE base 10,000, QK-norm off, vocabulary 32,768) trained on 3.15B FineWeb-Edu tokens at context 4,096 with WSD (warmup 300 steps, stable to step 5,100, linear decay to zero at step 6,000; batch 524,288 tokens; AdamW (0.9, 0.95), weight decay 0.1, clip 1.0, z-loss 1e-4, peak learning rate 6e-4, bf16 with fp32 master weights). It is a one-off T3 job (about 1.3 to 1.7 h on 8x A100 40 GB at 35 to 45% MFU, assumed efficiency 0.9) whose outputs are uploaded once to a d2l-owned Hugging Face repository and pinned by commit hash in `DATA_HUB` (`01_interfaces.md` §3; never `main`): `lm-r2-config`, eleven bf16 checkpoints `lm-r2-s{500,1000,2000,3000,4000,4500,4800,5100,5400,5700,6000}` (276.9 MB each), the stable-phase branch point `lm-r2-s5100-state` (fp32 weights, AdamW moments, scheduler and stream state, RNG; 1.66 GB), `lm-r2-train-log`, `lm-r2-evals`, the T1 preset checkpoint and log `lm-r2t1-s1526`, `lm-r2t1-log` (25,173,376 parameters), and `lm-fwedu-val-domains`. The same job includes **the ladder**: three sizes below the reference model at two token budgets (see 4.2), with the WSD decay branched from each plateau so one run yields two finished points, committed as `lm-ladder-config`, `lm-ladder-logs` and `lm-ladder-evals`; 4.6 and assignment A5 fit it. The reduced T1 configuration everywhere is the `t1` preset (25.2M parameters, 100M tokens, about 4 to 6 minutes of compute on one 16 GB GPU). Consumers: Chapter 6 shards the reference model; 7.2 and 7.7 use it as the non-Qwen model; Chapter 11 quantizes it; 12.1 serves it; 14.1 reads its configuration. The tokenizer and the token shards are Chapter 3's (`d2l.r2_tokenizer`, `d2l.write_shards`, `d2l.TokenShards`, keys `lm-r2-tokenizer`, `lm-fwedu-val`, `lm-fwedu-shards-100m`, `lm-fwedu-manifest-4b`): byte-level BPE, vocabulary 32,768 (a multiple of 128, so no embedding padding), EOS id 0 appended per document, no BOS, 32 reserved special ids 0 to 31, shards as flat `uint16` `.bin` plus `uint32` `.idx` plus `meta.parquet` and `manifest.json` in the `d2l-corpus/1` format; ids above 65,535 (Qwen3's vocabulary in 4.4) force `uint32`.
-- *Library exports (all `#@save`, PyTorch only).* 4.1: `d2l.doc_ids_from_eos`, `d2l.PackCtx`, `d2l.PackedAttention` (a subclass of 1.2's `d2l.Qwen3Attention` with `backend` in `sdpa`, `flex`, `math` and the hooks `rope_inv_freq`, `rope_mscale`, `softcap`), `d2l.PackedGPT` (a subclass of `d2l.Qwen3GPT` with `adopt(model)` to re-wrap a loaded checkpoint), `d2l.token_weighted_loss`, `d2l.chunked_lm_loss` (canonical; 7.1 and 8.x import it, so its signature `(hidden, weight, labels, chunk=8192, z_loss=0.0, ignore_index=-100) -> (sum_loss, n_valid)` must not change), `d2l.PackedStream` (reserved name). 4.2: `d2l.PretrainConfig`, `d2l.r2_config` (presets `r2`, `r2_short`, `t1`, and the ladder presets), `d2l.wsd_lr`, `d2l.param_groups`, `d2l.pretrain`, `d2l.attn_logit_stats`, `d2l.flops_per_token`, `d2l.mfu` (6.2 and 7.6 import the last two), `d2l.load_reference_model` (reserved name), `d2l.softcap`, `d2l.make_bad_batch`, `d2l.lr_sensitivity`. 4.3: `d2l.fp8_quant`, `d2l.Fp8Linear`, `d2l.fake_quant_fp4`, `d2l.block_nmse`. 4.4: `d2l.mix_streams`, `d2l.forgetting_gain`. 4.5: `d2l.rope_inv_freq`, `d2l.yarn_mscale`, `d2l.make_recall_task`, `d2l.long_context_gain`. 4.6: none (cells only). `d2l.qk_clip_` is owned by `sec_muon` (a book-side edit, blueprints README item 19, decided 2026-10-29); it does not exist in the book today (muon.md describes QK-clip in prose only), so 4.2 ships a local copy of its contract until the `sec_muon` edit lands, then deletes it. `sec_scheduler`'s `wsd` is not `#@save`d, so 4.2 defines `d2l.wsd_lr`.
-- *Assignments.* A4 (`sec_lm_a4`, T1, 12 to 16 student hours) lives at the end of the chapter: the 4.1 data path and the 4.2 loop at the `t1` preset on the 100M-token slice, ten autograder checks with exact tolerances (packing fixtures with doc lengths [5,3,9,2], [20], [1,1,1,30] at `seq_len=8`; packed-versus-alone logits within `1e-5` and the unmasked case failing by at least `1e-3`; token-weighted accumulation within `1e-6`; resume after 37 steps bit-exact for 20 batches; world sizes 1, 2, 4 giving one multiset; `wsd_lr` at eight fixture steps within `1e-9`; the decayed-parameter name set; final validation loss inside a band of three staff seeds; throughput at least 0.9 of the staff pipeline). A5 (`sec_lm_a5`, T0, new) lives in 4.6: fit the Chinchilla form to the committed ladder logs, exponents within a tolerance set from the bootstrap over ladder points, and one lifetime-cost prediction.
-- *Compute.* GPU-hour figures in the blueprint are projections at an assumed MFU band and are labelled "to be measured"; the written chapter replaces them. The A100 40 GB PCIe part has about 38 GiB usable, 312 TFLOP/s bf16 dense and 1,555 GB/s; its 250 W cap may hold MFU below the SXM band. Native fp8 (4.3) needs an Ada or Hopper GPU, so the T1 fp8 arm runs on the build box's Ada cards and the A100 runs the simulated arms; NVFP4 and MXFP4 are simulated everywhere below Blackwell.
-- *Cross-chapter consistency.* Every downstream number in the chapter goes through 1.5's `d2l.EvalSuite` and `d2l.paired_bootstrap` (`BootstrapResult.mean`, `.ci`); losses across tokenizers are compared in bits per byte (`d2l.bits_per_byte`, 1.4); `d2l.generate` returns `list[d2l.Generation]` (use `.text`). The EOS-as-predicted-token convention of 4.1 must match 7.2's end-of-turn handling (7.2 supervises `<|im_end|>`, not the document separator). 4.3's `fake_quant_fp4` is the one FP4 simulator in the part (7.5 and Chapter 11 import it); 7.5 owns the integer and NF4 quantizers and restates 4.3's block-scaling error.
-**Teaching sources:**
-- [Stanford CS336, Language Modeling from Scratch](https://cs336.stanford.edu/), [assignment 1](https://github.com/stanford-cs336/assignment1-basics) and [assignment 3](https://github.com/stanford-cs336/assignment3-scaling): the component-by-component test discipline (A4's checks follow it) and the scaling-law assignment pattern (A5).
-- [CMU 11-711 Advanced NLP, Spring 2026](https://cmu-l3.github.io/anlp-spring2026): its pretraining and scaling-laws lectures as the audience for 4.2 and 4.6.
-- [build-nanogpt](https://github.com/karpathy/build-nanogpt) and [nanochat](https://github.com/karpathy/nanochat) (Karpathy): the incremental style, the 0.5M-token batch with accumulation, evaluation during training, and a current end-to-end small pipeline as a cross-check of the reference model's budget.
-- [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt): the public record of what moves a small-model loss, cited in `sec_muon`; 4.2's exercises point at it.
-- [Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook) and the [SmolLM3 blog](https://huggingface.co/blog/smollm3): the monitoring checklist for 4.2 and the documented multi-stage recipe (mid-training, long-context extension) for 4.4 and 4.5.
-- [OLMo](https://github.com/allenai/OLMo) and [OLMo-core](https://github.com/allenai/OLMo-core) with the [Olmo 3 release post](https://allenai.org/blog/olmo3): state and cursor handling, checkpointing and instrumentation. The open trajectory 4.4 reads is SmolLM3-3B's ([intermediate checkpoints](https://huggingface.co/HuggingFaceTB/SmolLM3-3B-checkpoints) and [training logs](https://wandb.ai/huggingface/SmolLM3-training-logs)).
-- [TorchTitan](https://github.com/pytorch/torchtitan) and the PyTorch post [Supercharging Training using float8 and FSDP2](https://pytorch.org/blog/training-using-float8-fsdp2/): the production system 4.2 and 4.3 cross-check against.
-- [How to Scale Your Model](https://jax-ml.github.io/scaling-book/): the FLOP and memory arithmetic 4.2 and 4.6 borrow (derivations only; the book's code stays PyTorch).
-- [Alex Smola's MLSS efficiency tutorial](https://alex.smola.org/posts/45-mlss-efficiency/): the lifetime-cost framing of 4.6.
-**Further Reading:** none.
--->
+We teach it on one run that a single machine can hold. The *reference
+model* of this chapter is a decoder with 138 million parameters that reads
+three billion tokens of the corpus of :numref:`chap_lm_data`. We build this
+run and then change one thing at a time. Every section meets the same
+difficulty: almost nothing that goes wrong in such a run raises an error. A
+faulty run still trains, and it still reports a loss. So we work out what a
+quantity should read before we measure it, and we set every difference
+between two runs against the difference between two runs that share
+everything but their random seed. More than once an expected effect turns
+out smaller than this yardstick, and then we say so.
+
+The chapter has three movements. The first is the run itself.
+:numref:`sec_lm_data_path` makes its input exact, so that the batch of any
+step can be produced again after a restart.
+:numref:`sec_lm_reference_model` then trains the reference model, reads its
+log column by column, and raises the learning rate until training fails,
+since a well-tuned run offers no failure to study. The second movement
+changes the run. Can its arithmetic drop to eight or four bits
+(:numref:`sec_lm_low_precision`)? What does a finished model lose of what
+it knew when it is continued on a new kind of text, and what can be done
+about it (:numref:`sec_lm_continued_pretraining`)? Does a model that was
+made to accept a window four times as long also use it
+(:numref:`sec_lm_long_context`)? The third steps back to the two numbers
+that all of this took for granted, the size of the model and the number of
+its training tokens. How should they be chosen once the tokens that the
+model will generate are counted as well (:numref:`sec_lm_budgets`)?
+
+The ingredients of the recipe are not taught again. We assume AdamW and the
+schedule of its learning rate (:numref:`sec_adamw`,
+:numref:`sec_scheduler`), mixed precision
+(:numref:`sec_memory_precision`) and rotary positions
+(:numref:`subsec_pos-rope`). We also assume the rule for dividing a
+training budget between parameters and tokens (:numref:`sec_scaling-laws`)
+and paired error bars (:numref:`sec_lm_eval_suites`). Each is restated in a
+clause where it is used. Everything here happens on one machine:
+:numref:`chap_lm_hardware` looks at what the machine contributes to the
+cost of a token, and :numref:`chap_lm_parallelism` at runs that span many.
+Fine-tuning waits for :numref:`chap_lm_finetuning`, and rounding a finished
+model for inference for :numref:`chap_lm_compression`.
+
+The machine has four GPUs of 24 GB. The longest job, the reference run,
+held all four for an evening, and most of the others took minutes to hours
+on one. Each was run once, and its logs, checkpoints and evaluations are
+published with the book: nobody should need four GPUs to read a chapter,
+timings must come from a GPU that does nothing else, and later sections
+must start from the same weights. A notebook downloads the results,
+refuses them if their configuration differs from the call on its page, and
+repeats what is cheap.
+Many of its checks are equalities that run on a CPU in seconds, and the
+rest fits on one GPU with 24 GB.
 
 ```toc
 :maxdepth: 2
@@ -42,3 +81,123 @@ continued-pretraining
 long-context
 budgets
 ```
+
+## Resources and Further Reading {.unnumbered}
+
+The resources below accompany the sections of this chapter, and each names
+the section it goes with. All are freely accessible online. If you read only
+three, take build-nanogpt for a run that grows from an empty file, the Smol
+Training Playbook for a run of real size as its authors ran it, and How
+to Scale Your Model for the arithmetic. The chapter has no notebook of
+further reading.
+
+**Courses**
+
+- [Stanford CS336: Language Modeling from Scratch](https://cs336.stanford.edu/) builds a language model piece by piece and tests every piece. Its [first assignment](https://github.com/stanford-cs336/assignment1-basics) ends in a training loop with checkpoints, the ground that :numref:`sec_lm_data_path` and :numref:`sec_lm_reference_model` cover, and its [assignment on scaling](https://github.com/stanford-cs336/assignment3-scaling) has students request small runs from a training service and fit a scaling law to them, the exercise that :numref:`sec_lm_budgets` carries out on twelve runs of our own.
+- [CMU 11-711: Advanced Natural Language Processing](https://cmu-l3.github.io/anlp-spring2026) gives a lecture to pretraining and one to scaling laws, a shorter route through the questions of :numref:`sec_lm_reference_model` and :numref:`sec_lm_budgets`.
+
+**Training runs in the open**
+
+- Andrej Karpathy's [build-nanogpt](https://github.com/karpathy/build-nanogpt) starts from an empty file and arrives, one commit and one stretch of video at a time, at a reproduction of the 124M-parameter GPT-2, with gradient accumulation, several GPUs and evaluation during training. Watch it beside :numref:`sec_lm_reference_model`. His [nanochat](https://github.com/karpathy/nanochat) carries the same style through a whole small pipeline, from the tokenizer to a model that one can talk to.
+- [modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt) keeps the record of a public contest: who trains a small language model to a fixed validation loss in the shortest time. Its history shows which changes to a recipe shorten a run, the Muon optimizer of :numref:`sec_muon` among them, and it is the place to look before the last exercise of :numref:`sec_lm_reference_model`.
+- The [Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook) tells how the 3B-parameter SmolLM3 was trained, by the people who trained it, including the checks that they made before and during the run. It is a longer companion to :numref:`sec_lm_reference_model`.
+- The [SmolLM3 blog post](https://huggingface.co/blog/smollm3) gives the same recipe in short: three stages of pretraining, then two stages that lengthen the window and a stage of training on reasoning traces. The [intermediate checkpoints](https://huggingface.co/HuggingFaceTB/SmolLM3-3B-checkpoints) of these stages are public. :numref:`sec_lm_continued_pretraining` reads six of them, one per stage, for what each stage gained and what it cost on general text. The two long-context stages are the full-scale counterpart of :numref:`sec_lm_long_context`.
+- [OLMo-core](https://github.com/allenai/OLMo-core) is the training code behind the OLMo models, whose reports are the source of the setting of Adam's epsilon and of the repeated n-gram filter in :numref:`sec_lm_reference_model`. Read its data loading and its checkpointing next to the stream of :numref:`sec_lm_data_path`.
+
+**Systems and arithmetic**
+
+- [TorchTitan](https://github.com/pytorch/torchtitan) is PyTorch's platform for pretraining at scale. Its data pipeline, with packing and a state that can be checkpointed, and its training loop are the production counterparts of :numref:`sec_lm_data_path` and :numref:`sec_lm_reference_model`.
+- The [FlexAttention post](https://pytorch.org/blog/flexattention/) introduces the interface through which :numref:`sec_lm_data_path` hands its document mask to the attention kernel. Document masks are among its examples, and so is the soft cap on attention scores that :numref:`sec_lm_reference_model` tries as a remedy.
+- [Supercharging Training using float8 and FSDP2](https://pytorch.org/blog/training-using-float8-fsdp2/) measures fp8 training with [`torchao`](https://github.com/pytorch/ao), the library that :numref:`sec_lm_low_precision` uses for two of its runs, on models of 1.8 to 405 billion parameters, and reports a higher throughput at an unchanged loss. Our small model shows the opposite in speed. Read the post after the section and work out what differs, the baseline included.
+- [How to Scale Your Model](https://jax-ml.github.io/scaling-book/) counts the operations and the bytes of a transformer in training and in inference and sets them against what an accelerator offers. Its chapters on transformers and on inference go with the FLOP count of :numref:`sec_lm_reference_model` and the decode roofline of :numref:`sec_lm_budgets`.
+- The slides of the tutorial [Efficiency in LLMs](https://alex.smola.org/posts/45-mlss-efficiency/) treat prefill and decode, rooflines and the eight-bit and four-bit number formats from the side of inference, the second of the two costs that :numref:`sec_lm_budgets` adds up.
+
+<!-- slides -->
+
+::: {.slide}
+::: {.cover}
+[Dive into Deep Learning · §21]{.kicker}
+
+One pretraining run, built and then varied<br>
+**data path · reference run · low precision · continued pretraining · long context · budgets**
+:::
+:::
+
+::: {.slide title="A Short Run Shows Almost Nothing of a Pretraining Run"}
+[The problem]{.kicker}
+
+Our last GPT trained on one text file in under a minute. A pretraining run
+has the same architecture and a different life.
+
+::: {.d2l-note .warn}
+Little that goes wrong in such a run raises an error. A faulty run still
+trains, and it still reports a loss.
+:::
+
+| a pretraining run | what has to be right |
+|---|---|
+| lasts hours or days and is restarted | the batch of every step, the same before and after a restart |
+| is watched by nobody | a log whose columns have values predicted in advance |
+| may compute in eight or four bits | which tensors tolerate it, and what a step gains |
+| is continued on new text or on longer inputs | what the model keeps, and whether it uses the length |
+| has a budget | how large a model, and how many tokens |
+:::
+
+::: {.slide title="One Reference Run, and a Small Preset for the Rest"}
+[Running example]{.kicker}
+
+Every section works on the same two models, trained on the token files of
+the data chapter with one recipe.
+
+::: {.d2l-note}
+The yardstick of the chapter: three seeds of the small preset end within
+about 0.01 nats of each other. A difference between two runs counts only
+when it is several times this spread, or has an interval that excludes zero.
+:::
+
+| | reference model | small preset |
+|---|---|---|
+| parameters | 138M | 25M |
+| training tokens | 3.15B | 100M |
+| window | 4,096 tokens | 1,024 tokens |
+| one run | four 24 GB GPUs, about four hours | one GPU, minutes |
+| used for | the run that is read, varied and reused | seeds, grids, runs made to fail |
+:::
+
+::: {.slide title="By the End of This Chapter You Can"}
+[Goals]{.kicker}
+
+- write a data stream whose batch at step $t$ depends on the files, the
+  seed and $t$ only, and test it with equalities;
+- predict the columns of a training log before the run, and tell collapsed
+  attention from slow learning;
+- say which tensors of a step can be cast to eight or four bits, and bound
+  the speedup from a profile;
+- continue a finished model on new text, read gain against forgetting, and
+  use replay to forget less;
+- extend a context window and measure whether the model uses it;
+- find the model size that is cheapest over training and use, and say what
+  a dozen runs can decide about a scaling law.
+
+**Idea:** compute what a quantity should read before measuring it, and read
+every difference between two runs against the spread between seeds.
+
+**Uses:** AdamW and warmup-stable-decay; mixed precision; rotary positions;
+the compute-optimal rule; paired error bars.
+:::
+
+::: {.slide title="Three Movements: the Run, Changes to It, Its Budget"}
+[Chapter map]{.kicker}
+
+Six sections in three movements. The next chapter turns to the hardware
+that sets the rates measured here.
+
+| movement | section | question |
+|---|---|---|
+| the run | The Pretraining Data Path | which batch does step $t$ see, after any restart and on any number of GPUs? |
+| | The Reference Pretraining Run | what should each column of the log read, and what does a failure look like? |
+| changes to it | Low-Precision Training | can the matrix products run in eight or four bits, and what does a step gain? |
+| | Continued Pretraining and Mid-Training | what does a new domain cost in what the model knew, and what does replay save? |
+| | Long-Context Training | does a model that accepts a longer window use it? |
+| its budget | Training Budgets beyond the Compute Optimum | how large a model, once the tokens it will generate are counted? |
+:::

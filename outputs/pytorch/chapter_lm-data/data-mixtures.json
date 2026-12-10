@@ -89,7 +89,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-temperature-1.svg",
           "bytes": 52783,
-          "sha256": "sha256:df0a67362009b27bc9156299f57340bfc403a6f696ed1a9196e052a1bb43c19a"
+          "sha256": "sha256:8873f0c662eb80abade0a61c6123ba51d6f1cb2515ef411eb84f4007f3ea411c"
         }
       ]
     },
@@ -183,7 +183,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-opening-plot-1.svg",
           "bytes": 32398,
-          "sha256": "sha256:ea40206152e0fc9c9320b542d66460a9dca1c1c1478ef2875c0af4c1609622e3"
+          "sha256": "sha256:306598365bb5408be5fb0f591a7314d043d9c28a039bbdc69d4c4e8f7263266b"
         }
       ]
     },
@@ -211,7 +211,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-regression-1.svg",
           "bytes": 73142,
-          "sha256": "sha256:958de303f7034b8ee3c16be26fd6c7e4dc5325fa1c7e119d0f3f8b44d0a73dc8"
+          "sha256": "sha256:176fa196db4a49c11305eb339556e0359aea587e6099fc88d0d8d4ca78499a8f"
         }
       ]
     },
@@ -272,7 +272,7 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-arms-1.svg",
           "bytes": 26334,
-          "sha256": "sha256:30b73dbbed7bb9c615896e35072d761c5c1509b72432e317316affc5aa5f8098"
+          "sha256": "sha256:c3e9156a8f8f93c4617b8d5ad3439931aa266aa60824021f7eb71c2fc028fcef"
         }
       ]
     },
@@ -290,12 +290,12 @@
           "mime": "image/svg+xml",
           "asset": "data-mixtures/data-mixtures-staged-1.svg",
           "bytes": 57875,
-          "sha256": "sha256:b2e6648f7138745ef1fa82a5789b038406b315f1de8c32504812385e945200e5"
+          "sha256": "sha256:9a1fd8801acfa84ffa9bfce9f4ddb40ef14a1126bfe7ad4136b985e9a7ca0e0e"
         }
       ]
     },
     "data-mixtures-t2-package": {
-      "code_fingerprint": "sha256:acb5b24a6491261324ff57d50d6d5d401e02d35d7a63a183794c487fe5bf11e9",
+      "code_fingerprint": "sha256:69cf5537a87d0d2813091de62042bc136300335bf79fced9c7e257a2d8c80561",
       "kind": "text",
       "outputs": [
         {
@@ -306,7 +306,7 @@
       ]
     },
     "data-mixtures-t2-test": {
-      "code_fingerprint": "sha256:66de886fb5d232852abc610831471a5cdf8e6d4a98dcda028f1db57d50b958f5",
+      "code_fingerprint": "sha256:871fe6c5cc68f911fc3ede0beb013746781a526e3eafd6e8986f4a59d5de4678",
       "kind": "text",
       "outputs": [
         {

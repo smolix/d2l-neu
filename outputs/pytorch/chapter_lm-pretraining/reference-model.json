@@ -1,0 +1,540 @@
+{
+  "schema": 1,
+  "source": "chapter_lm-pretraining/reference-model.md",
+  "framework": "pytorch",
+  "provenance": {
+    "framework_version": "torch==2.11.0",
+    "d2l_lib_fingerprint": "sha256:98e3b0114dc46957c598c0387bb212ad6a4931aad00b7a416a25a0d550bcd197",
+    "venv": "lm",
+    "packages": {
+      "transformers": "transformers==5.22.2"
+    },
+    "max_inline_bytes": 0
+  },
+  "cells": {
+    "reference-model-imports": {
+      "code_fingerprint": "sha256:8a0aa9231c4f1dc0ea6f972c462d387fea4e5f75503e6a4f67819f9291e2aa89",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-the-reference-pretraining-run-1": {
+      "code_fingerprint": "sha256:d492dacd1c61ec92f92177ed287a14700bb1f4f89794fe6625acad27a40f8b32",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-opening": {
+      "code_fingerprint": "sha256:d29ef43eed395f55768073f72e734dad468f7c8b3c496d38afb06a21712a9ad5",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "largest gradient event: step 223 (hour 0.1), norm 2.9× its running median (mild)\nunclipped arm at lr 0.006, step 111: largest attention logit 131 (layer 13)\nunclipped arm at lr 0.006: loss change over the next 200 steps: -1.796\n"
+        }
+      ]
+    },
+    "reference-model-config": {
+      "code_fingerprint": "sha256:520e82f88ac2f117c228350073a000acf0d5045a72463b993428ae4475cd82a2",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-preset-tables": {
+      "code_fingerprint": "sha256:79cae49688b2797382792ffcb0e973d008bfcff4949561e9d3b11dd66ee4a2b8",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-presets": {
+      "code_fingerprint": "sha256:9428b6dc765d641dbe5c5ef9c5bc887ca73bf1fb23a83d6cdb8c2089005cf500",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "    preset   L    d heads     f     T batch tokens steps        tokens\n        r2  18  768  12/4  2048  4096      524,288  6000 3,145,728,000\n  r2_short  18  768  12/4  2048  4096      524,288  2000 1,048,576,000\n        t1   8  384   6/2  1024  1024       65,536  1526   100,007,936\n       fp8   8  768  12/4  2048  1024       16,384  1221    20,004,864\nladder-25m   8  384   6/2  1024  4096      262,144  1920   503,316,480\nladder-54m  10  576   9/3  1536  4096      262,144  4141 1,085,538,304\nladder-88m  10  768  12/4  2048  4096      262,144  6721 1,761,869,824\n"
+        }
+      ]
+    },
+    "reference-model-param-count": {
+      "code_fingerprint": "sha256:1888e07c90eae751dfe0bdadbd9fa18ce1f023650afb3686b279e991a02ea6cc",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "parameters: 138,440,448 (formula) = 138,440,448 (counted)\nembedding share: 18.2%\ntokens per parameter: 22.7\n"
+        }
+      ]
+    },
+    "reference-model-flops": {
+      "code_fingerprint": "sha256:bd193e0f4e9dd8eaa2ad9242efa30161bd07875d8f651657e39f8764216fd319",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-flops-check": {
+      "code_fingerprint": "sha256:becb755308b00f3dcecca3dcd1ecb43429336c463cab9043d2924a16aa400c9a",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "formula: 1,509,949,440 FLOPs per token\ncounted: 1,509,949,440\nratio: 1.000\n"
+        }
+      ]
+    },
+    "reference-model-init-loss": {
+      "code_fingerprint": "sha256:7b9bd88a82fca595b47465e374417eeb634cde5d927a246d29cabb74014a2f84",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "predicted: 10.55\nmeasured: 10.53\n"
+        }
+      ]
+    },
+    "reference-model-wsd": {
+      "code_fingerprint": "sha256:e2d5cecf2f7eff19443fb5f8819e26bbdbce7a056500f9f9b7ecd9c20f32c14b",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-groups-check": {
+      "code_fingerprint": "sha256:3aff7b497357ec76a1d27b076a00b39252ee753493358bd97a958fc7e70b433f",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "decayed tensors: 126 (113,246,208 parameters); not decayed: 38 (25,194,240)\nlr at steps 0, 299, 5100, 5550, 5999: 2.00e-06, 6.00e-04, 6.00e-04, 3.00e-04, 6.67e-07\n"
+        }
+      ]
+    },
+    "reference-model-step": {
+      "code_fingerprint": "sha256:98bcbc2e0a8d06b9bac172b40ef80ac0a41247af480612e605f3c97f815344ba",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-pretrain": {
+      "code_fingerprint": "sha256:8135bfa1b2cb369089e01bbdd8eaffba9b7c95051681aefc7eed1877d99a9a25",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-loop-checks": {
+      "code_fingerprint": "sha256:359546fe5aa85a1dff86d7248b335a260dabeae178b1247a1ba606d67c0df89f",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "accumulation 1 vs 4: max |Δ loss| = 1.9e-06\n"
+        }
+      ]
+    },
+    "reference-model-loop-resume": {
+      "code_fingerprint": "sha256:d85171130eeb8d5785eaca4156d8d56acac7fc3e2534400eb077d3a4c72ff5bb",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "resume at step 20: batches identical, max |Δ loss| = 0.0e+00\n"
+        }
+      ]
+    },
+    "reference-model-t1-runs": {
+      "code_fingerprint": "sha256:9be0c27447dd410f67364ec3b28d0e43d2f8328ff6be2a5a1cdf75510a0bc70d",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "seed val loss val bits per byte tokens/s   MFU\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "   0    4.079             1.303     168k  0.19\n   1    4.068             1.299     168k  0.19\n   2    4.079             1.303     169k  0.19\nspread (max − min): 0.012\n"
+        }
+      ]
+    },
+    "reference-model-reference-run": {
+      "code_fingerprint": "sha256:19b241962461a4ab8cd2532b3c7ec00f033ca59446fa6ea323007ef832be533a",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "tokens: 3,145,728,000 in 6,000 steps\nwall clock: 3.8 h on 4 × RTX 4090 (restarts: 0)\nMFU (stable phase, median [IQR]): 0.55 [0.54, 0.55]\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "final val loss: 3.03 (bits per byte: 0.967)\nlargest attention logit at the end: 28 (layer 17)\nsteps clipped: 2%\n"
+        }
+      ]
+    },
+    "reference-model-dashboard": {
+      "code_fingerprint": "sha256:e795a9c06db80cfb6a804287145db80321dfdcf8f323cbbbe884a6668a132aa7",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-dashboard-1.svg",
+          "bytes": 400305,
+          "sha256": "sha256:62c3a40403a28b36ed3593902125f7b68a633b7e590b55686660629af48c9712"
+        }
+      ]
+    },
+    "reference-model-update-size-by-module-1": {
+      "code_fingerprint": "sha256:b14bf7068432019f7107200a6f0ac9b44022efd6c010ce853876d13c4c8afad0",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-update-rms": {
+      "code_fingerprint": "sha256:b87255eb07e0bd32e887f9fe49f79247b88fb6d7944be53b20da2eabc17e4c21",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "update RMS per unit learning rate (r2 run); absolute: times the median lr\n   module  stable   decay  stable ÷ 0.229  decay ÷ stable: per lr  absolute\n      W_q   0.211   0.220            0.92                    1.04      0.49\n      W_k   0.196   0.214            0.85                    1.09      0.52\n      W_v   0.168   0.201            0.73                    1.19      0.56\n      W_o   0.192   0.210            0.84                    1.09      0.52\n      W_g   0.209   0.220            0.91                    1.05      0.50\n      W_1   0.204   0.218            0.89                    1.07      0.51\n      W_2   0.206   0.217            0.90                    1.05      0.50\ntoken_emb   0.216   0.219            0.94                    1.02      0.48\n     norm   0.190   0.210            0.83                    1.10      0.52\n"
+        }
+      ]
+    },
+    "reference-model-epsilon-headroom": {
+      "code_fingerprint": "sha256:80263585df9c017d6880e959ae0fa97f1db77604e0e0f86140b16a3ecf4d0ad7",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "model     group median sqrt(v) below 1e-5 below 1e-7\n   t1 embedding        1.9e-05     18.74%      0.74%\n   t1 attention        6.7e-05      0.72%      0.00%\n   t1       MLP        4.5e-05      0.00%      0.00%\n   t1     gains        9.5e-05      0.00%      0.00%\n   r2 embedding        4.6e-06     84.81%      0.42%\n   r2 attention        8.0e-06     61.65%      0.00%\n   r2       MLP        6.9e-06     83.57%      0.00%\n   r2     gains        1.9e-05      7.11%      0.00%\nt1 pair at lr 1e-3: eps 1e-8 → val 4.073 (seed 1: 4.074), update RMS ÷ lr 0.189\n                    eps 5e-5 → val 4.222, update RMS ÷ lr 0.099\n"
+        }
+      ]
+    },
+    "reference-model-lead-lag": {
+      "code_fingerprint": "sha256:a697e59cd8e1ca258a00dc1a55d5ac0d6c060ee9995a491e4a674dd91cf67ffc",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-lead-lag-table": {
+      "code_fingerprint": "sha256:5f56c700d99126726a1103ff4184759f30e489aea455e3b96be57b91524e159a",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "steps until each series moves (r2 run)\n                  event     grad norm largest logit          loss\n          end of warmup           (reference in warmup: not read)\n         start of decay             —             —             —\n  gradient event (mild)           (reference in warmup: not read)\n 20 stable steps (null)     1/20, +60     1/20, +60     1/20, +80\n"
+        }
+      ]
+    },
+    "reference-model-checkpoint-evals": {
+      "code_fingerprint": "sha256:f26ada0d13098dc6035c91acd6a190e247b92eced80b8f756c38b0337e7f77a1",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "  step val loss    BPB  hellaswag   arc_easy       piqa       sciq winogrande\n   500    4.175  1.333      0.259      0.341      0.546      0.402      0.513\n  1000    3.630  1.159      0.269      0.383      0.567      0.582      0.517\n  2000    3.364  1.075      0.282      0.416      0.591      0.606      0.530\n  3000    3.253  1.039      0.289      0.430      0.591      0.630      0.519\n  4000    3.185  1.017      0.296      0.434      0.594      0.639      0.536\n  4500    3.160  1.009      0.302      0.455      0.591      0.680      0.521\n  4800    3.148  1.006      0.301      0.457      0.602      0.660      0.526\n  5100    3.137  1.002      0.303      0.453      0.608      0.663      0.537\n  5400    3.097  0.989      0.307      0.455      0.600      0.659      0.513\n  5700    3.056  0.976      0.308      0.462      0.615      0.688      0.522\n  6000    3.026  0.967      0.311      0.463      0.609      0.687      0.537\nchance                      0.250      0.250      0.500      0.250      0.500\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-checkpoint-evals-1.svg",
+          "bytes": 26773,
+          "sha256": "sha256:f4f316ec0dbc75772fd2b7821e3ce823d9c865402875703d39d2442354e31a70"
+        }
+      ]
+    },
+    "reference-model-adjacent": {
+      "code_fingerprint": "sha256:e9266e7c8134d36c49f57b3117e3bda02c955958657fddfb9e1e2705693ad6b1",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "        pair Δ accuracy           95% CI     resolved?\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": " 5100 → 6000      +0.9p    +0.2 to +1.6           yes\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": " 5700 → 6000      +0.2p    -0.3 to +0.7  not resolved\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": " 4000 → 5100      +1.3p    +0.5 to +2.1           yes\n"
+        }
+      ]
+    },
+    "reference-model-domains": {
+      "code_fingerprint": "sha256:54cbc9933ab3399197454b70ee771c32baab5b3b185d9d6a8ffe8f51829963d7",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-domains-1.svg",
+          "bytes": 29367,
+          "sha256": "sha256:001b5813f56b068b263eea386d18a56318263c744d61287d8c0de742e6e894d2"
+        }
+      ]
+    },
+    "reference-model-averaging": {
+      "code_fingerprint": "sha256:1d3d07aa3fe0bd301dd8687c16d957a0d7c4a363663fa03598fb2b487b90c451",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "average of four stable checkpoints: 3.084 (s5100: 3.142; s6000 after decay: 3.031)\n"
+        }
+      ]
+    },
+    "reference-model-selection-bias": {
+      "code_fingerprint": "sha256:e553aaad7d5f19d81d9463bbe0b6b8300327839bda4c16bf113544d96bb5c5e2",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "best-of-11 on half the items: +0.0 points; on the other half: -0.1 (bias 0.1 ± 0.3 points)\n"
+        }
+      ]
+    },
+    "reference-model-ladder": {
+      "code_fingerprint": "sha256:ac6d1bb4b011b8cf0a455e3bd53fa7a8ef4768ed1d93cdf7df6feb37c8b84fe7",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-ladder-1.svg",
+          "bytes": 31854,
+          "sha256": "sha256:c95d6c053ce9bebf63ebb2c7b2b250e51f450576fd0101b5b024423b4fdb3c3d"
+        }
+      ]
+    },
+    "reference-model-ladder-table": {
+      "code_fingerprint": "sha256:3ddbda871c5eba26cd5fbf06bdb595651af65c57efa9288aaebd8cb779490fd2",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "       size           P   val loss (tokens per parameter)\n ladder-25m  25,172,352  4.595 ( 5.0)  3.967 (10.0)  3.681 (20.0)\n ladder-54m  54,275,904  3.761 ( 5.0)  3.502 (10.0)  3.328 (20.0)\n ladder-88m  88,096,512  3.513 ( 5.0)  3.310 (10.0)  3.163 (20.0)\n         r2 138,440,448  3.378 ( 5.7)  3.165 (11.4)  3.015 (22.7)\n"
+        }
+      ]
+    },
+    "reference-model-logit-bound": {
+      "code_fingerprint": "sha256:d18f03239c04ff5c2c6beeedb78e3e379d7fe3666cc3068215dd38170b4e92f2",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "largest |s| over 1e5 samples: 41.9 (bound 640)\nwith QK-norm, inputs scaled by 1e3: largest |s| 9.7 (bound √d_h‖g_q‖∞‖g_k‖∞ = 31.6)\n"
+        }
+      ]
+    },
+    "reference-model-conservation": {
+      "code_fingerprint": "sha256:e50f0e732fb8db5bd1e39c73c64658c3a8e3643bd1d977dacf8b8ae04003a5c5",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "relative drift of W_Qᵀ W_Q − W_Kᵀ W_K: 1.4e-03 (W_Qᵀ W_Q itself moved 68%)\n"
+        }
+      ]
+    },
+    "reference-model-instability": {
+      "code_fingerprint": "sha256:d658669b08e71eb95870093952c9d9fc96a84ad4b174611576aa4e6ce171ef10",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-softcap-check": {
+      "code_fingerprint": "sha256:49b446cbe1da3fa0ea07f044048ca9bc3328b4f0e9cc4c2e570769706b14d312",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "softcap(s, 50): max |s| = 49.97 over s ∈ [−200, 200]; gradient at s = 200: 1.3e-03\n"
+        }
+      ]
+    },
+    "reference-model-qk-clip": {
+      "code_fingerprint": "sha256:b3878b366feadeb1dcce363d46c3f9a8d40aacb8d613c65ef131bc287bf2db10",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-qk-clip-check": {
+      "code_fingerprint": "sha256:5b3798c60c47d955850a9eb2de9089a97114c74c313752c3d4e89f3dee974e26",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "after clip: max logit = τ to 2.6e-07 relative\nheads below τ: bit-identical\n"
+        }
+      ]
+    },
+    "reference-model-qk-clip-again": {
+      "code_fingerprint": "sha256:39b7f97729d68b27e83b2523d0bc806650fba498bdd4b7f651e754c0a615143b",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "second clip: weights move by at most 2e-07 (rounding)\nunder QK-norm: no layer clipped, 1 warning\n"
+        }
+      ]
+    },
+    "reference-model-stable-lr": {
+      "code_fingerprint": "sha256:231772807ba320816473efc9bdd2ed23c24c2d2b8674feaa895440f6d50d02e5",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-stable-lr-arms": {
+      "code_fingerprint": "sha256:fe1c77f19c645e22d37f01feb4b7de9a432cdcbedd29fc76dfb1b2885d4806a3",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": " variant best lr sensitivity 0.032 − best largest logit      > 1,000 at 0.032\n    none   0.001        1.14         2.91     1,488,828      step 50 (2 of 2)\n qk_norm   0.002        0.12         0.23            32                     —\n qk_clip   0.002        0.15         0.31           169                     —\n softcap   0.001        0.25         0.98       107,594      step 40 (2 of 2)\n    clip   0.002        1.10         2.84       877,139      step 40 (2 of 2)\n  warmup   0.004        0.90         2.74       897,680     step 150 (2 of 2)\nzero-layer reference: 6.47\nτ (t1) = 30\n"
+        }
+      ]
+    },
+    "reference-model-stable-lr-edge": {
+      "code_fingerprint": "sha256:ed39ec7e69e555781f586558c4c731d093f4e12fb05c153f32ba6432d5c537d0",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "Δ = baseline − QK-norm (paired); 3 × seed difference at 0.001: 0.023\n     lr  Δ seed 0  Δ seed 1  resolved clip − none seed diff collapsed\n  0.001    +0.029    +0.032       yes      +0.004     0.004        no\n  0.002    +0.112    +0.140       yes      -0.114     0.008        no\n  0.004    +0.109    +0.055       yes      -0.119     0.041       yes\n  0.008    +1.588    +0.908       yes      -0.149     0.825       yes\n  0.016    +2.312    +2.329       yes      -0.096     0.031       yes\n  0.032    +2.712    +2.802       yes      -0.139     0.095       yes\ncollapsed baseline cells: 7 of 12; finite: 7; above the zero-layer loss: 4\n                          none  qk_norm  qk_clip  softcap     clip   warmup\n first collapsed rate    0.004        —        —        —    0.008    0.008\n     smallest entropy    0.000    0.613    0.105    0.298    0.000    0.000\n"
+        }
+      ]
+    },
+    "reference-model-stable-lr-plot": {
+      "code_fingerprint": "sha256:efef094c41fb55679bb6e574df20f6bdec39b5847a21491717a2c5567ba09b66",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-stable-lr-plot-1.svg",
+          "bytes": 105319,
+          "sha256": "sha256:3b985505c7d4876b8914de4ea36d9288185a5210fce3fa06450967207b6bd517"
+        }
+      ]
+    },
+    "reference-model-who-moves-first-at-t1": {
+      "code_fingerprint": "sha256:49f832998544dee417c53c5fd8d8ea8a4edc5fee96575c40320b0972f37469a1",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "baseline at lr 0.004 (first collapsed rate), seed 0\n largest logit > 1,000: never\n         entropy < 0.1: step 360, 309 steps after the loss\n       grad norm moves: never (searched from step 276)\nloss 0.1 above QK-norm: step 51\nloss rule, no collapse: step 564 at 0.001, step 46 at 0.002\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-who-moves-first-at-t1-1.svg",
+          "bytes": 145606,
+          "sha256": "sha256:538d6f6c460a12c33ae451e01563ff4778a88f4424978e2f6246c4505446b3ea"
+        }
+      ]
+    },
+    "reference-model-the-largest-logit-and-model-size-1": {
+      "code_fingerprint": "sha256:3ee54dc6d7f05a14eaf146cd68260b3f56f29292f14ace68a2de8a87e66bb185",
+      "kind": "text",
+      "outputs": []
+    },
+    "reference-model-the-largest-logit-and-model-size-2": {
+      "code_fingerprint": "sha256:cdae082beb5a99b6ee26b87542e9c6f12a6a691e621cdfdf12b08b3dd7266d51",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "    lr  slope ± 95% logit at 113.3M, predicted [95%]  measured\n 0.002  0.98 ± 0.25                    364 [230–578]       377 inside\n 0.004  0.93 ± 0.48                1,655 [674–4,063]     1,380 inside\n 0.008  1.01 ± 0.66            11,669 [3,394–40,117]     9,292 inside\n 0.016  0.75 ± 0.44          55,708 [24,370–127,343]    36,407 inside\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-the-largest-logit-and-model-size-2-1.svg",
+          "bytes": 44485,
+          "sha256": "sha256:7c141e6a9ef4f061dac3c266cae634751d5eb24cee8def4a31ffc33f43e1fc50"
+        }
+      ]
+    },
+    "reference-model-ten-x": {
+      "code_fingerprint": "sha256:c047bbdf7fcd91273b46f9a3cfd9b48f7a17a0c459f62b62dc84b0b52aa050b4",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-ten-x-1.svg",
+          "bytes": 67857,
+          "sha256": "sha256:995bc401331176f60a6933a6e9ee63c3be871ad342b10147fcbf95c8e44dc91b"
+        }
+      ]
+    },
+    "reference-model-ten-x-table": {
+      "code_fingerprint": "sha256:958157971731d5bc1ada5d54e4ecb453a6e622fa1c0f798575c483ae3f0c5c37",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "τ = 50\n               arm final loss largest logit first non-finite step\n   0.0006 baseline      4.179            43                     —\n     0.006 no cure      3.969           412                     —\n   0.006 + QK-clip      3.953            67                     —\n"
+        }
+      ]
+    },
+    "reference-model-spike": {
+      "code_fingerprint": "sha256:d660ef85da368464986b6c6efeb4bfdeec5e997c49a1cfa7452f808154ba329f",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "reference-model/reference-model-spike-1.svg",
+          "bytes": 67512,
+          "sha256": "sha256:d2085c487afc046f5c8681f16af8cac35ef1dd834678f5e71bef7c12659aca62"
+        }
+      ]
+    },
+    "reference-model-spike-table": {
+      "code_fingerprint": "sha256:c4933b3c0f92ef456a4b149d82ed063ecf064aef670805fc0cc09b306dce126e",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "   β2 state      batch norm÷med     peak excess steps < 2×floor   summed excess\n 0.95   250     random     31.1 0.5560 / 0.1395     >100 / >100     9.95 / 1.59\n 0.95   250  n-gram ×1      1.4 0.0045 / 0.0075          0 / 73     0.07 / 0.09\n 0.95   250  n-gram ×8      4.8 0.0325 / 0.0381       >100 / 93     1.17 / 0.65\n 0.95   250 n-gram ×64     37.4 0.1106 / 0.0661     >100 / >100     4.10 / 1.29\n0.999   250     random     31.8 2.0019 / 0.0763       >100 / 99    53.83 / 0.86\n0.999   250  n-gram ×8      2.5 0.0590 / 0.0335       >100 / 99     1.55 / 0.46\n 0.95    76  n-gram ×8      5.7      0.0229 / —        >100 / —        0.37 / —\n 0.95  1297  n-gram ×8      4.1      0.0107 / —          23 / —        0.28 / —\nreplay floor (same state, same batches, no bad batch): 2.5e-03\n"
+        }
+      ]
+    },
+    "reference-model-olmo-2-s-repeated-n-gram-rule": {
+      "code_fingerprint": "sha256:1c09c99601da4cef6fe938fbaa05a5fe6ee5e76d6cde75468b25cdcc58433917",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "windows flagged by OLMo 2's rule: 6 of 97,656 (0.006%)\nexample: n-gram of length 1 repeated 162 times: \" • • • • • • • • • • • • • • • • • • • • • • • • •\"\n"
+        }
+      ]
+    }
+  }
+}

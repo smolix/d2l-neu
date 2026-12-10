@@ -37,6 +37,24 @@ class HyperParameters:
         for k, v in self.hparams.items():
             setattr(self, k, v)
 
+import dataclasses
+
+def _jsonable(x):
+    """x as plain JSON values (tuples become lists, namedtuples dicts).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if hasattr(x, '_asdict'):
+        x = x._asdict()
+    if dataclasses.is_dataclass(x) and not isinstance(x, type):
+        x = {f.name: getattr(x, f.name) for f in dataclasses.fields(x)}
+    if isinstance(x, dict):
+        return {str(k): _jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, (np.integer, np.floating, np.bool_)):
+        return x.item()
+    return x
+
 import inspect
 import collections
 from collections import defaultdict
@@ -11908,6 +11926,1043 @@ def fwedu_shards(which='100m', fetch=True, max_tokens=None):
     return d2l.TokenShards(root, 'val' if which == 'val' else 'train',
                            fetch=fetch, max_tokens=max_tokens)
 
+def doc_ids_from_eos(tokens, eos_id=0):
+    """Document index and position within the document of every token of a
+    packed window (last axis); an EOS belongs to the document it ends.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    is_eos = (tokens == eos_id).int()
+    doc_ids = torch.cumsum(is_eos, -1) - is_eos   # EOS strictly before t
+    t = torch.arange(tokens.shape[-1], device=tokens.device).expand_as(tokens)
+    starts = torch.where(doc_ids != F.pad(doc_ids, (1, 0))[..., :-1], t, 0)
+    first = torch.cummax(starts, -1).values       # where t's document starts
+    return doc_ids.to(tokens.dtype), (t - first).to(tokens.dtype)
+
+PackCtx = collections.namedtuple('PackCtx', ['doc_ids', 'pos_ids'])
+
+def doc_mask_mod(doc_ids):
+    """FlexAttention's mask predicate for packed windows.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    return lambda b, h, q, k: (doc_ids[b, q] == doc_ids[b, k]) & (k <= q)
+
+class PackedAttention(d2l.Qwen3Attention):
+    """Qwen3Attention for packed windows: given ctx (a PackCtx), a query sees
+    the earlier keys of its own document only. Backends: 'sdpa' (boolean
+    mask), 'flex' (FlexAttention block mask, CUDA), 'math' (explicit scores,
+    needed for an attention-logit softcap); 'auto' picks flex on CUDA.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    def __init__(self, num_hiddens, num_heads, num_kv_heads, *,
+                 backend='auto', softcap=None, **kwargs):
+        super().__init__(num_hiddens, num_heads, num_kv_heads, **kwargs)
+        self.backend, self.softcap = backend, softcap
+
+    def forward(self, X, keys=None, values=None, mask=None, tables=None,
+                ctx=None):
+        backend = d2l._attn_backend(self, X, ctx)
+        if backend == 'causal':  # one document per row: Qwen3Attention
+            return super().forward(X, keys, values, mask, tables)
+        if mask is None:  # PackedGPT builds the mask once for all blocks
+            mask = d2l._doc_mask(ctx, backend, X.shape[1], X.device)
+        q, k, v = self.qkv(X, tables=tables)
+        gqa = self.num_kv_heads < self.num_heads
+        if backend == 'flex':
+            Y = d2l._flex_attention()(q, k, v, block_mask=mask,
+                                      enable_gqa=gqa)
+        elif backend == 'sdpa':
+            Y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask,
+                                               enable_gqa=gqa)
+        else:
+            Y = d2l._math_attention(q, k, v, mask, self.softcap)
+        return self.W_o(Y.transpose(1, 2).flatten(2))
+
+    def set_rope(self, inv_freq=None, mscale=1.0):
+        """RoPE frequencies (None: base rope_theta) and YaRN's scale m.
+
+        Defined in :numref:`sec_lm_data_path`"""
+        self.rope_inv_freq = (None if inv_freq is None else
+                              torch.as_tensor(inv_freq, dtype=torch.float32))
+        self.rope_mscale = mscale
+
+    def qkv(self, X, offset=0, tables=None):
+        """Qwen3Attention.qkv; without tables, the RoPE angles of positions
+        offset, offset + 1, ... use this block's (possibly scaled) RoPE.
+
+        Defined in :numref:`sec_lm_data_path`"""
+        if self.rope and tables is None:
+            tables = _rope_tables(
+                torch.arange(X.shape[1], device=X.device) + offset,
+                self.head_dim, self.rope_theta, self.rope_inv_freq,
+                self.rope_mscale)
+        return d2l.Qwen3Attention.qkv(self, X, offset, tables)
+
+class PackedGPT(d2l.Qwen3GPT):
+    """Qwen3GPT for pretraining on packed windows: forward(X, ctx) with
+    per-document positions and the document mask, and the final hidden
+    states for a chunked loss (return_hidden=True).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    def __init__(self, vocab_size, num_hiddens, num_heads, num_kv_heads,
+                 num_blks, *, pos='rope', backend='auto', softcap=None,
+                 qk_norm=False, rope_theta=1e4, max_len=4096, **kwargs):
+        self.packed_options = dict(rope=pos == 'rope', backend=backend,
+                                   softcap=softcap)
+        super().__init__(vocab_size, num_hiddens, num_heads, num_kv_heads,
+                         num_blks, qk_norm=qk_norm, rope_theta=rope_theta,
+                         max_len=max_len, **kwargs)
+        self.pos = pos
+        if pos == 'learned':  # an absolute table, indexed by pos_ids
+            self.pos_emb = nn.Embedding(max_len, num_hiddens)
+            nn.init.normal_(self.pos_emb.weight, std=0.02)
+
+    def CausalAttention(self, d, H, *, bias, rope, num_kv_heads):
+        return PackedAttention(d, H, num_kv_heads, bias=bias,
+                               **self.attn_options, **self.packed_options)
+
+    def forward(self, X, ctx=None, return_hidden=False, logits_to_keep=None):
+        pos = (ctx.pos_ids if ctx is not None
+               else torch.arange(X.shape[1], device=X.device))
+        H, tables = self.token_emb(X), None
+        if self.pos == 'learned':
+            H = H + self.pos_emb(pos.long())
+        else:  # RoPE angles of each token's position within its document
+            tables = d2l._packed_rope_tables(self, pos)
+        mask = d2l._packed_mask(self, ctx, X)  # once for every block
+        for blk in self.blks:
+            H = blk(H, mask, tables=tables, ctx=ctx)
+        if logits_to_keep is not None:
+            H = H[:, -logits_to_keep:]
+        H = self.norm(H)
+        W = self.lm_head.weight if hasattr(self, 'lm_head') else \
+            self.token_emb.weight
+        return (H, W) if return_hidden else F.linear(H, W)
+
+    def set_rope(self, inv_freq=None, mscale=1.0, scheme='none', scale=1.0):
+        """Use RoPE frequencies inv_freq (None: base) and YaRN's scale m in
+        every block; the model then accepts scale times its trained length.
+
+        Defined in :numref:`sec_lm_data_path`"""
+        self.trained_len = self.trained_len or self.max_len
+        self.rope_inv_freq = (None if inv_freq is None else
+                              torch.as_tensor(inv_freq, dtype=torch.float32))
+        self.rope_mscale, self.rope_scheme, self.rope_scale = (mscale, scheme,
+                                                               scale)
+        self.max_len = round(scale * self.trained_len)
+        for blk in self.blks:
+            blk.attention.set_rope(inv_freq, mscale)
+
+    @torch.inference_mode()
+    def forward_cached(self, X, ks, vs, t, all_logits=False):
+        """Qwen3GPT.forward_cached with this model's (possibly scaled) RoPE;
+        all_logits=True returns the logits of every new position.
+
+        Defined in :numref:`sec_lm_data_path`"""
+        if self.pos != 'rope':
+            raise NotImplementedError('forward_cached needs RoPE positions; '
+                                      'this model has a learned table')
+        tables = _packed_rope_tables(
+            self, torch.arange(t, t + X.shape[1], device=X.device))
+        H = self.token_emb(X)
+        for i, blk in enumerate(self.blks):
+            H = H + blk.attention.forward_step(blk.norm1(H), (ks[i], vs[i], t),
+                                               tables)
+            H = H + blk.ffn(blk.norm2(H))
+        H = self.norm(H if all_logits else H[:, -1])
+        W = self.lm_head.weight if hasattr(self, 'lm_head') else \
+            self.token_emb.weight
+        return F.linear(H, W), ks, vs
+
+    def config(self):
+        """Every constructor argument and the RoPE scaling, as JSON values.
+
+        Defined in :numref:`sec_lm_data_path`"""
+        return _packed_config(self)
+
+    @classmethod
+    def from_arch(cls, arch, **kw):
+        """A model of the shape d2l.r2_config(...).arch gives.
+
+        Defined in :numref:`sec_lm_data_path`"""
+        kw = dict(dict(head_dim=arch.d_h, ffn_hidden=arch.f,
+                       qk_norm=arch.qk_norm, rope_theta=arch.rope_base,
+                       tie_embeddings=arch.tie, max_len=arch.T), **kw)
+        return cls(arch.vocab, arch.d, arch.H, arch.H_kv, arch.L, **kw)
+
+    @classmethod
+    def adopt(cls, model, backend='auto'):
+        """A PackedGPT holding the weights of a d2l.Qwen3GPT (no copy).
+
+        Defined in :numref:`sec_lm_data_path`"""
+        with torch.device('meta'):
+            new = cls(**_qwen3_shape(model), backend=backend)
+        _check_same_tensors(new.state_dict(), model.state_dict())
+        new.load_state_dict(model.state_dict(), assign=True)
+        return new
+
+def token_weighted_loss(logits, labels, ignore_index=-100):
+    """Summed next-token NLL over the valid targets (fp32) and their count.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    logits = logits.flatten(0, -2)
+    sum_nll = F.cross_entropy(logits.to(torch.promote_types(
+        logits.dtype, torch.float32)), labels.flatten(),
+        ignore_index=ignore_index, reduction='sum')
+    return sum_nll, (labels != ignore_index).sum()
+
+def lm_loss_terms(h, W, y, ignore_index=-100):
+    """Summed NLL and summed logsumexp^2 over the valid targets y, from the
+    fp32 logits of hidden states h under output weights W.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    logits = F.linear(h, W)
+    logits = logits.to(torch.promote_types(logits.dtype, torch.float32))
+    lse, valid = torch.logsumexp(logits, -1), y != ignore_index
+    nll = lse - logits.gather(-1, y.clamp(min=0)[:, None])[:, 0]
+    return torch.stack([torch.where(valid, nll, 0.0).sum(),
+                        torch.where(valid, lse ** 2, 0.0).sum()])
+
+def chunked_lm_loss(hidden, weight, labels, chunk=8192, z_loss=0.0,
+                    ignore_index=-100):
+    """token_weighted_loss(F.linear(hidden, weight), labels), chunk
+    positions at a time: each chunk's logits are recomputed in the backward
+    pass instead of stored. z_loss adds z_loss * logsumexp^2 per valid
+    target (the z-loss of a pretraining run).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    H, y = hidden.flatten(0, -2), labels.flatten()
+    nll, z = sum(torch.utils.checkpoint.checkpoint(
+        lm_loss_terms, H[i:i + chunk], weight, y[i:i + chunk], ignore_index,
+        use_reentrant=False) for i in range(0, len(y), chunk))
+    return nll + z_loss * z, (y != ignore_index).sum()
+
+class PackedStream:
+    """Windows of seq_len + 1 tokens at offsets i * seq_len of a shard set.
+    Step s takes slice s of a permutation seeded by (seed, epoch), with the
+    steps in skip removed; rank r takes every world-th window of it.
+    Targets after an EOS are -100.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    def __init__(self, shards, seq_len, global_batch, seed=0, rank=0, world=1,
+                 epoch=0, skip=()):
+        self.shards, self.seq_len, self.global_batch = (shards, seq_len,
+                                                        global_batch)
+        self.seed, self.rank, self.world, self.epoch = seed, rank, world, epoch
+        self.skipped = tuple(sorted(set(skip)))
+        self.n_seq = (shards.n_tokens - 1) // seq_len
+        self.steps_per_epoch = self.n_seq // global_batch
+        self.layout_hash, self.step = d2l._layout_hash(shards), 0
+
+    def batch(self, step):
+        idx = d2l._window_indices(self, step)  # step's permutation slice
+        W = torch.from_numpy(d2l._windows(self, idx[self.rank::self.world]))
+        X, Y = W[:, :-1].contiguous(), W[:, 1:].clone()
+        Y[X == self.shards.eos_id] = -100  # the next token starts a document
+        doc_ids, pos_ids = doc_ids_from_eos(X.int(), self.shards.eos_id)
+        return dict(input_ids=X, labels=Y, doc_ids=doc_ids, pos_ids=pos_ids)
+
+    def __iter__(self):  # the cursor: step counts the batches consumed
+        while True:
+            self.step += 1
+            yield self.batch(self.step - 1)
+
+    def state_dict(self):
+        return dict(version=1, seed=self.seed, epoch=self.epoch,
+                    step=self.step, skip=list(self.skipped),
+                    layout_hash=self.layout_hash, seq_len=self.seq_len,
+                    global_batch=self.global_batch)
+
+    def load_state_dict(self, state):
+        for key in ('layout_hash', 'seq_len', 'global_batch'):
+            if state[key] != getattr(self, key):
+                raise ValueError(f'{key} {getattr(self, key)} != '
+                                 f'{state[key]}')
+        self.seed, self.epoch, self.step = (state['seed'], state['epoch'],
+                                            state['step'])
+        self.skipped = tuple(state['skip'])
+
+    def physical_index(self, step):
+        """The step of the unskipped schedule that logical step uses.
+
+        Defined in :numref:`sec_lm_data_path`"""
+        return _physical_step(self.skipped, step)
+
+    def skip(self, step):
+        """Drop physical step `step` (a bad batch); later steps move up.
+
+        Defined in :numref:`sec_lm_data_path`"""
+        self.skipped = tuple(sorted(set(self.skipped) | {step}))
+
+Arch = collections.namedtuple('Arch',
+                              'L d H H_kv d_h f vocab T rope_base qk_norm tie')
+
+@dataclasses.dataclass
+class PretrainConfig:
+    """One pretraining run: the architecture, the batch (in sequences of
+    arch.T tokens), the WSD schedule, AdamW, and what the run saves.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    preset: str
+    arch: Arch
+    steps: int
+    global_batch: int
+    micro_batch: int
+    peak_lr: float
+    warmup: int
+    decay: int
+    final_lr: float = 0.0
+    betas: tuple = (0.9, 0.95)
+    eps: float = 1e-8
+    wd: float = 0.1
+    clip: float = 1.0           # None: log the gradient norm, never clip
+    clip_from: int = None       # clip after this many updates (None: all)
+    z_loss: float = 1e-4
+    dtype: str = 'bf16'
+    compile: bool = True
+    ddp: bool = False
+    probe_every: int = 50       # update RMS per module
+    stats_every: int = 50       # attention logit and entropy, log Z
+    val_every: int = 250
+    val_tokens: int = 2 ** 21
+    ckpt_steps: tuple = ()      # bf16 weights after these steps
+    state_steps: tuple = ()     # full training state after these steps
+    state_every: int = 0        # and every state_every steps (last two kept)
+    branches: tuple = ()        # (from_step, decay_steps) after the main run
+    data: str = '100m'
+    data_seed: int = 0
+    seed: int = 0
+    out_dir: str = None
+
+    def accum(self, world):
+        """Micro-batches per step on each of world GPUs."""
+        if self.global_batch % (self.micro_batch * world):
+            raise ValueError(f'{self.global_batch} sequences do not split '
+                             f'into {world} x {self.micro_batch}')
+        return self.global_batch // (self.micro_batch * world)
+
+R2_ARCHS = {  # L, d, H, H_kv, f, qk_norm, T (head width 64, V = 32,768)
+    'r2': (18, 768, 12, 4, 2048, False, 4096),
+    'r2_short': (18, 768, 12, 4, 2048, False, 4096),
+    't1': (8, 384, 6, 2, 1024, False, 1024),
+    'fp8': (8, 768, 12, 4, 2048, True, 1024),
+    'ladder-25m': (8, 384, 6, 2, 1024, False, 4096),
+    'ladder-54m': (10, 576, 9, 3, 1536, False, 4096),
+    'ladder-88m': (10, 768, 12, 4, 2048, False, 4096)}
+
+R2_SCHEDULES = {  # sequences per step, steps, warmup, decay, peak LR, data
+    'r2': (128, 6000, 300, 900, 6e-4, '4b'),
+    'r2_short': (128, 2000, 100, 300, 6e-4, '4b'),
+    't1': (64, 1526, 76, 229, 1e-3, '100m'),
+    'fp8': (16, 1221, 60, 183, 1e-3, '100m'),
+    'ladder-25m': (64, 1920, 48, 288, 1e-3, '4b'),
+    'ladder-54m': (64, 4141, 104, 621, 8e-4, '4b'),
+    'ladder-88m': (64, 6721, 168, 1008, 7e-4, '4b')}
+
+def r2_config(preset='r2', **overrides):
+    """The PretrainConfig of a preset; keyword arguments replace fields.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    L, d, H, H_kv, f, qk_norm, T = R2_ARCHS[preset]
+    arch = Arch(L, d, H, H_kv, d // H, f, 32768, T, 1e4, qk_norm, True)
+    B, steps, warmup, decay, lr, data = R2_SCHEDULES[preset]
+    # the largest micro-batch that fits a 24 GB card (r2 at 8 does not)
+    micro = 16 if T < 4096 else 4 if preset.startswith('r2') else 8
+    cfg = PretrainConfig(preset, arch, steps, B, micro_batch=micro,
+                         peak_lr=lr, warmup=warmup, decay=decay, data=data,
+                         **d2l._preset_saves(preset))
+    return dataclasses.replace(cfg, **overrides)
+
+def flops_per_token(arch, T=None, causal_half=False):
+    """Training FLOPs per token, 6 N_mm + 12 L H d_h T, of an Arch or a
+    Transformers config (divide by 3 for a forward pass). N_mm counts the
+    matrix parameters (the head once more when untied); T=None leaves out
+    the attention scores; causal_half halves them.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    L, d, H, H_kv, d_h, f, V, tie = d2l._arch_fields(arch)
+    N_mm = L * (2 * d * H * d_h + 2 * d * H_kv * d_h + 3 * d * f) + V * d
+    N_mm += 0 if tie else V * d
+    attn = 0 if T is None else 12 * L * H * d_h * T // (2 if causal_half
+                                                        else 1)
+    return 6 * N_mm + attn
+
+def mfu(tokens_per_s, arch, peak_flops, n_gpus=1, *, T=None,
+        causal_half=False):
+    """Model FLOPs utilization: achieved training FLOP/s over the peak of
+    n_gpus; T defaults to the arch's sequence length, if it has one.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    T = T if T is not None else getattr(arch, 'T', getattr(arch, 'seq_len',
+                                                           None))
+    F_tok = flops_per_token(arch, T=T, causal_half=causal_half)
+    return tokens_per_s * F_tok / (peak_flops * n_gpus)
+
+def wsd_lr(step, total, warmup, decay, peak, final=0.0):
+    """Warmup-stable-decay: linear warmup, constant peak, linear decay to
+    final over the last decay steps.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if step < warmup:
+        return peak * (step + 1) / warmup
+    if step < total - decay:
+        return peak
+    return final + (peak - final) * (total - step) / decay
+
+def param_groups(model, wd):
+    """AdamW groups: weight decay on the matrices, none on embeddings,
+    position tables and gains.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    decay, rest = [], []
+    for name, p in model.named_parameters():
+        no_decay = p.ndim < 2 or name.split('.')[0] in ('token_emb', 'pos_emb')
+        (rest if no_decay else decay).append((name, p))
+    return [dict(params=[p for _, p in g], names=[n for n, _ in g],
+                 weight_decay=w) for g, w in ((decay, wd), (rest, 0.0))]
+
+def pretrain_step(model, optimizer, micro_batches, cfg, n_valid, step=None):
+    """One step on this rank's micro-batches; n_valid is the step's global
+    count of valid targets, so the gradient is the token-weighted mean over
+    every rank and micro-batch. step counts the updates before this one,
+    as state_steps does, so clipping at cfg.clip starts at log step
+    cfg.clip_from + 1. Returns loss, pre-clip norm, clipped and the mean
+    log-partition log_z of the output softmax.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    world, nll, lse = d2l._rank_world()[1], 0.0, 0.0
+    for k, mb in enumerate(micro_batches):
+        ctx = d2l.PackCtx(mb['doc_ids'], mb['pos_ids'])
+        with d2l._no_sync(model, k < len(micro_batches) - 1):  # sync last
+            with torch.autocast(mb['input_ids'].device.type, torch.bfloat16,
+                                enabled=cfg.dtype == 'bf16'):
+                H, W = model(mb['input_ids'], ctx, return_hidden=True)
+                loss, _, part, part_lse = d2l.chunked_lm_loss_and_nll(
+                    H, W, mb['labels'], z_loss=cfg.z_loss, return_lse=True)
+            (loss * world / n_valid).backward()  # DDP averages the ranks
+        nll, lse = nll + part.detach(), lse + part_lse.detach()
+    on = step is None or cfg.clip_from is None or step >= cfg.clip_from
+    clip = (cfg.clip if on else None) or math.inf
+    params = [p for g in optimizer.param_groups for p in g['params']]
+    norm = torch.nn.utils.clip_grad_norm_(params, clip)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    loss, log_z = d2l._all_reduce_sum(torch.stack([nll, lse])) / n_valid
+    return dict(loss=loss, grad_norm=norm, clipped=norm > clip, log_z=log_z)
+
+def pretrain(model, stream, cfg, val_fn=None, hooks=(), resume=None):
+    """Train model on stream under cfg, then each of cfg.branches from its
+    saved state; one row per step (a DataFrame). resume: a state file, or
+    'auto' for the latest one in cfg.out_dir.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    run = d2l._PretrainRun(model, stream, cfg, val_fn, resume)
+    for seg in run.segments():  # the main run, then each branch
+        for step in range(seg.start, seg.total):
+            lr = wsd_lr(step, seg.total, cfg.warmup, seg.decay, cfg.peak_lr,
+                        cfg.final_lr)
+            for group in run.optimizer.param_groups:
+                group['lr'] = lr
+            t0 = time.perf_counter()
+            batch, micro, n_valid = run.batch(step)  # this rank's part
+            t1 = time.perf_counter()
+            before = run.snapshot(step)  # weights before, at probe steps
+            out = pretrain_step(run.model, run.optimizer, micro, cfg, n_valid,
+                                step)
+            row = dict(step=step + 1, tokens=(step + 1) * run.step_tokens,
+                       lr=lr, **out)
+            run.record(seg, row, batch, before, t1 - t0, t0)
+            for hook in hooks:
+                hook(step, run.raw, run.optimizer, batch, row)
+            if run.stopped(row):  # a non-finite loss ends the segment
+                break
+    return run.finish()
+
+def update_rms_by_phase(log, cfg, stable_from):
+    """Medians per module kind of the logged update RMS (columns rms_<kind>,
+    in units of the learning rate) over the stable phase (steps stable_from
+    to the decay's start) and the decay; abs_<phase> multiplies them by the
+    phase's median learning rate: the size of the update itself.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    run = log.set_index('step')
+    rms = run.filter(like='rms_').dropna(how='all')
+    decay_from = cfg.steps - cfg.decay
+    out = {}
+    for phase, rows in (('stable', rms.loc[stable_from:decay_from]),
+                        ('decay', rms.loc[decay_from + 1:])):
+        assert len(rows), f'the {phase} phase has no probe steps'
+        out[phase] = rows.median()
+        out[f'abs_{phase}'] = out[phase] * run.loc[rows.index, 'lr'].median()
+    return pd.DataFrame(out).rename(lambda c: c.removeprefix('rms_'))
+
+def moved(x, at, before=200, window=20, horizon=200, k=3, grid=10):
+    """Steps after `at` until x moves (None within `horizon`): on blocks of
+    `grid` steps (medians), the mean residual over `window` steps from the
+    line fitted to the `before` steps before `at` leaves k standard errors
+    of that line's prediction (residual scatter plus extrapolation).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    x = x.dropna()
+    b = x.groupby((x.index - at) // grid).median()  # block j: at + grid * j
+    ref, after = b.loc[-(before // grid):-1], b.loc[0:horizon // grid - 1]
+    j, i = ref.index.to_numpy(float), after.index.to_numpy(float)
+    line = np.polyfit(j, ref.to_numpy(), 1)
+    s2 = ((ref - np.polyval(line, j)) ** 2).sum() / (len(j) - 2)
+    w = max(1, window // grid)
+    resid = (after - np.polyval(line, i)).rolling(w).mean()
+    mid = pd.Series(i, after.index).rolling(w).mean() - j.mean()
+    se = np.sqrt(s2 * (1 / w + 1 / len(j)
+                       + mid ** 2 / ((j - j.mean()) ** 2).sum()))
+    out = resid[resid.abs() > k * se]
+    return int(grid * (out.index[0] + 1)) if len(out) else None
+
+LogitStats = collections.namedtuple('LogitStats', ['max_logit', 'entropy'])
+
+@torch.no_grad()
+def attn_logit_stats(model, batch, max_seqs=1, chunk=512):
+    """Largest attention logit (before a softcap) and mean attention entropy
+    (of the softmax the block computes, after its softcap) of every head,
+    per block, on the first max_seqs sequences of batch, from explicit
+    scores (fused kernels return none); under DDP the maximum is over all
+    ranks.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    X, ctx = d2l._probe_inputs(batch, max_seqs, model)
+    stats = {}
+    for l, (attn, Y, tables) in enumerate(d2l._attention_inputs(model, X,
+                                                                ctx)):
+        q, k, _ = attn.qkv(Y, tables=tables)
+        k = k.repeat_interleave(attn.num_heads // attn.num_kv_heads, 1)
+        m, ent = d2l._chunked_logit_stats(q, k, ctx, chunk,
+                                          getattr(attn, 'softcap', None))
+        stats[l] = LogitStats(d2l._all_reduce_max(m), ent)
+    return stats
+
+def softcap(x, c):
+    """Smoothly cap x to (-c, c).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return c * torch.tanh(x / c)
+
+def make_bad_batch(batch, kind='random', vocab=32768, seed=0, k=None,
+                   period=None, pool=None):
+    """A batch shaped like batch of one-document windows, targets shifted
+    ids: uniform random ids >= 32 ('random'), one repeated id ('repeat'),
+    or ('ngram') k of batch's rows (all if k is None; the others untouched)
+    replaced by one n-gram of period of the ids >= 32 of pool (default:
+    batch's own), repeated.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    B, T = batch['input_ids'].shape
+    g = torch.Generator().manual_seed(seed)
+    pos = torch.arange(T, dtype=torch.int32).expand(B, T).contiguous()
+    if kind == 'ngram':  # OLMo 2's spike shape
+        pool = (batch['input_ids'] if pool is None else pool).flatten().cpu()
+        pool = pool[pool >= 32]
+        start = int(torch.randint(len(pool) - period + 1, (), generator=g))
+        ids = pool[start:start + period].repeat(T // period + 1)[:T + 1]
+        rows = torch.randperm(B, generator=g)[:k]
+        bad = {key: v.clone() for key, v in batch.items()}
+        for key, v in (('input_ids', ids[:-1]), ('labels', ids[1:]),
+                       ('doc_ids', 0), ('pos_ids', pos[0])):
+            bad[key][rows] = torch.as_tensor(v).to(bad[key])
+        return bad
+    if kind not in ('random', 'repeat'):
+        raise ValueError(f'unknown bad-batch kind {kind!r}')
+    ids = (torch.randint(32, vocab, (B, T + 1), generator=g) if kind ==
+           'random' else torch.full((B, T + 1), 32 + seed % (vocab - 32)))
+    return dict(input_ids=ids[:, :-1].contiguous(), labels=ids[:, 1:].clone(),
+                doc_ids=torch.zeros_like(pos), pos_ids=pos)
+
+def lr_sensitivity(final_losses, l0):
+    """Wortsman et al.'s sensitivity: the mean over learning rates of
+    min(loss, l0) - min(losses); a non-finite loss counts as l0.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    x = torch.tensor([float(v) for v in final_losses], dtype=torch.float64)
+    x = torch.where(torch.isfinite(x), x, l0).clamp(max=l0)
+    return float((x - x.min()).mean())
+
+def qk_clip_(model, stats, tau, alpha=0.5):
+    """Rescale in place the query and key rows of every head whose largest
+    logit S exceeds tau: W_q by (tau/S)^alpha, W_k by (tau/S)^(1-alpha); a
+    key head shared by a group of query heads uses the group's maximum.
+    Heads at or below tau (a largest logit can be negative) keep factor 1.
+    Returns each block's per-head logit factors; {} under QK-norm.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    import warnings
+    raw = d2l._unwrap(model)
+    if raw.blks[0].attention.qk_norm:
+        warnings.warn('qk_clip_ does nothing under QK-norm')
+        return {}
+    factors = {}
+    with torch.no_grad():
+        for l, s in stats.items():
+            attn = raw.blks[l].attention
+            S = s.max_logit.to(attn.W_q.weight.device).float()
+            S_kv = S.view(attn.num_kv_heads, -1).amax(1)  # per key head
+            f_q = torch.where(S > tau, tau / S, 1.0) ** alpha
+            f_k = torch.where(S_kv > tau, tau / S_kv, 1.0) ** (1 - alpha)
+            d_h = attn.head_dim
+            attn.W_q.weight.mul_(f_q.repeat_interleave(d_h)[:, None])
+            attn.W_k.weight.mul_(f_k.repeat_interleave(d_h)[:, None])
+            factors[l] = f_q * f_k.repeat_interleave(S.numel() //
+                                                     S_kv.numel())
+    return factors
+
+def tau_rule(log, lo, hi):
+    """QK-clip's threshold, fixed before the run that uses it: ten times the
+    ceiling of a tenth of the largest logit in log over steps lo to hi.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    rows = log[log['step'].between(lo, hi)]
+    return 10 * math.ceil(rows.filter(like='max_logit_').max().max() / 10)
+
+def first_collapsed_rate(arms, variant, seed=None, floor=0.1):
+    """The smallest learning rate at which an arm of variant (of seed, if
+    given) had a layer whose mean attention entropy fell below floor nats
+    at some statistics step; None if no rate collapsed.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    hit = arms[(arms['variant'] == variant) & (arms['min_entropy'] < floor)]
+    if seed is not None:
+        hit = hit[hit['seed'] == seed]
+    return float(hit['lr'].min()) if len(hit) else None
+
+def departure(x, start, before=200, window=20, k=3):
+    """The first step from start + before on at which the rolling median of
+    x over window steps leaves k MAD around the median of x over the before
+    steps from start (for a paired series, so no trend line); None if it
+    never does.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    x = x[x.index >= start].dropna()
+    ref = x[x.index < start + before]
+    center = ref.median()
+    mad = (ref - center).abs().median()
+    roll = x.rolling(window).median()
+    out = roll[(roll.index >= start + before)
+               & ((roll - center).abs() > k * mad)]
+    return int(out.index[0]) if len(out) else None
+
+def logit_fit(runs, at, level=0.95):
+    """Per rate: the least-squares line of log largest logit on log N
+    through runs (columns lr, seed, N, logit), its slope with a level
+    interval (slope_hw, the half-width), and its prediction at N = at with
+    a level prediction interval for the mean of log logit over as many
+    seeds as runs has, back in logit units. A rate with a non-finite logit
+    (a diverged run) gets no line: dropping the point would censor the
+    largest logits.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    rows = []
+    for lr, g in runs.groupby('lr'):
+        x, y = np.log(g['N'].to_numpy(float)), np.log(g['logit'].to_numpy())
+        n, x0 = len(x), math.log(at)
+        if n < 3 or not np.isfinite(y).all():  # no interval from two points
+            continue
+        b, a = np.polyfit(x, y, 1)
+        s = math.sqrt(((y - a - b * x) ** 2).sum() / (n - 2))  # residual sd
+        sxx, t = ((x - x.mean()) ** 2).sum(), d2l.t_quantile(n - 2, level)
+        h = t * s * math.sqrt(1 / g['seed'].nunique() + 1 / n
+                              + (x0 - x.mean()) ** 2 / sxx)
+        y0 = a + b * x0
+        rows.append(dict(lr=lr, slope=b, slope_hw=t * s / math.sqrt(sxx),
+                         intercept=a, predicted=math.exp(y0),
+                         lo=math.exp(y0 - h), hi=math.exp(y0 + h)))
+    return pd.DataFrame(rows, columns=['lr', 'slope', 'slope_hw', 'intercept',
+                                       'predicted', 'lo', 'hi'])
+
+def fp8_quant(x, fmt='e4m3', granularity='tensor', scale_mode='current',
+              state=None):
+    """Cast x to fp8: (q, scale) with q.float() * scale ≈ x. One scale per
+    tensor, row, 1x128 tile or 128x128 block; current scaling takes the
+    amax of x, delayed scaling the largest of the last 16 amaxes kept in
+    state (a dict the call updates).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    dtype = {'e4m3': torch.float8_e4m3fn, 'e5m2': torch.float8_e5m2}[fmt]
+    fmax = torch.finfo(dtype).max  # 448 (E4M3) or 57,344 (E5M2)
+    tiles, untile = d2l._fp8_tiles(x.detach().float(), granularity)
+    amax = tiles.abs().amax(-1, keepdim=True)  # one per tile
+    if scale_mode == 'delayed':  # state: the caller's dict, kept per operand
+        if state is None:
+            raise ValueError('delayed scaling needs a state dict')
+        history = state.get('amax', amax.expand(16, *amax.shape))
+        state['amax'] = torch.cat([history[1:], amax[None]])
+        amax = history.amax(0)  # from the earlier calls only
+    scale = amax.clamp(min=1e-12) / fmax
+    q = (tiles / scale).clamp(-fmax, fmax).to(dtype)  # saturate, round
+    return untile(q), untile(scale)
+
+E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)  # the non-negative values
+
+def fake_quant_fp4(x, block=16, scale='e4m3', rounding='rtn', dim=-1,
+                   tensor_scale=True, generator=None):
+    """x rounded to E2M1 times one scale per `block` values along dim.
+    Scales: 'fp32'; 'e4m3' (NVFP4, under an fp32 tensor scale); 'pow2'
+    (MXFP4's E8M0). Rounding: to nearest, ties to even ('rtn'), or
+    stochastic ('sr').
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    xt = x.float().movedim(dim, -1)
+    xb = xt.reshape(-1, block)
+    amax = xb.abs().amax(-1, keepdim=True)
+    s = amax / 6  # the block's largest value lands on 6
+    if scale == 'e4m3':  # block scales in E4M3, times one fp32 scale
+        t = s.amax() / 448 if tensor_scale else s.new_ones(())
+        t = torch.where(t > 0, t, 1.0)
+        s = (s / t).to(torch.float8_e4m3fn).float() * t
+    elif scale == 'pow2':  # 2^(floor(log2 amax) - 2): the top may clip
+        s = torch.exp2(torch.floor(torch.log2(amax)) - 2)
+    z = torch.where(s > 0, xb.abs() / s, 0.0).clamp(max=6)  # grid units
+    grid = torch.tensor(E2M1, device=x.device)
+    i = (torch.bucketize(z, grid, right=True) - 1).clamp(max=6)
+    lo, hi = grid[i], grid[i + 1]  # the grid values around z
+    frac = (z - lo) / (hi - lo)
+    if rounding == 'sr':  # up with probability frac: unbiased
+        up = frac > torch.rand(z.shape, generator=generator, device=z.device)
+    else:  # to nearest; a tie goes to the even code (even index), as in E2M1
+        up = (frac > 0.5) | ((frac == 0.5) & (i % 2 == 1))
+    q = torch.where(up, hi, lo) * torch.sign(xb) * s
+    return q.reshape(xt.shape).movedim(-1, dim).to(x.dtype)
+
+def block_nmse(x, quantizer, block):
+    """||Q(x) - x||^2 / ||x||^2 with Q = quantizer(blocks, block).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    xb = x.float().reshape(-1, block)
+    return float(((quantizer(xb, block) - xb) ** 2).sum() / (xb ** 2).sum())
+
+class _Fp8Matmul(torch.autograd.Function):
+    """Y = X W^T and its two backward GEMMs on fp8 operands.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    @staticmethod
+    def forward(ctx, X, W, lin, training):
+        x = lin.quant(X, 'x', training)  # (q, scale), E4M3
+        w = lin.quant(W, 'w', training)
+        ctx.lin, ctx.dtypes = lin, (X.dtype, W.dtype)
+        ctx.save_for_backward(*x, *w)
+        return d2l._fp8_mm(x, w, lin.native, d2l._out_dtype(X), tb=True)
+
+    @staticmethod
+    def backward(ctx, dY):
+        xq, xs, wq, ws = ctx.saved_tensors
+        dy, native = ctx.lin.quant(dY, 'dy'), ctx.lin.native  # E5M2
+        dX = d2l._fp8_mm(dy, (wq, ws), native, ctx.dtypes[0])  # dY W
+        dW = d2l._fp8_mm(dy, (xq, xs), native, ctx.dtypes[1], ta=True)
+        return dX, dW, None, None  # dW = dY^T X
+
+class Fp8Linear(nn.Linear):
+    """nn.Linear with fp8 GEMMs: X, W in E4M3, dY in E5M2, fp32
+    accumulation; simulated, or native (torch._scaled_mm, Ada or newer).
+    While self.track, .stats() reports each training step's casts.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    def __init__(self, in_features, out_features, bias=False,
+                 granularity='tensor', scale_mode='current', native=False):
+        super().__init__(in_features, out_features, bias=bias)
+        self.granularity, self.scale_mode = granularity, scale_mode
+        self.native, self.track, self.records = native, False, []
+        self.state = {'x': {}, 'w': {}, 'dy': {}}  # delayed: amax histories
+
+    def quant(self, t, role, training=True):
+        """A cast of operand role; outside training (no gradients, e.g. a
+        validation pass) the amax history is read but not updated."""
+        fmt = 'e5m2' if role == 'dy' else 'e4m3'
+        gran = d2l._fp8_granularity(self.granularity, role)
+        state = self.state[role] if training else dict(self.state[role])
+        q, s = fp8_quant(t, fmt, gran, self.scale_mode, state)
+        if self.track and training:
+            self.records.append(d2l._fp8_record(t, q, s, fmt, gran, role))
+        return q, s
+
+    def forward(self, X):
+        Y = _Fp8Matmul.apply(X.reshape(-1, X.shape[-1]), self.weight, self,
+                             torch.is_grad_enabled())
+        Y = Y.reshape(*X.shape[:-1], -1)
+        return Y if self.bias is None else Y + self.bias
+
+    def stats(self):  # the mean per operand since the last call
+        table, self.records = d2l._fp8_stats_table(self.records), []
+        return table
+
+class _Fp4Matmul(torch.autograd.Function):
+    """Y = X W^T with NVFP4 operands (the NVFP4 recipe): simulated, or
+    on FP4 tensor cores where the GPU has them (d2l._fp4_mm).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    @staticmethod
+    def forward(ctx, X, W, lin):
+        ctx.lin = lin
+        ctx.save_for_backward(X, W)
+        Wq = d2l._fp4_weight(W, lin.block, lin.weight_block2d,
+                             scale=lin.scale)
+        Xq = fake_quant_fp4(X, lin.block, lin.scale)
+        return d2l._fp4_mm(Xq, Wq.T, lin, d2l._out_dtype(X), raw=(X, W.T))
+
+    @staticmethod
+    def backward(ctx, dY):
+        (X, W), lin = ctx.saved_tensors, ctx.lin
+        q = lambda t, r, dim=-1: fake_quant_fp4(t, lin.block, lin.scale,
+                                                rounding=r, dim=dim)
+        sr = 'sr' if lin.sr_grads else 'rtn'  # stochastic for gradients
+        Wq = d2l._fp4_weight(W, lin.block, lin.weight_block2d, dim=0,
+                             scale=lin.scale)
+        dX = d2l._fp4_mm(q(dY, sr), Wq, lin, X.dtype, raw=(dY, W))  # dY W
+        if lin.H is not None:  # rotate each 16 tokens: dY^T X is unchanged
+            X, dY = d2l._rotate_rows(X, lin.H), d2l._rotate_rows(dY, lin.H)
+        dW = d2l._fp4_mm(q(dY, sr, 0).T, q(X, 'rtn', 0), lin, W.dtype,
+                         raw=(dY.T, X), weight=False)  # not in W's tiles
+        return dX, dW, None  # dW = dY^T X, blocks along the tokens
+
+class Fp4Linear(nn.Linear):
+    """nn.Linear with NVFP4 (or MXFP4: block=32, scale='pow2') training
+    GEMMs; native=None: on FP4 tensor cores where the GPU has them.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    def __init__(self, in_features, out_features, bias=False, block=16,
+                 weight_block2d=True, hadamard=16, sr_grads=True,
+                 scale='e4m3', native=None):
+        super().__init__(in_features, out_features, bias=bias)
+        self.block, self.weight_block2d = block, weight_block2d
+        self.sr_grads, self.scale, self.native = sr_grads, scale, native
+        H = (d2l._hadamard(hadamard, torch.Generator().manual_seed(0))
+             if hadamard else None)  # a random Hadamard transform
+        self.register_buffer('H', H, persistent=False)
+
+    def forward(self, X):
+        Y = _Fp4Matmul.apply(X.reshape(-1, X.shape[-1]), self.weight, self)
+        Y = Y.reshape(*X.shape[:-1], -1)
+        return Y if self.bias is None else Y + self.bias
+
+class MixStream:
+    """Batches of global_batch windows from several streams: step s draws
+    each stream's count from a multinomial seeded by (seed, s) and takes
+    that stream's next windows; the cursors follow from the seed alone.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    def __init__(self, streams, weights, global_batch, seed=0, rank=0,
+                 world=1):
+        self.streams, self.global_batch = streams, global_batch
+        self.weights = np.asarray(weights, dtype=float) / np.sum(weights)
+        self.seq_len = streams[0].seq_len
+        self.eos_id = streams[0].shards.eos_id
+        self.seed, self.rank, self.world, self.step = seed, rank, world, 0
+        self._cum = np.zeros((1, len(streams)), dtype=np.int64)
+
+    def counts(self, step):
+        rng = np.random.default_rng([self.seed, step])
+        return rng.multinomial(self.global_batch, self.weights)
+
+    def cursors(self, step):
+        """Windows each stream has given before step (prefix sums)."""
+        while len(self._cum) <= step:  # extend the table, doubling it
+            n = len(self._cum)
+            c = np.stack([self.counts(s) for s in range(n - 1, 2 * n - 1)])
+            self._cum = np.concatenate([self._cum,
+                                        self._cum[-1] + c.cumsum(0)])
+        return self._cum[step]
+
+    def batch(self, step):
+        W = np.concatenate([d2l._stream_windows(s, int(a), int(k)) for s, a, k
+                            in zip(self.streams, self.cursors(step),
+                                   self.counts(step))])
+        W = W[np.random.default_rng([self.seed, step, 1]).permutation(len(W))]
+        return d2l._window_batch(W[self.rank::self.world], self.eos_id)
+
+    def __iter__(self):
+        while True:  # the cursor: step counts the batches consumed
+            self.step += 1
+            yield self.batch(self.step - 1)
+
+    def state_dict(self):
+        return dict(version=1, kind='mix', seed=self.seed, step=self.step,
+                    weights=[float(w) for w in self.weights],
+                    global_batch=self.global_batch, seq_len=self.seq_len,
+                    streams=[[s.layout_hash, s.seed, s.epoch]
+                             for s in self.streams])
+
+    def load_state_dict(self, state):
+        mine = self.state_dict()
+        for key in ('kind', 'weights', 'global_batch', 'seq_len', 'streams'):
+            if state.get(key) != mine[key]:
+                raise ValueError(f'{key}: {mine[key]} != {state.get(key)}')
+        if state['seed'] != self.seed:  # the cursors follow from the seed
+            self._cum = self._cum[:1]
+        self.seed, self.step = state['seed'], state['step']
+
+def mix_streams(streams, weights, global_batch, seed=0, rank=0,
+                world=1):
+    """A MixStream: global_batch windows per step from streams in the
+    shares weights (rank's slice of each batch).
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    return MixStream(streams, weights, global_batch, seed, rank, world)
+
+def forgetting_gain(base, docs, n_boot=2000, seed=0):
+    """Per arm: domain gain (base minus arm loss on the domain set) and
+    forgetting (arm minus base loss on the general set), in nats per token,
+    with 95% intervals from resampling documents (the same resamples for
+    the base and every arm); fg.attrs['draws'] keeps the replicates.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    draws = {}
+    for i, (s, key, sign) in enumerate((('domain', 'gain', 1),
+                                        ('general', 'forget', -1))):
+        ids = base.loc[base['set'] == s, 'doc_id'].to_numpy()
+        if len(ids) == 0:  # a pending result
+            continue
+        idx = np.stack([*d2l.cluster_resample(ids, n_boot, seed + i),
+                        np.arange(len(ids))])  # the point estimate last
+        def loss(df):  # token-weighted: summed NLL over scored tokens
+            d = df[df['set'] == s].set_index('doc_id').loc[ids]
+            nll, n = d['sum_nll'].to_numpy(), d['n_tokens'].to_numpy()
+            return nll[idx].sum(1) / n[idx].sum(1)
+        for arm, df in docs.groupby('arm', sort=False):
+            draws.setdefault(arm, {})[key] = sign * (loss(base) - loss(df))
+    rows = [dict(arm=arm, **{f'{k}{q}': v for k, x in d.items() for q, v in
+                             zip(('', '_lo', '_hi'), (x[-1], *np.percentile(
+                                 x[:-1], [2.5, 97.5])))})
+            for arm, d in draws.items()]
+    fg = pd.DataFrame(rows, columns=['arm', 'gain', 'gain_lo', 'gain_hi',
+                                     'forget', 'forget_lo', 'forget_hi'])
+    fg.attrs['draws'] = draws
+    return fg
+
+def rewarm_bump(runs, within=40, tol=0.01):
+    """Per arm: the bump, the largest rise of the general loss over the
+    arm's own loss at step 0 in the first `within` steps (nats per token);
+    the step of that peak; and how much of it the end has healed (peak
+    minus final loss; negative if the loss ends above the peak). The peak
+    is a transient only if the loss falls more than `tol` below it inside
+    the window; otherwise (still rising, or a flat top: forgetting) the
+    bump is NaN.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    rows = []
+    logs = runs.logs.dropna(subset=['general_loss'])
+    for arm, g in logs[logs['arm'] != 'base'].groupby('arm', sort=False):
+        loss = g.set_index('step')['general_loss'].sort_index()
+        early = loss.loc[:within]
+        if 0 not in loss.index or len(early) < 2:
+            continue
+        peak = early.iloc[1:].idxmax()
+        rise = loss[peak] - early.loc[peak:].min() > tol  # falls again
+        rows.append(dict(arm=arm, step=peak,
+                         bump=loss[peak] - loss[0] if rise else math.nan,
+                         healed=loss[peak] - loss.iloc[-1] if rise
+                         else math.nan))
+    return pd.DataFrame(rows, columns=['arm', 'bump', 'step', 'healed'])
+
+def rope_inv_freq(d_head, base=10000.0, scheme='none', s=1.0, L=4096,
+                  alpha=1.0, beta=32.0):
+    """RoPE frequencies of the d_head / 2 pairs for a window s times the
+    trained length L: 'none' (the base frequencies), 'pi' (all divided by
+    s), 'ntk' (the base raised by s^(d / (d - 2))), or 'yarn' (pairs that
+    turn more than beta times within L kept, less than alpha times divided
+    by s, a linear ramp over the pair index between).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    if scheme not in ('none', 'pi', 'ntk', 'yarn'):
+        raise ValueError(f'unknown scheme {scheme!r}')
+    if scheme == 'ntk':
+        base = base * s ** (d_head / (d_head - 2))
+    theta = 1.0 / base ** (torch.arange(0, d_head, 2, dtype=torch.float32,
+                                        device='cpu') / d_head)
+    if scheme == 'pi':
+        return theta / s
+    if scheme == 'yarn':  # the pair index m at which a pair turns r times
+        m = lambda r: d_head * math.log(L / (2 * math.pi * r)) / (
+            2 * math.log(base))
+        ramp = ((torch.arange(d_head // 2) - m(beta))
+                / (m(alpha) - m(beta))).clamp(0, 1)
+        return theta * (ramp / s + 1 - ramp)
+    return theta
+
+def yarn_mscale(s):
+    """YaRN's scale of queries and keys, 0.1 ln s + 1 (1 for s <= 1): the
+    attention logits grow by its square, the softmax scale stays.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    return 0.1 * math.log(s) + 1.0 if s > 1 else 1.0
+
+def needle_windows(tokenizer, L, n, seed=0, n_needles=8):
+    """n needle windows of L tokens: test-book text with n_needles lines
+    '<key> <value>' inserted after line breaks. The prefix holds the first
+    L - 2 tokens; the query of needle j is '\\n<key j>' at positions L - 2
+    and L - 1, its answer value j. A needle's gap runs from its value to
+    the query (L - 1), log-uniform in (32, L - 64]. Returns
+    Needles(prefix (n, L - 2), keys (n, k), values (n, k), gaps (n, k), nl).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    nl, = d2l._encode(tokenizer, '\n')
+    key_pool, value_pool = d2l.needle_pools(tokenizer)
+    text = d2l.test_books(n, L - 3 - 3 * n_needles, seed, tokenizer)
+    ends, out = d2l._line_ends(tokenizer), ([], [], [], [])
+    for i, t in enumerate(text):
+        g = torch.Generator().manual_seed(seed * 1_000_003 + L * 1009 + i)
+        gaps, at = d2l._needle_slots(ends[t], L, n_needles, g)
+        words = d2l._text_words(tokenizer, t)
+        keys = d2l._needle_pick(key_pool, words, t, n_needles, g)
+        values = d2l._needle_pick(value_pool, words, t, n_needles, g)
+        lines = torch.tensor([[k, v, nl] for (_, k), (_, v) in
+                              zip(keys, values)])
+        parts, prev = [], 0
+        for j, a in enumerate(at.tolist()):  # after text token a
+            parts += [t[prev:a + 1], lines[j]]
+            prev = a + 1
+        for x, v in zip(out, (torch.cat(parts + [t[prev:]]), lines[:, 0],
+                              lines[:, 1], gaps)):
+            x.append(v)
+    return d2l.Needles(*map(torch.stack, out), nl)
+
+def nll_by_position(model, windows, edges, ctx=None):
+    """Mean next-token loss (nats) of windows (n, T + 1) in each position
+    bucket [edges[k], edges[k + 1]), with a 95% interval from resampling
+    whole windows: DataFrame(bucket, nll, lo, hi).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    nll = d2l.window_nlls(model, windows, ctx).double()  # (n, T)
+    rows = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        part = nll[:, lo:hi]
+        rows.append((d2l.bucket_name(lo, hi), *d2l.window_ci(
+            part.sum(1), torch.full((len(part),), float(hi - lo)))))
+    return pd.DataFrame(rows, columns=['bucket', 'nll', 'lo', 'hi'])
+
+def long_context_gain(model, windows, short_len, long_len, min_gap,
+                      rare_ids, edges):
+    """Loss drop (nats) from seeing the whole window of long_len tokens
+    instead of the last short_len / 2 to short_len tokens, on rare tokens
+    whose previous occurrence lies at least min_gap back, per gap bucket
+    (edges[k], edges[k + 1]]: DataFrame(bucket, gain, lo, hi, n).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    windows = torch.as_tensor(windows)[:, :long_len + 1]
+    gain = (d2l.sliding_nlls(model, windows, short_len)
+            - d2l.window_nlls(model, windows))
+    gap = d2l.repeat_gaps(windows, rare_ids)  # 0: no earlier occurrence
+    pairs = list(zip(edges[:-1], edges[1:]))
+    sums, counts = d2l.gain_sums(gain, gap, pairs, min_gap)
+    rows = [(d2l.bucket_name(lo, hi), *d2l.window_ci(sums[:, k],
+                                                     counts[:, k]),
+             int(counts[:, k].sum())) for k, (lo, hi) in enumerate(pairs)]
+    return pd.DataFrame(rows, columns=['bucket', 'gain', 'lo', 'hi', 'n'])
+
+def reach(bins, lo=0.5, strict=False):
+    """The upper edge of the largest octave bin of gap up to which every
+    bin's lower 95% Wilson bound is at least lo (above lo if strict); 0
+    when the first bin fails.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    b = bins.sort_values('gap_lo')
+    ok = (b['lo'] > lo if strict else b['lo'] >= lo).to_numpy()
+    k = len(ok) if ok.all() else int(ok.argmin())  # bins that pass
+    return int(b['gap_hi'].iloc[k - 1]) if k else 0
+
 def train_batch_ch13(net, X, y, loss, trainer, devices):
     """Train for a minibatch with multiple GPUs (defined in Chapter 13).
 
@@ -20959,6 +22014,11258 @@ def _rolling_ngram_hashes(ids, n, eos=None):
         c = np.concatenate([[0], np.cumsum(np.asarray(ids) == eos)])
         valid = c[n:n + m] == c[:m]
     return h, valid
+
+d2l.DATA_HUB['lm-pdp-throughput-v1'] = (
+    d2l.LM_DATA_URL + 'lm-pdp-throughput-v1.parquet',
+    '5fbb3d679b29faee9cb5c299ecf1131c399b8ff4')
+d2l.DATA_HUB['lm-pdp-mask-runs-v1'] = (
+    d2l.LM_DATA_URL + 'lm-pdp-mask-runs-v1.json.gz',
+    '17ed3675834450ad7c0bfaf6b6183095880ec525')
+
+PRETRAIN_SOURCES = {}  # name: (kind, Hub repository, revision, licence)
+
+PRETRAIN_SOURCE_FILES = {}  # name: the files a builder reads, in order
+
+d2l.PRETRAIN_SOURCES['smollm3-stage1'] = (
+    'model', 'HuggingFaceTB/SmolLM3-3B-checkpoints',
+    'd07a5a83dd011f3f084e9d2f1b47f51e524ca8d4', 'apache-2.0')
+d2l.PRETRAIN_SOURCES['smollm3-stage2'] = (
+    'model', 'HuggingFaceTB/SmolLM3-3B-checkpoints',
+    'eebe6fccea5aa05cf48b0e630d10eeee97f92fc5', 'apache-2.0')
+d2l.PRETRAIN_SOURCES['smollm3-stage3'] = (
+    'model', 'HuggingFaceTB/SmolLM3-3B-checkpoints',
+    '20e7817e636d6b1f63cffbee0f384721b1f4bb67', 'apache-2.0')
+d2l.PRETRAIN_SOURCES['smollm3-lc32k'] = (
+    'model', 'HuggingFaceTB/SmolLM3-3B-checkpoints',
+    '24cc7e71eb21218315ef02c257b192cdd263b302', 'apache-2.0')
+d2l.PRETRAIN_SOURCES['smollm3-lc64k'] = (
+    'model', 'HuggingFaceTB/SmolLM3-3B-checkpoints',
+    'd4d10f417b85b7e385c163118183748bd67a34f6', 'apache-2.0')
+d2l.PRETRAIN_SOURCES['smollm3-mid'] = (
+    'model', 'HuggingFaceTB/SmolLM3-3B-checkpoints',
+    '0485ec16b618f88f6dbb27b23dbdecca1d6a1cdd', 'apache-2.0')
+d2l.PRETRAIN_SOURCES['smollm3-configs'] = (
+    'dataset', 'HuggingFaceTB/smollm3-configs',
+    '8d27ec7c533ebf42931a8bf156e3a534b1ffac48', 'none stated (cited only)')
+d2l.PRETRAIN_SOURCES['pes2o'] = (
+    'dataset', 'allenai/peS2o',
+    '636a503e44a3ca1b58e01fb61eab0825cd574de0', 'odc-by')
+d2l.PRETRAIN_SOURCES['pg19'] = (
+    'dataset', 'emozilla/pg19',
+    'd2f3c93e25bc848bd62bec2aa27a6bec14f4faf4', 'apache-2.0')
+d2l.PRETRAIN_SOURCES['openthoughts3'] = (
+    'dataset', 'open-thoughts/OpenThoughts3-1.2M',
+    '61bcf9d4eb38b30295efc2021227a63cc5bb34c8', 'apache-2.0')
+d2l.PRETRAIN_SOURCES['math500'] = (  # the card states none; MATH and
+    'dataset', 'HuggingFaceH4/MATH-500',  # openai/prm800k are MIT
+    '6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be', 'mit')
+# 21.4's reasoning traces: every 10th of the 120 parquet files (2.85 GB,
+# 120,000 conversations: 80,000 math, 30,000 code, 10,000 science), so
+# the subset spans the dataset's domain order
+d2l.PRETRAIN_SOURCE_FILES['openthoughts3'] = tuple(
+    f'data/train-{k:05d}-of-00120.parquet' for k in range(0, 120, 10))
+d2l.PRETRAIN_SOURCE_FILES['math500'] = ('test.jsonl',)
+
+PRETRAIN_ARTIFACTS = {}  # load name: (DATA_HUB key, kind)
+
+PRETRAIN_JOBS = {}  # regeneration name: (driver, zero-argument kwargs)
+
+PRETRAIN_PENDING = frozenset()  # campaigns an author step declared pending
+
+PRETRAIN_RERUN_NAMES = (  # every regeneration name of the chapter
+    'pdp-throughput', 'pdp-mask-runs',
+    't1-runs', 'inst-t1-none', 'inst-t1-qkclip', 'inst-t1-qknorm',
+    'inst-t1-softcap', 'inst-t1-clip', 'inst-t1-warmup', 'size-xfer-pilot',
+    'size-xfer', 'spike-replay', 'eps-headroom', 'reference-run', 'ladder',
+    'inst-t2', 'reference-evals', 't1-evals', 'ladder-evals',
+    'gemm-sweep', 'lowp-runs', 'lowp-blackwell',
+    'cpt-t1', 'cpt-qwen-A', 'cpt-qwen-B', 'cpt-qwen-C', 'cpt-qwen-A2',
+    'cpt-qwen-evals', 'smollm3-0', 'smollm3-1', 'smollm3-2', 'smollm3-3',
+    'smollm3-4', 'smollm3-5',
+    'smollm3-math-2', 'smollm3-math-4', 'smollm3-math-5',  # 21.4's gate
+    # ruled the MATH-500 rung in (run 4); smollm3-symbolic joins here (and
+    # in _RERUN_ARTIFACT, PRETRAIN_JOBS) if 21.4's full GSM8K rules it in
+    # (_SMOLLM3_RUNGS)
+    'lc-t1', 'lc-zeroshot', 'lc-reference', 'lc-probe', 'lc-t2-pi',
+    'lc-t2-yarn', 'lc-t2-prog', 'lc-t2-pi-s1', 'lc-t2-pi-s2',
+    'lc-t2-yarn-s1', 'lc-t2-yarn-s2', 'lc-t2-evals',
+    'decode-rates')
+
+_RERUN_ARTIFACT = {  # regeneration name: the load name of what it writes
+    'pdp-throughput': 'packing-throughput',
+    'pdp-mask-runs': 'packing-mask-runs',
+    't1-runs': 't1-runs', 'inst-t1-none': 'instability-t1',
+    'inst-t1-qkclip': 'instability-t1', 'inst-t1-qknorm': 'instability-t1',
+    'inst-t1-softcap': 'instability-t1', 'inst-t1-clip': 'instability-t1',
+    'inst-t1-warmup': 'instability-t1', 'size-xfer-pilot': 'size-transfer',
+    'size-xfer': 'size-transfer',
+    'spike-replay': 'spike-replay', 'eps-headroom': 'eps-headroom',
+    'reference-run': 'reference-run-log', 'ladder': 'ladder-logs',
+    'inst-t2': 'instability-t2', 'reference-evals': 'reference-evals',
+    't1-evals': 't1-evals', 'ladder-evals': 'ladder-evals', 'gemm-sweep': 'gemm-sweep',
+    'lowp-runs': 'lowp-runs', 'lowp-blackwell': 'lowp-blackwell',
+    'cpt-t1': 'cpt-t1', 'cpt-qwen-A': 'cpt-runs',
+    'cpt-qwen-B': 'cpt-runs', 'cpt-qwen-C': 'cpt-runs',
+    'cpt-qwen-A2': 'cpt-runs', 'cpt-qwen-evals': 'cpt-runs',
+    **{f'smollm3-{i}': 'smollm3-trajectory' for i in range(6)},
+    **{f'smollm3-math-{i}': 'smollm3-trajectory' for i in (2, 4, 5)},
+    'lc-t1': 'lc-t1', 'lc-zeroshot': 'lc-zeroshot',
+    'lc-reference': 'lc-reference', 'lc-probe': 'lc-probe',
+    **{n: 'lc-evals' for n in ('lc-t2-pi', 'lc-t2-yarn', 'lc-t2-prog',
+                               'lc-t2-pi-s1', 'lc-t2-pi-s2', 'lc-t2-yarn-s1',
+                               'lc-t2-yarn-s2', 'lc-t2-evals')},
+    'decode-rates': 'decode-rates'}
+
+d2l.PRETRAIN_ARTIFACTS['packing-throughput'] = (
+    'lm-pdp-throughput-v1', 'parquet')
+d2l.PRETRAIN_ARTIFACTS['packing-mask-runs'] = (
+    'lm-pdp-mask-runs-v1', 'json-table')
+
+_ARTIFACT_EXT = {'jsonl': '.jsonl.gz', 'parquet': '.parquet',
+                 'json-table': '.json.gz', 'safetensors': '.safetensors',
+                 'tar': '.tar', 'shards': '.tar'}
+
+def _rerun_dir():
+    """Where regeneration runs write (relative to a chapter folder).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    return os.path.join('..', 'data', 'lm', 'rerun')
+
+def _next_key(key):
+    """The key a regeneration of key writes: key itself while it is not
+    registered, else the next free -vN.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if key not in d2l.DATA_HUB:
+        return key
+    stem, v = key.rsplit('-v', 1)
+    n = int(v) + 1
+    while f'{stem}-v{n}' in d2l.DATA_HUB:
+        n += 1
+    return f'{stem}-v{n}'
+
+def _regenerating():
+    """The chapter's regeneration names in D2L_RERUN; D2L_RERUN=1 (every
+    campaign of the chapter) is refused.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if os.environ.get('D2L_RERUN', '').strip() == '1':
+        raise ValueError('D2L_RERUN=1 would launch every campaign of this '
+                         'chapter; name one or more of: '
+                         + ', '.join(d2l.PRETRAIN_RERUN_NAMES))
+    return d2l.lm_rerun(d2l.PRETRAIN_RERUN_NAMES)
+
+def _regenerates(artifact):
+    """Whether D2L_RERUN names a campaign that writes artifact (a load
+    name); only such a run reads the local next-version file of it.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    return any(d2l._RERUN_ARTIFACT.get(name) == artifact
+               for name in _regenerating())
+
+def _label_of(result):
+    if hasattr(result, 'attrs'):
+        return result.attrs.get('label', '')
+    return getattr(result, 'label', '') or ''
+
+def _show_label(result):
+    """Print a result's label (a smoke, T1 or pending run) on its own line,
+    so that it never passes for the committed run; return the result.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if _label_of(result):
+        print(f'[{_label_of(result)}]')
+    return result
+
+def _with_label(result, label, meta=None):
+    """result with its label (and stored meta) set.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if hasattr(result, 'attrs'):
+        result.attrs['label'] = label
+        if meta is not None:
+            result.attrs['config'] = meta.get('config')
+        return result
+    if hasattr(result, '_replace') and 'label' in result._fields:
+        return result._replace(label=label)
+    return result
+
+def _write_result(path, kind, result, meta):
+    """Write result (a DataFrame; for json-table also a mapping or
+    namedtuple of DataFrames and plain values) with meta = {config, label},
+    through a temporary file.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    import gzip
+    tmp = f'{path}.{os.getpid()}.tmp'
+    if kind == 'parquet':
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        table = pa.Table.from_pandas(result, preserve_index=False)
+        table = table.replace_schema_metadata(dict(
+            table.schema.metadata or {}, d2l=json.dumps(meta)))
+        pq.write_table(table, tmp)
+    elif kind == 'jsonl':
+        with gzip.open(tmp, 'wt', encoding='utf-8') as f:
+            f.write(json.dumps({'_meta': meta}) + '\n')
+            for rec in result.to_dict('records'):
+                f.write(json.dumps(_jsonable(rec)) + '\n')
+    elif kind == 'json-table':
+        parts = (result._asdict() if hasattr(result, '_asdict') else
+                 dict(result) if isinstance(result, dict) else
+                 {'table': result})
+        doc = dict(meta=meta, tables={}, values={})
+        for k, v in parts.items():
+            if isinstance(v, pd.DataFrame):
+                doc['tables'][k] = json.loads(v.to_json(orient='split',
+                                                        index=False))
+            else:
+                doc['values'][k] = _jsonable(v)
+        with gzip.open(tmp, 'wt', encoding='utf-8') as f:
+            json.dump(doc, f)
+    else:
+        raise ValueError(f'cannot write kind {kind!r}')
+    os.replace(tmp, path)
+
+def _read_result(path, kind, key=None):
+    """A stored result: a DataFrame (with attrs label and config), a
+    namedtuple of tables and values, a state dict, a folder, or shards.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    import gzip
+    if kind == 'parquet':
+        import pyarrow.parquet as pq
+        table = pq.read_table(path)
+        meta = json.loads((table.schema.metadata or {}).get(b'd2l', b'{}'))
+        return _with_label(table.to_pandas(), meta.get('label', ''), meta)
+    if kind == 'jsonl':
+        with gzip.open(path, 'rt', encoding='utf-8') as f:
+            recs = [json.loads(line) for line in f]
+        meta = recs.pop(0)['_meta'] if recs and '_meta' in recs[0] else {}
+        return _with_label(pd.DataFrame(recs), meta.get('label', ''), meta)
+    if kind == 'json-table':
+        with gzip.open(path, 'rt', encoding='utf-8') as f:
+            doc = json.load(f)
+        meta, tables = doc['meta'], {}
+        for k, t in doc['tables'].items():
+            tables[k] = _with_label(pd.DataFrame(t['data'],
+                                                 columns=t['columns']),
+                                    meta.get('label', ''), meta)
+        fields = dict(tables, **doc['values'])
+        if list(fields) == ['table']:
+            return tables['table']
+        Tables = collections.namedtuple('Tables', list(fields) + (
+            [] if 'label' in fields else ['label']))
+        return Tables(**fields, **({} if 'label' in fields else
+                                   {'label': meta.get('label', '')}))
+    if kind == 'safetensors':
+        from safetensors.torch import load_file
+        return load_file(path)
+    if kind in ('tar', 'shards'):
+        folder = os.path.join(os.path.dirname(path), 'extracted')
+        if not os.path.exists(folder):  # whole or not at all
+            tmp = f'{folder}.{os.getpid()}.tmp'
+            shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(tmp)
+            d2l.extract(path, tmp)
+            os.replace(tmp, folder)
+        if kind == 'tar':
+            return folder
+        with open(os.path.join(folder, 'manifest.json')) as f:
+            split = next(iter(json.load(f)['splits']))
+        return d2l.TokenShards(folder, split)
+    raise ValueError(f'unknown kind {kind!r}')
+
+def _stored_config(result):
+    if hasattr(result, 'attrs'):
+        return result.attrs.get('config')
+    tables = [v for v in result if isinstance(v, pd.DataFrame)]
+    return tables[0].attrs.get('config') if tables else None
+
+def _config_diff(page, stored, field=''):
+    """The first field where two JSON values differ, or None.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if isinstance(page, dict) and isinstance(stored, dict):
+        for k in sorted(set(page) | set(stored)):
+            d = _config_diff(page.get(k), stored.get(k), f'{field}.{k}'
+                             if field else k)
+            if d:
+                return d
+        return None
+    if isinstance(page, list) and isinstance(stored, list) and len(
+            page) == len(stored):
+        for i, (a, b) in enumerate(zip(page, stored)):
+            d = _config_diff(a, b, f'{field}[{i}]')
+            if d:
+                return d
+        return None
+    return None if page == stored else (field, page, stored)
+
+def _check_config(result, config, key):
+    """Raise if the configuration stored with result differs from config.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    d = _config_diff(_jsonable(config), _stored_config(result))
+    if d:
+        raise ValueError(f'page configuration differs from the committed '
+                         f'run {key}: {d[0]} {d[1]!r} != {d[2]!r}')
+
+def load_artifact(name):
+    """A committed result of this chapter by its name (PRETRAIN_ARTIFACTS):
+    a table or log as a DataFrame, weights as a state dict, an archive as a
+    folder, a shard set as TokenShards. A run that regenerates it reads the
+    file it has just written (the next version) when there is one.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if name not in d2l.PRETRAIN_ARTIFACTS:
+        raise KeyError(f'unknown result {name!r}; one of '
+                       f'{sorted(d2l.PRETRAIN_ARTIFACTS)}')
+    key, kind = d2l.PRETRAIN_ARTIFACTS[name]
+    local = os.path.join(_rerun_dir(), _next_key(key) + _ARTIFACT_EXT[kind])
+    if _regenerates(name) and os.path.exists(local):
+        return _read_result(local, kind, key)
+    if key not in d2l.DATA_HUB:
+        raise KeyError(f'{name} is not committed yet')
+    with _quiet():
+        path = d2l.download_keyed(key)
+    return _read_result(path, kind, key)
+
+def _pending_result(name, fallback=None):
+    """What a pending result shows: the fallback result labelled as such
+    (keeping its own label, such as 't1 preset'), or an empty table
+    labelled '<name> pending'. fallback is a result name or (name, config);
+    with a config, the fallback's stored configuration must equal it.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if fallback is not None:
+        fallback, config = (fallback if isinstance(fallback, tuple)
+                            else (fallback, None))
+        try:
+            result = load_artifact(fallback)
+        except KeyError:
+            result = None
+        if result is not None:
+            if config is not None:
+                _check_config(result, config,
+                              d2l.PRETRAIN_ARTIFACTS[fallback][0])
+            own = _label_of(result)
+            label = 'T2 run pending; showing the T1 configuration'
+            return _with_label(result, f'{label} ({own})' if own else label)
+    return _with_label(pd.DataFrame(), f'{name} pending')
+
+def _pretrain_result(name, compute, config, *, fallback=None):
+    """The result of regeneration name for the call's configuration:
+    computed (and written as the next version) when D2L_RERUN names it;
+    else the committed result, whose stored configuration must equal
+    config; else, in a regeneration run or for a campaign declared pending,
+    the pending result; else KeyError. compute() may return None (parts of
+    the result are still missing): the pending result, nothing written.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    assert name in d2l.PRETRAIN_RERUN_NAMES, name
+    artifact = d2l._RERUN_ARTIFACT[name]
+    key, kind = d2l.PRETRAIN_ARTIFACTS[artifact]
+    config, rerun = _jsonable(config), _regenerating()
+    path = os.path.join(_rerun_dir(), _next_key(key) + _ARTIFACT_EXT[kind])
+    if name in rerun:
+        result = compute()
+        if result is None:
+            return _pending_result(name, fallback)
+        meta = dict(config=config, label=_label_of(result))
+        d2l.lm_save_rerun(os.path.basename(path), lambda p: _write_result(
+            p, kind, result, meta), rerun_dir=_rerun_dir())
+        return _with_label(result, meta['label'], meta)
+    if key in d2l.DATA_HUB or (_regenerates(artifact) and
+                               os.path.exists(path)):
+        result = load_artifact(artifact)
+        _check_config(result, config, key)
+        return result
+    if rerun or name in d2l.PRETRAIN_PENDING:
+        return _pending_result(name, fallback)
+    raise KeyError(f'{name} is not committed yet')
+
+def _pretrain_merged(name, parts, merge, config, *, fallback=None):
+    """A result merged from parts {regeneration name: (compute, config)},
+    each written to its own file when D2L_RERUN names it. The merge
+    (merge({part: result})) runs in a regeneration run once every part's
+    file exists, and only when D2L_RERUN names the merge step name (if not
+    None). A run computes its own parts before it looks for the others'
+    files, so of parts run side by side the last to finish merges; with
+    D2L_PRETRAIN_MERGE=1 (tools/lm_regen.py --merge) a named part whose
+    file exists is read, not computed. Loading, configuration check and
+    pending as _pretrain_result.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    artifact = d2l._RERUN_ARTIFACT[next(iter(parts))]
+    key, kind = d2l.PRETRAIN_ARTIFACTS[artifact]
+    names = set(parts) | ({name} if name else set())
+    assert names <= set(d2l.PRETRAIN_RERUN_NAMES), names
+    config, rerun = _jsonable(config), _regenerating()
+    nxt, ext = _next_key(key), _ARTIFACT_EXT[kind]
+    if key in d2l.DATA_HUB and not rerun & names:
+        result = load_artifact(artifact)
+        _check_config(result, config, key)
+        return result
+    if not rerun & names:  # part files on disk are another run's
+        if rerun or name in d2l.PRETRAIN_PENDING or (
+                names & d2l.PRETRAIN_PENDING):
+            return _pending_result(name or artifact, fallback)
+        raise KeyError(f'{artifact} is not committed yet')
+    results, merge_only = {}, os.environ.get('D2L_PRETRAIN_MERGE') == '1'
+    path = {part: os.path.join(_rerun_dir(), f'{nxt}.{part}{ext}')
+            for part in parts}
+    for part, (compute, part_config) in parts.items():
+        if part in rerun and not (merge_only and os.path.exists(path[part])):
+            result = compute()
+            meta = dict(config=_jsonable(part_config),
+                        label=_label_of(result))
+            d2l.lm_save_rerun(os.path.basename(path[part]), lambda p:
+                              _write_result(p, kind, result, meta),
+                              rerun_dir=_rerun_dir())
+            results[part] = result
+    for part, (_, part_config) in parts.items():  # the others, after
+        if part not in results and os.path.exists(path[part]):
+            results[part] = _read_result(path[part], kind)
+            _check_config(results[part], part_config, f'{nxt}.{part}')
+    results = {part: results.get(part) for part in parts}
+    if any(r is None for r in results.values()) or (name and
+                                                    name not in rerun):
+        return _pending_result(name or artifact, fallback)
+    merged = merge(results)
+    meta = dict(config=config, label=_label_of(merged))
+    d2l.lm_save_rerun(nxt + ext, lambda p: _write_result(p, kind, merged,
+                                                         meta),
+                      rerun_dir=_rerun_dir())
+    return _with_label(merged, meta['label'], meta)
+
+import contextlib
+
+@contextlib.contextmanager
+def _quiet():
+    """Swallow what a fetch prints (download lines, progress bars), its
+    benign warnings and the Transformers/Hub logs below error; an exception
+    carries the swallowed text as a note.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    import io
+    import logging
+    import warnings
+    buf = io.StringIO()
+    loggers = [logging.getLogger(n) for n in ('transformers',
+                                              'huggingface_hub', 'datasets')]
+    levels = [lg.level for lg in loggers]
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(
+                buf), warnings.catch_warnings():
+            for category in (FutureWarning, DeprecationWarning, UserWarning):
+                warnings.simplefilter('ignore', category)
+            for lg in loggers:
+                lg.setLevel(logging.ERROR)
+            yield buf
+    except Exception as e:
+        e.add_note('output of the failed call:\n' + buf.getvalue()[-4000:])
+        raise
+    finally:
+        for lg, level in zip(loggers, levels):
+            lg.setLevel(level)
+
+def reference_shards(which='100m', **kwargs):
+    """d2l.fwedu_shards(which) (the reference tokenizer's FineWeb-Edu
+    shards, :numref:`sec_lm_tokenizers`) without its download messages.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    with _quiet():
+        return d2l.fwedu_shards(which, **kwargs)
+
+def _lm_loss_terms_lse(h, W, y, ignore_index=-100):
+    """lm_loss_terms (summed NLL and logsumexp^2) and the summed logsumexp
+    over the valid targets y, from the same fp32 logits.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    logits = F.linear(h, W)
+    logits = logits.to(torch.promote_types(logits.dtype, torch.float32))
+    lse, valid = torch.logsumexp(logits, -1), y != ignore_index
+    nll = lse - logits.gather(-1, y.clamp(min=0)[:, None])[:, 0]
+    return torch.stack([torch.where(valid, nll, 0.0).sum(),
+                        torch.where(valid, lse ** 2, 0.0).sum(),
+                        torch.where(valid, lse, 0.0).sum()])
+
+def chunked_lm_loss_and_nll(hidden, weight, labels, chunk=8192, z_loss=0.0,
+                            ignore_index=-100, return_lse=False):
+    """chunked_lm_loss's (sum_loss, n_valid) and the summed NLL without the
+    z-loss term, from the same chunks; with return_lse also the summed
+    log-partition logsumexp over the valid targets (no gradient needed).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    H, y = hidden.flatten(0, -2), labels.flatten()
+    terms = _lm_loss_terms_lse if return_lse else d2l.lm_loss_terms
+    parts = sum(torch.utils.checkpoint.checkpoint(
+        terms, H[i:i + chunk], weight, y[i:i + chunk], ignore_index,
+        use_reentrant=False) for i in range(0, len(y), chunk))
+    nll, z = parts[0], parts[1]
+    out = (nll + z_loss * z, (y != ignore_index).sum(), nll)
+    return out + (parts[2],) if return_lse else out
+
+def _rope_tables(pos, head_dim, theta, inv_freq=None, mscale=1.0):
+    """Cosines and sines of the RoPE angles of positions pos, (T,) or (B, T),
+    in the layout d2l.rope broadcasts ((T, d/2) or (B, 1, T, d/2)); the
+    frequencies as qwen3_rope_tables computes them unless inv_freq is
+    given; both tables scaled by mscale (YaRN's attention scale).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if inv_freq is None:
+        inv_freq = 1.0 / float(theta) ** (torch.arange(
+            0, head_dim, 2, dtype=torch.float32, device='cpu') / head_dim)
+    angles = pos.float()[..., None] * inv_freq.to(pos.device)
+    cos, sin = torch.cos(angles), torch.sin(angles)
+    if mscale != 1.0:
+        cos, sin = cos * mscale, sin * mscale
+    if pos.dim() == 2:
+        cos, sin = cos[:, None], sin[:, None]
+    return cos, sin
+
+def _flex_available():
+    if not hasattr(_flex_available, 'ok'):
+        try:
+            from torch.nn.attention import flex_attention  # noqa: F401
+            _flex_available.ok = True
+        except ImportError:
+            _flex_available.ok = False
+    return _flex_available.ok
+
+def _attn_backend(attn, X, ctx):
+    """'causal' (one document per row, Qwen3Attention's path), or the
+    backend that applies the document mask: 'math' for a softcap.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if attn.backend not in ('auto', 'sdpa', 'flex', 'math'):
+        raise ValueError(f"backend is 'auto', 'sdpa', 'flex' or 'math', "
+                         f'not {attn.backend!r}')
+    if ctx is None and attn.softcap is None and attn.backend != 'math':
+        return 'causal'
+    if attn.softcap is not None or attn.backend == 'math':
+        return 'math'
+    if attn.backend == 'auto':
+        return 'flex' if X.is_cuda and _flex_available() else 'sdpa'
+    return attn.backend
+
+def _flex_attention():
+    """flex_attention, compiled once when called outside a compiled region
+    (inside one, the region's compiler handles it).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    from torch.nn.attention.flex_attention import flex_attention
+    if torch.compiler.is_compiling():
+        return flex_attention
+    if not hasattr(_flex_attention, 'fn'):
+        _flex_attention.fn = torch.compile(flex_attention, dynamic=False)
+    return _flex_attention.fn
+
+_FLEX_MASKS = {}  # (B, T, device): (doc_ids buffer, mask_mod)
+
+@torch.compiler.disable
+def _flex_doc_mask(doc_ids):
+    """FlexAttention block mask of packed windows. The doc_ids are copied
+    into a buffer kept per (B, T, device), so the mask predicate keeps its
+    identity across steps and nothing retraces; the mask is valid until
+    the next call with the same shape (one forward and backward).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    from torch.nn.attention.flex_attention import create_block_mask
+    B, T = doc_ids.shape
+    key = (B, T, str(doc_ids.device))
+    if key not in _FLEX_MASKS:
+        buf = torch.empty_like(doc_ids)
+        _FLEX_MASKS[key] = (buf, d2l.doc_mask_mod(buf))
+    buf, mask_mod = _FLEX_MASKS[key]
+    buf.copy_(doc_ids)
+    return create_block_mask(mask_mod, B, None, T, T, device=doc_ids.device)
+
+def _doc_mask(ctx, backend, T, device):
+    """The mask of backend: a FlexAttention block mask, or a boolean mask
+    (B, 1, T, T) of same-document and causal (causal only without ctx).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if backend == 'flex':
+        return _flex_doc_mask(ctx.doc_ids)
+    causal = torch.ones(T, T, dtype=torch.bool, device=device).tril()
+    if ctx is None:
+        return causal
+    d = ctx.doc_ids
+    return ((d[:, :, None] == d[:, None, :]) & causal)[:, None]
+
+def _packed_mask(model, ctx, X):
+    """The mask every block of a PackedGPT uses, built once per forward.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if not len(model.blks):  # the zero-layer reference model
+        return None
+    backend = _attn_backend(model.blks[0].attention, X, ctx)
+    return None if backend == 'causal' else _doc_mask(ctx, backend,
+                                                      X.shape[1], X.device)
+
+def _math_attention(q, k, v, mask, softcap=None):
+    """Attention from explicit fp32 scores (optionally soft-capped).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    g = q.shape[1] // k.shape[1]
+    k, v = k.repeat_interleave(g, 1), v.repeat_interleave(g, 1)
+    s = q.float() @ k.float().transpose(-2, -1) / math.sqrt(q.shape[-1])
+    if softcap is not None:
+        s = d2l.softcap(s, softcap)
+    s = s.masked_fill(~mask, float('-inf'))
+    return (torch.softmax(s, -1) @ v.float()).to(q.dtype)
+
+_PACKED_ARGS = ('vocab_size', 'num_hiddens', 'num_heads', 'num_kv_heads',
+                'num_blks', 'head_dim', 'qk_norm', 'rope_theta', 'ffn_hidden',
+                'norm_eps', 'tie_embeddings', 'max_len', 'bias', 'pos',
+                'rope_inv_freq', 'rope_mscale', 'softcap', 'backend')
+
+def _packed_config(model):
+    """PackedGPT.config(): constructor arguments (max_len as now accepted)
+    plus rope_scheme and rope_scale.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    a = model.blks[0].attention
+    inv = model.rope_inv_freq
+    return dict(
+        vocab_size=model.token_emb.num_embeddings,
+        num_hiddens=model.token_emb.embedding_dim, num_heads=a.num_heads,
+        num_kv_heads=a.num_kv_heads, num_blks=len(model.blks),
+        head_dim=a.head_dim, qk_norm=a.qk_norm,
+        rope_theta=float(model.rope_theta),
+        ffn_hidden=model.blks[0].ffn.W_1.out_features,
+        norm_eps=model.norm.eps, tie_embeddings=not hasattr(model, 'lm_head'),
+        max_len=model.max_len, bias=a.W_q.bias is not None, pos=model.pos,
+        rope_inv_freq=None if inv is None else inv.tolist(),
+        rope_mscale=model.rope_mscale, softcap=a.softcap, backend=a.backend,
+        rope_scheme=model.rope_scheme, rope_scale=model.rope_scale)
+
+def _packed_from_config(config, meta=False, **kw):
+    """The PackedGPT a config() describes (on the meta device if meta).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    args = {k: config[k] for k in _PACKED_ARGS if k in config}
+    scale = config.get('rope_scale', 1.0)
+    args['max_len'] = round(args['max_len'] / scale)  # the trained length
+    inv, m = args.pop('rope_inv_freq', None), args.pop('rope_mscale', 1.0)
+    args.update(kw)
+    with torch.device('meta') if meta else contextlib.nullcontext():
+        model = d2l.PackedGPT(**args)
+    model.set_rope(inv, m, config.get('rope_scheme', 'none'), scale)
+    return model
+
+def _qwen3_shape(model):
+    """PackedGPT's constructor arguments for the shape of a d2l.Qwen3GPT.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    a, blk = model.blks[0].attention, model.blks[0]
+    return dict(vocab_size=model.token_emb.num_embeddings,
+                num_hiddens=model.token_emb.embedding_dim,
+                num_heads=a.num_heads, num_kv_heads=a.num_kv_heads,
+                num_blks=len(model.blks), head_dim=a.head_dim,
+                qk_norm=a.qk_norm, rope_theta=model.rope_theta,
+                ffn_hidden=blk.ffn.W_1.out_features, norm_eps=model.norm.eps,
+                tie_embeddings=not hasattr(model, 'lm_head'),
+                max_len=model.max_len, bias=a.W_q.bias is not None)
+
+def _check_same_tensors(mine, theirs):
+    """Raise on the first name whose tensor is missing or differs in shape.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    for name in sorted(set(mine) | set(theirs)):
+        if name not in theirs or name not in mine:
+            side = 'source' if name not in theirs else 'PackedGPT'
+            raise ValueError(f'adopt: {name} is missing in the {side}')
+        if mine[name].shape != theirs[name].shape:
+            raise ValueError(f'adopt: {name} has shape '
+                             f'{tuple(theirs[name].shape)}, PackedGPT '
+                             f'expects {tuple(mine[name].shape)}')
+
+_BASE_ROPE = None, 1.0  # (rope_inv_freq, rope_mscale) until set_rope
+d2l.PackedAttention.rope_inv_freq, d2l.PackedAttention.rope_mscale = _BASE_ROPE
+d2l.PackedGPT.rope_inv_freq, d2l.PackedGPT.rope_mscale = _BASE_ROPE
+d2l.PackedGPT.rope_scheme, d2l.PackedGPT.rope_scale = 'none', 1.0
+d2l.PackedGPT.trained_len = None  # max_len before the first set_rope
+
+def _packed_rope_tables(model, pos):
+    """RoPE tables of positions pos with the model's frequencies and scale
+    (base RoPE until set_rope); pos is 'rope' here.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if model.pos != 'rope':
+        raise ValueError(f"pos is 'rope' or 'learned', not {model.pos!r}")
+    return _rope_tables(pos, model.head_width, model.rope_theta,
+                        getattr(model, 'rope_inv_freq', None),
+                        getattr(model, 'rope_mscale', 1.0))
+
+def _layout_hash(shards):
+    """SHA-256 over the manifest's per-file SHA-256 values, in order.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    h = hashlib.sha256()
+    for s in shards.shards:
+        for ext in d2l._SHARD_EXT:
+            h.update(s['sha256'][ext].encode())
+    return h.hexdigest()
+
+def _physical_step(skipped, step):
+    """The step of the unskipped schedule that logical step uses.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    for k in sorted(skipped):
+        step += k <= step
+    return step
+
+def _window_indices(stream, step):
+    """The global batch of logical step `step`: a slice of the permutation
+    of the window indices seeded by (seed, epoch), at the physical step the
+    skip set leaves it (every rank of a stream calls this first).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if stream.global_batch % stream.world:
+        raise ValueError(f'global_batch {stream.global_batch} is not a '
+                         f'multiple of world {stream.world}')
+    p = _physical_step(stream.skipped, step)
+    e = stream.epoch + p // stream.steps_per_epoch
+    j = p % stream.steps_per_epoch
+    cached = getattr(stream, '_perm', None)
+    if cached is None or cached[0] != (stream.seed, e):
+        rng = np.random.default_rng([stream.seed, e])
+        stream._perm = ((stream.seed, e), rng.permutation(stream.n_seq))
+    G = stream.global_batch
+    return stream._perm[1][j * G:(j + 1) * G]
+
+def _windows(stream, idx):
+    """Windows idx of seq_len + 1 tokens, as an int64 array.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    T = stream.seq_len
+    return np.stack([stream.shards.read(int(i) * T, T + 1)
+                     for i in idx]).astype(np.int64)
+
+RestartOverlap = collections.namedtuple(
+    'RestartOverlap', ['steps', 'windows', 'naive_match', 'naive_seen',
+                       'stateless_match', 'stateless_seen'])
+
+def reseeded_restart_overlap(n_seq=10_000, batch=64, crash_step=40,
+                             steps=50, seed=0):
+    """A run that crashes at crash_step and restarts with a re-seeded
+    shuffle, against a stateless cursor, over the steps after the crash:
+    their number and windows, how many batches equal the uninterrupted
+    run's, and how many windows the run had already seen before the crash.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    perm = np.random.default_rng([seed, 0]).permutation(n_seq)
+    after = np.random.default_rng([seed + 1, 0]).permutation(n_seq)
+    later = range(crash_step, steps)
+    planned = [perm[s * batch:(s + 1) * batch] for s in later]
+    reseeded = [after[s * batch:(s + 1) * batch] for s in later]
+    before = perm[:crash_step * batch]
+
+    def overlap(batches):  # (batches as planned, windows seen before)
+        return (int(sum(np.array_equal(a, b)
+                        for a, b in zip(planned, batches))),
+                int(np.isin(np.concatenate(batches), before).sum()))
+    return RestartOverlap(len(later), len(later) * batch, *overlap(reseeded),
+                          *overlap(planned))
+
+def _ddp_setup():
+    """Join the process group torchrun describes: (rank, world, device).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    import torch.distributed as dist
+    rank = int(os.environ.get('RANK', 0))
+    world = int(os.environ.get('WORLD_SIZE', 1))
+    local = int(os.environ.get('LOCAL_RANK', 0))
+    cuda = torch.cuda.is_available()
+    device = torch.device('cuda', local) if cuda else torch.device('cpu')
+    if cuda:
+        torch.cuda.set_device(device)
+    if world > 1 and not dist.is_initialized():
+        dist.init_process_group('nccl' if cuda else 'gloo',
+                                device_id=device if cuda else None)
+    return rank, world, device
+
+def _rank_world():
+    import torch.distributed as dist
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank(), dist.get_world_size()
+    return 0, 1
+
+def _all_reduce(x, op):
+    import torch.distributed as dist
+    if _rank_world()[1] == 1 or not torch.is_tensor(x):
+        return x
+    x = x.clone()
+    dist.all_reduce(x, op=getattr(dist.ReduceOp, op))
+    return x
+
+def _all_reduce_sum(x):
+    """x summed over the ranks (x itself without a process group).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    return _all_reduce(x, 'SUM')
+
+def _all_reduce_max(x):
+    return _all_reduce(x, 'MAX')
+
+def _ddp_module(model):
+    m = getattr(model, '_orig_mod', model)  # under torch.compile
+    return m if isinstance(m, torch.nn.parallel.DistributedDataParallel) \
+        else None
+
+_FORCE_NO_SYNC = [False]  # the throughput probe times steps without sync
+
+def _no_sync(model, skip):
+    """DDP's no_sync() while skip (micro-batches before the last), else a
+    null context.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    ddp = _ddp_module(model)
+    if ddp is not None and (skip or _FORCE_NO_SYNC[0]):
+        return ddp.no_sync()
+    return contextlib.nullcontext()
+
+def _unwrap(model):
+    """The module inside torch.compile and DistributedDataParallel.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    model = getattr(model, '_orig_mod', model)
+    return getattr(model, 'module', model) if isinstance(
+        model, torch.nn.parallel.DistributedDataParallel) else model
+
+_T975 = (12.7062, 4.30265, 3.18245, 2.77645, 2.57058, 2.44691, 2.36462,
+         2.30600, 2.26216, 2.22814)  # Student t, 97.5% point, dof 1-10
+
+def t_interval(x, alpha=0.05):
+    """(mean, half-width) of the two-sided 1 - alpha t interval of x.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    x = np.asarray(x, dtype=np.float64)
+    n = len(x)
+    if alpha == 0.05 and 2 <= n <= 11:
+        t = _T975[n - 2]
+    else:
+        from scipy import stats
+        t = float(stats.t.ppf(1 - alpha / 2, n - 1))
+    return float(x.mean()), float(t * x.std(ddof=1) / math.sqrt(n))
+
+PACKING_PIPELINES = ('padded', 'packed', 'sdpa-mask', 'flex-mask')
+
+def _padded_batch(shards, T, G, step):
+    """Documents step * G ... step * G + G - 1, one per row, cut after T
+    targets and padded with EOS; padded targets are -100.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    X = torch.full((G, T), shards.eos_id, dtype=torch.int64)
+    Y = torch.full((G, T), -100, dtype=torch.int64)
+    for r in range(G):
+        d = torch.from_numpy(shards.doc((step * G + r) % shards.n_docs)).long()
+        n = min(len(d) - 1, T)
+        X[r, :n], Y[r, :n] = d[:n], d[1:n + 1]
+    pos = torch.arange(T, dtype=torch.int32).expand(G, T).contiguous()
+    return dict(input_ids=X, labels=Y, doc_ids=torch.zeros_like(pos),
+                pos_ids=pos)
+
+def _pipeline_batches(pipeline, shards, T, G, steps, seed):
+    """The first steps global batches of a pipeline: padded documents, or
+    the windows of a PackedStream.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    if pipeline == 'padded':
+        return [_padded_batch(shards, T, G, s) for s in range(steps)]
+    stream = d2l.PackedStream(shards, T, G, seed=seed)
+    return [stream.batch(s) for s in range(steps)]
+
+def _timed_step(model, optimizer, micro, n_valid, masked, cfg):
+    """One training step as pretrain_step takes it (bf16 autocast, chunked
+    token-weighted loss, clipping, AdamW), with the document mask only if
+    masked (else causal attention over the whole row).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    for mb in micro:
+        ctx = d2l.PackCtx(mb['doc_ids'], mb['pos_ids']) if masked else None
+        with torch.autocast(mb['input_ids'].device.type, torch.bfloat16,
+                            enabled=cfg.dtype == 'bf16'):
+            H, W = model(mb['input_ids'], ctx, return_hidden=True)
+            loss, _ = d2l.chunked_lm_loss(H, W, mb['labels'],
+                                          z_loss=cfg.z_loss)
+        (loss / n_valid).backward()
+    params = [p for g in optimizer.param_groups for p in g['params']]
+    torch.nn.utils.clip_grad_norm_(params, cfg.clip or math.inf)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+def _throughput_row(cfg, pipeline, T, batches, warmup, device):
+    """Useful (valid-target) tokens per second, median and quartiles over
+    the steps after warmup, the median step time, the padding share and the
+    peak memory of one pipeline at window length T.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    torch._dynamo.reset()  # a fresh compile for every model
+    torch.manual_seed(cfg.seed)
+    backend = {'sdpa-mask': 'sdpa', 'flex-mask': 'flex'}.get(pipeline,
+                                                             'auto')
+    raw = d2l.PackedGPT.from_arch(cfg.arch._replace(T=T),
+                                  backend=backend).to(device)
+    cuda = device.type == 'cuda'
+    optimizer = torch.optim.AdamW(d2l.param_groups(raw, cfg.wd),
+                                  lr=cfg.peak_lr, betas=cfg.betas,
+                                  eps=cfg.eps, fused=cuda)
+    model = torch.compile(raw) if cfg.compile else raw
+    m = max(1, cfg.micro_batch * cfg.arch.T // T)  # same tokens per micro
+    sync = (lambda: torch.cuda.synchronize(device)) if cuda else (
+        lambda: None)
+    if cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+    rates, times = [], []
+    for k, b in enumerate(batches):
+        b = {key: v.to(device) for key, v in b.items()}
+        n_valid = (b['labels'] != -100).sum()
+        micro = [{key: v[i:i + m] for key, v in b.items()}
+                 for i in range(0, len(b['labels']), m)]
+        sync()
+        t = time.perf_counter()
+        _timed_step(model, optimizer, micro, n_valid,
+                    pipeline.endswith('-mask'), cfg)
+        sync()
+        if k >= warmup:
+            times.append(time.perf_counter() - t)
+            rates.append(n_valid.item() / times[-1])
+    padding = (float(np.mean([(b['labels'] == -100).float().mean()
+                              for b in batches]))
+               if pipeline == 'padded' else 0.0)  # every -100 is a pad
+    q1, med, q3 = np.percentile(rates, [25, 50, 75])
+    row = dict(pipeline=pipeline, T=T, tok_s=med, tok_s_q1=q1, tok_s_q3=q3,
+               step_ms=1e3 * float(np.median(times)), padding=padding,
+               peak_gib=(torch.cuda.max_memory_allocated(device) / 2 ** 30
+                         if cuda else float('nan')), status='ok')
+    del model, raw, optimizer
+    if cuda:
+        torch.cuda.empty_cache()
+    return row
+
+def _throughput_table(cfg, pipelines, seq_lens, steps, warmup, shards,
+                      device):
+    """_throughput_row for every pipeline and window length, at cfg's
+    tokens per step; a FlexAttention row that fails reads 'flex
+    unavailable' (any other failure raises).
+
+    Defined in :numref:`sec_lm_data_path`"""
+    rows = []
+    for T in seq_lens:
+        G = cfg.global_batch * cfg.arch.T // T  # sequences per step
+        for p in pipelines:
+            batches = _pipeline_batches(p, shards, T, G, warmup + steps,
+                                        cfg.data_seed)
+            try:
+                rows.append(_throughput_row(cfg, p, T, batches, warmup,
+                                            device))
+            except Exception as e:
+                if p != 'flex-mask':
+                    raise
+                print(f'flex-mask at T={T}: {type(e).__name__}: {e}',
+                      file=sys.stderr)
+                rows.append(dict(pipeline=p, T=T, status='flex unavailable'))
+    df = pd.DataFrame(rows)
+    df['gpu'] = (torch.cuda.get_device_name(device)
+                 if device.type == 'cuda' else 'cpu')
+    return df
+
+def packing_throughput(cfg, pipelines=PACKING_PIPELINES, seq_lens=(1024,
+                       4096), steps=50, warmup=5):
+    """Training throughput of cfg's model under each input pipeline at each
+    window length T, at cfg's tokens per step: 'padded' (one document per
+    row), 'packed' (windows, causal attention across documents),
+    'sdpa-mask' and 'flex-mask' (windows with the document mask). Columns:
+    useful tokens/s (median, quartiles over steps), step time, padding
+    share, peak memory. The committed table, or measured on one GPU
+    (compiled) under D2L_RERUN=pdp-throughput.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    config = dict(cfg=d2l._cfg_json(cfg), pipelines=list(pipelines),
+                  seq_lens=list(seq_lens), steps=steps, warmup=warmup)
+
+    def compute():
+        if not torch.cuda.is_available():
+            raise RuntimeError('pdp-throughput measures on a GPU')
+        return _throughput_table(cfg, pipelines, seq_lens, steps, warmup,
+                                 d2l._train_shards(cfg), torch.device('cuda'))
+    return _show_label(d2l._pretrain_result('pdp-throughput', compute,
+                                            config))
+
+PackingRuns = collections.namedtuple('PackingRuns',
+                                     ['table', 'losses', 'leak', 'label'])
+
+class _UnmaskedStream(d2l.PackedStream):
+    """A PackedStream read the way a plain causal model reads it: every
+    window is one document for attention (doc_ids 0, positions 0 ... T-1);
+    windows and targets are PackedStream's, so a pair of runs differs only
+    in the mask.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    def batch(self, step):
+        b = super().batch(step)
+        b['doc_ids'] = torch.zeros_like(b['doc_ids'])
+        b['pos_ids'] = torch.arange(self.seq_len, dtype=torch.int32).expand_as(
+            b['pos_ids']).contiguous()
+        return b
+
+def _mask_run_config(cfg, tokens):
+    """cfg shortened to tokens (rounded to whole steps): WSD with 5% warmup
+    and 10% decay, validation at the end only, nothing saved.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    steps = round(tokens / (cfg.global_batch * cfg.arch.T))
+    return dataclasses.replace(
+        cfg, steps=steps, warmup=round(0.05 * steps),
+        decay=round(0.1 * steps), val_every=0, probe_every=0, stats_every=0,
+        ckpt_steps=(), state_steps=(), state_every=0, branches=(),
+        out_dir=None)
+
+def _foreign_mass(q, k, doc_ids, chunk=256):
+    """Per window: the mean, over queries that have an earlier key of
+    another document, of the causal attention mass on such keys (averaged
+    over heads; fp32), and the share uniform attention would put there;
+    nan for a window that holds one document.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    B, H, T, d_h = q.shape
+    q, k = q.float(), k.float()
+    j = torch.arange(T, device=q.device)
+    mass, base, n = (torch.zeros(B, device=q.device) for _ in range(3))
+    for a in range(0, T, chunk):
+        i = torch.arange(a, min(a + chunk, T), device=q.device)
+        causal = j[None, :] <= i[:, None]                   # (c, T)
+        s = q[:, :, i] @ k.transpose(-2, -1) / math.sqrt(d_h)
+        p = torch.softmax(s.masked_fill(~causal, -math.inf), -1)
+        foreign = (doc_ids[:, i, None] != doc_ids[:, None, :]) & causal
+        has = foreign.any(-1)                               # (B, c)
+        m = (p * foreign[:, None]).sum(-1).mean(1)          # over heads
+        mass += torch.where(has, m, 0.0).sum(-1)
+        base += torch.where(has, foreign.sum(-1) / (i + 1), 0.0).sum(-1)
+        n += has.sum(-1)
+    return mass / n, base / n
+
+def _leak_table(model, X, eos_id=0, batch=8, n_boot=2000, seed=0):
+    """Per block of a model trained without the document mask: the mean
+    over windows X of the attention mass on other documents' keys, a 95%
+    bootstrap interval over windows, and the uniform-attention share.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    dev = next(model.parameters()).device
+    doc_ids = d2l.doc_ids_from_eos(X.int(), eos_id)[0]
+    leak, uniform = [], []
+    with torch.no_grad():
+        for a in range(0, len(X), batch):
+            Xb, db = X[a:a + batch].to(dev), doc_ids[a:a + batch].to(dev)
+            per_layer = []
+            for attn, Y, tables in d2l._attention_inputs(model, Xb, None):
+                q, k, _ = attn.qkv(Y.float(), tables=tables)
+                k = k.repeat_interleave(attn.num_heads // attn.num_kv_heads,
+                                        1)
+                m, u = _foreign_mass(q, k, db)
+                per_layer.append(m)
+            leak.append(torch.stack(per_layer, 1).cpu())
+            uniform.append(u.cpu())
+    M, U = torch.cat(leak).double().numpy(), torch.cat(uniform).numpy()
+    keep = ~np.isnan(M[:, 0])  # windows with more than one document
+    M, U = M[keep], U[keep]
+    idx = np.random.default_rng(seed).integers(0, len(M), (n_boot, len(M)))
+    lo, hi = np.percentile(M[idx].mean(1), [2.5, 97.5], axis=0)
+    return pd.DataFrame(dict(layer=np.arange(M.shape[1]), leak=M.mean(0),
+                             lo=lo, hi=hi, uniform=float(U.mean()),
+                             windows=len(M)))
+
+def _mask_runs(cfg, seeds, train, val_fn, leak_X, device, every=10):
+    """For each seed, train cfg's model on train (on device) with and
+    without the document mask (the stream seed is the model seed, so a pair
+    sees the same batches): final validation loss (val_fn), the training
+    loss every `every` steps, and the leak of the unmasked seeds[0] model on
+    leak_X.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    finals, traces, leak = [], [], None
+    for seed in seeds:
+        row = dict(seed=seed)
+        for arm, Stream in (('masked', d2l.PackedStream),
+                            ('unmasked', _UnmaskedStream)):
+            torch._dynamo.reset()
+            torch.manual_seed(seed)
+            model = d2l.PackedGPT.from_arch(cfg.arch).to(device)
+            stream = Stream(train, cfg.arch.T, cfg.global_batch, seed=seed)
+            log = d2l.pretrain(model, stream, dataclasses.replace(
+                cfg, seed=seed, data_seed=seed), val_fn=val_fn)
+            row[arm] = float(log['val_loss'].dropna().iloc[-1])
+            keep = log[(log['step'] % every == 0) | (log['step'] ==
+                                                      cfg.steps)]
+            traces.append(pd.DataFrame(dict(arm=arm, seed=seed,
+                                            step=keep['step'],
+                                            loss=keep['loss'])))
+            if arm == 'unmasked' and seed == seeds[0]:
+                leak = _leak_table(model, leak_X, train.eos_id)
+            del model, stream
+        finals.append(row)
+    return PackingRuns(pd.DataFrame(finals), pd.concat(traces,
+                                                       ignore_index=True),
+                       leak, '')
+
+def packing_comparison(cfg, tokens=25_000_000, seeds=(0, 1, 2),
+                       leak_windows=64):
+    """Masked against unmasked training of cfg's model for tokens tokens
+    with paired seeds, both validated with the document mask (each
+    document on its own, as at inference): PackingRuns(table: seed, masked,
+    unmasked final validation loss; losses: training loss every 10 steps;
+    leak: per block, the unmasked seeds[0] model's attention mass on other
+    documents over leak_windows validation windows, with a 95% bootstrap
+    interval). The committed result, or trained on one GPU under
+    D2L_RERUN=pdp-mask-runs.
+
+    Defined in :numref:`sec_lm_data_path`"""
+    run_cfg = _mask_run_config(cfg, tokens)
+    config = dict(cfg=d2l._cfg_json(run_cfg), tokens=tokens,
+                  seeds=list(seeds), leak_windows=leak_windows)
+
+    def compute():
+        if not torch.cuda.is_available():
+            raise RuntimeError('pdp-mask-runs trains on a GPU')
+        val = d2l.reference_shards('val')
+        T = cfg.arch.T
+        leak_X = torch.from_numpy(np.stack([
+            val.read(i * T, T) for i in range(leak_windows)]).astype(np.int64))
+        return _mask_runs(run_cfg, seeds, d2l._train_shards(run_cfg),
+                          d2l._val_fn(run_cfg), leak_X, torch.device('cuda'))
+    result = _show_label(d2l._pretrain_result('pdp-mask-runs', compute,
+                                              config))
+    if isinstance(result, pd.DataFrame):  # the labelled pending result
+        return PackingRuns(result, result, result, d2l._label_of(result))
+    return PackingRuns(result.table, result.losses, result.leak,
+                       result.label)
+
+d2l.DATA_HUB['lm-fwedu-val-domains-v1'] = (
+    d2l.LM_DATA_URL + 'lm-fwedu-val-domains-v1.jsonl.gz',
+    '180e3865876bb019eea808b4222a090bedda9aaa')
+d2l.DATA_HUB['lm-r2t1-log-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-log-v1.jsonl.gz',
+    'cb398bde00c2415fd1e82a69501cce64e57341e9')
+d2l.DATA_HUB['lm-r2t1-s127-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s127-v1.safetensors',
+    '45d9c3c86ee988d2279bfab40a0412fd050561cf')
+d2l.DATA_HUB['lm-r2t1-s254-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s254-v1.safetensors',
+    'ab02e70bbbc42ee92832ec812194bbf9e2412cbc')
+d2l.DATA_HUB['lm-r2t1-s509-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s509-v1.safetensors',
+    'faa881f42c6066194bbc2f76e24b928cb71bdf55')
+d2l.DATA_HUB['lm-r2t1-s763-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s763-v1.safetensors',
+    '1eeb53e34acbaa8242896f70b16967d2e1c29aec')
+d2l.DATA_HUB['lm-r2t1-s1017-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s1017-v1.safetensors',
+    '0edbc49afe5387eb08a4f04cc39720d69c6d4455')
+d2l.DATA_HUB['lm-r2t1-s1144-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s1144-v1.safetensors',
+    '69db306e06d1abf391be788ad5d64d46c77e5169')
+d2l.DATA_HUB['lm-r2t1-s1221-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s1221-v1.safetensors',
+    '47b2715c2c4af418e4f449beffb504faaf4118e7')
+d2l.DATA_HUB['lm-r2t1-s1297-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s1297-v1.safetensors',
+    'c2446e3d272e84204c053b417acc02d21eee4ad7')
+d2l.DATA_HUB['lm-r2t1-s1373-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s1373-v1.safetensors',
+    '91593410d65e6edb0a1b8681a2a20344e7be04c3')
+d2l.DATA_HUB['lm-r2t1-s1450-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s1450-v1.safetensors',
+    '3216071fcd7a5eb6f0afd7da3fd6c19545b1bcff')
+d2l.DATA_HUB['lm-r2t1-s1526-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s1526-v1.safetensors',
+    'ab1404181189d79fc45fd581a2e9f32fe0f64bfc')
+d2l.DATA_HUB['lm-r2t1-s1297-state-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-s1297-state-v1.pt',
+    '9e635a58da51f219333f35c2a1417a06124488ba')
+d2l.DATA_HUB['lm-r2t1-evals-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2t1-evals-v1.json.gz',
+    '72c3ecec0b84a0a9bd899e6dd8ba1128ce559e42')
+d2l.DATA_HUB['lm-r2-spike-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-spike-v1.json.gz',
+    'b5616a662d8eeb4a04c41cc3e3637f4d80563aa3')
+d2l.DATA_HUB['lm-r2-inst-t1-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-inst-t1-v1.json.gz',
+    '7095f284a524f7a21512483cfe5ecc7093762638')
+d2l.DATA_HUB['lm-r2-train-log-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-train-log-v1.jsonl.gz',
+    '8c955acf12a939307fed602bd22fa6ce769c5ed3')
+d2l.DATA_HUB['lm-r2-config-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-config-v1.json',
+    '4eb73e0e30ca4aaeb6005ff62693f1ca7554a44f')
+d2l.DATA_HUB['lm-r2-probe-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-probe-v1.json.gz',
+    'f4dd9bc981c7984d120a896c10ae8370ce6b8ec2')
+d2l.DATA_HUB['lm-r2-s500-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s500-v1.safetensors',
+    'fc7ea408faea5c936763b42f96ee5547bc9f62d3')
+d2l.DATA_HUB['lm-r2-s1000-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s1000-v1.safetensors',
+    '9fc7ef006390315141af3c16aaf313d420ade8d7')
+d2l.DATA_HUB['lm-r2-s2000-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s2000-v1.safetensors',
+    'f2befa5e2554b6be91766a772396ee10ed1cb2c5')
+d2l.DATA_HUB['lm-r2-s3000-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s3000-v1.safetensors',
+    'a665e2983d26dffb546c92b46c79ee041fb0c7b9')
+d2l.DATA_HUB['lm-r2-s4000-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s4000-v1.safetensors',
+    'f1623a5452ffc204e3803903f458f542bb04ab8e')
+d2l.DATA_HUB['lm-r2-s4500-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s4500-v1.safetensors',
+    '4d6d5ddfe8ea57a67ac953b6f9321b038f681845')
+d2l.DATA_HUB['lm-r2-s4800-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s4800-v1.safetensors',
+    '401899e18609a7d6911e53c6afdfd4a35d92a77d')
+d2l.DATA_HUB['lm-r2-s5100-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s5100-v1.safetensors',
+    '8d48b8fd79c5b69f68cc2fd51eb87128cf8fae89')
+d2l.DATA_HUB['lm-r2-s5400-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s5400-v1.safetensors',
+    '9f6bc7b3822086e5014e1d5d592e78ab37c80f41')
+d2l.DATA_HUB['lm-r2-s5700-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s5700-v1.safetensors',
+    '7511a32055eb951e5852a9df6e8b864b18710b23')
+d2l.DATA_HUB['lm-r2-s6000-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s6000-v1.safetensors',
+    '869d5f6637f455108557ee25a02c6a1678dba888')
+d2l.DATA_HUB['lm-r2-s5100-state-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-s5100-state-v1.pt',
+    'ffb9e95f1b0867206c5dd33db60d80a77e259f99')
+d2l.DATA_HUB['lm-r2-evals-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-evals-v1.json.gz',
+    '78ae3caa3a7573df21fceafdd84d2045cf2a57ea')
+d2l.DATA_HUB['lm-ladder-logs-v1'] = (
+    d2l.LM_DATA_URL + 'lm-ladder-logs-v1.jsonl.gz',
+    '4a64125165abd77b05dcd0e2c5e53b485547ec67')
+d2l.DATA_HUB['lm-ladder-config-v1'] = (
+    d2l.LM_DATA_URL + 'lm-ladder-config-v1.json',
+    '28ba56be7ef0e427ae982096fdac0fff1aa3b38d')
+d2l.DATA_HUB['lm-r2-inst-t2-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-inst-t2-v1.json.gz',
+    '3296eb030f2cd5c5d3d725293d7b0839f61c100c')
+d2l.DATA_HUB['lm-ladder-evals-v1'] = (
+    d2l.LM_DATA_URL + 'lm-ladder-evals-v1.json.gz',
+    'ef5eafbad161f4d0926a9178e7285bda1563294d')
+d2l.DATA_HUB['lm-r2-inst-t1-v2'] = (
+    d2l.LM_DATA_URL + 'lm-r2-inst-t1-v2.json.gz',
+    'f5b3f6ad50deb99c8b26e9032c380e8da8ee2d61')
+d2l.DATA_HUB['lm-r2-spike-v2'] = (
+    d2l.LM_DATA_URL + 'lm-r2-spike-v2.json.gz',
+    'b4ff5e574951b448cbf5b56de3070efe37e3b233')
+d2l.DATA_HUB['lm-r2-eps-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-eps-v1.json.gz',
+    'cee84660c4ed37114fd5b2d338204c19c0289e3e')
+d2l.DATA_HUB['lm-r2-size-xfer-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-size-xfer-v1.json.gz',
+    '5cb9f473e0ba7a7f447a528871115f0726255348')
+
+d2l.PRETRAIN_ARTIFACTS['reference-run-log'] = (
+    'lm-r2-train-log-v1', 'jsonl')
+d2l.PRETRAIN_ARTIFACTS['reference-evals'] = (
+    'lm-r2-evals-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['t1-evals'] = ('lm-r2t1-evals-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['ladder-logs'] = ('lm-ladder-logs-v1', 'jsonl')
+d2l.PRETRAIN_ARTIFACTS['ladder-evals'] = (
+    'lm-ladder-evals-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['t1-runs'] = ('lm-r2t1-log-v1', 'jsonl')
+d2l.PRETRAIN_ARTIFACTS['instability-t1'] = (
+    'lm-r2-inst-t1-v2', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['instability-t2'] = (
+    'lm-r2-inst-t2-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['spike-replay'] = ('lm-r2-spike-v2', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['eps-headroom'] = ('lm-r2-eps-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['size-transfer'] = (
+    'lm-r2-size-xfer-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['throughput-probe'] = ('lm-r2-probe-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['val-domains'] = ('lm-fwedu-val-domains-v1', 'jsonl')
+
+d2l.PRETRAIN_JOBS['t1-runs'] = ('launch_pretrain', lambda: dict(
+    cfgs=[d2l.r2_config('t1', seed=s) for s in (0, 1, 2)], n_gpus=1))
+d2l.PRETRAIN_JOBS['reference-run'] = ('launch_pretrain', lambda: dict(
+    cfgs=d2l.r2_config('r2'), n_gpus=4))
+d2l.PRETRAIN_JOBS['ladder'] = ('launch_pretrain', lambda: dict(
+    cfgs=[d2l.r2_config(p) for p in ('ladder-25m', 'ladder-54m',
+                                     'ladder-88m')], n_gpus=4))
+d2l.PRETRAIN_JOBS['reference-evals'] = ('reference_evals', lambda: dict(
+    steps=d2l.REFERENCE_STEPS,
+    tasks=('hellaswag', 'arc_easy', 'piqa', 'sciq', 'winogrande')))
+d2l.PRETRAIN_JOBS['t1-evals'] = ('reference_evals', lambda: dict(
+    steps=d2l.T1_STEPS,
+    tasks=('hellaswag', 'arc_easy', 'piqa', 'sciq', 'winogrande'),
+    preset='t1'))
+d2l.PRETRAIN_JOBS['ladder-evals'] = ('ladder_evals', lambda: dict(
+    ladder=d2l._job_log('ladder'), log=d2l._job_log('reference-run'),
+    tasks=('hellaswag', 'arc_easy', 'piqa', 'sciq', 'winogrande')))
+d2l.PRETRAIN_JOBS['inst-t2'] = ('instability_arms', lambda: dict(
+    cfg=d2l.r2_config('r2'), lrs=(6e-3,), variants=('none', 'qk_clip'),
+    steps=500, tau=d2l.tau_rule(d2l._job_log('reference-run'), 300, 500)))
+d2l.PRETRAIN_JOBS['inst-t1-none'] = (
+    'instability_arms', lambda: d2l._inst_t1_job())
+d2l.PRETRAIN_JOBS['inst-t1-qkclip'] = (
+    'instability_arms', lambda: d2l._inst_t1_job())
+d2l.PRETRAIN_JOBS['inst-t1-qknorm'] = (
+    'instability_arms', lambda: d2l._inst_t1_job())
+d2l.PRETRAIN_JOBS['inst-t1-softcap'] = (
+    'instability_arms', lambda: d2l._inst_t1_job())
+d2l.PRETRAIN_JOBS['inst-t1-clip'] = (
+    'instability_arms', lambda: d2l._inst_t1_job())
+d2l.PRETRAIN_JOBS['inst-t1-warmup'] = (
+    'instability_arms', lambda: d2l._inst_t1_job())
+d2l.PRETRAIN_JOBS['size-xfer-pilot'] = (
+    'size_transfer', lambda: d2l._size_xfer_job())
+d2l.PRETRAIN_JOBS['size-xfer'] = (  # added after the pilot's go (F17)
+    'size_transfer', lambda: d2l._size_xfer_job())
+d2l.PRETRAIN_JOBS['spike-replay'] = (
+    'spike_replay', lambda: d2l._spike_job())
+d2l.PRETRAIN_JOBS['eps-headroom'] = (
+    'adam_eps_headroom', lambda: dict(lr=1e-3))
+
+REFERENCE_STEPS = (500, 1000, 2000, 3000, 4000, 4500, 4800, 5100, 5400, 5700,
+                   6000)
+
+T1_STEPS = (127, 254, 509, 763, 1017, 1144, 1221, 1297, 1373, 1450,
+            1526)  # the same fractions of the t1 run's 1,526 steps
+
+def _preset_saves(preset):
+    """What a preset's run saves: bf16 checkpoints, pinned full states
+    (branch points and the end of the stable phase), rolling states, and
+    the branches (from_step, decay_steps) that finish 10N and 5N budgets;
+    for r2 also its logit-statistics interval (10 steps, so that the
+    change points of 'Who Moves First' resolve to 10 steps).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    ladder = {'ladder-25m': ((816, 144), (408, 72)),
+              'ladder-54m': ((1760, 310), (880, 155)),
+              'ladder-88m': ((2857, 504), (1428, 252))}
+    _, steps, _, decay, _, _ = d2l.R2_SCHEDULES[preset]
+    if preset == 'r2':
+        return dict(ckpt_steps=REFERENCE_STEPS, state_steps=(1275, 2550,
+                                                             5100),
+                    state_every=500, branches=((2550, 450), (1275, 225)),
+                    stats_every=10)
+    if preset in ladder:
+        b = ladder[preset]
+        return dict(ckpt_steps=(steps,), state_steps=tuple(sorted(
+            f for f, _ in b)), state_every=500, branches=b)
+    if preset == 't1':  # checkpoints for the stand-in while r2 is pending
+        return dict(ckpt_steps=T1_STEPS, state_steps=(steps - decay,))
+    return dict(ckpt_steps=(steps,), state_every=500 if steps > 1500 else 0)
+
+def _arch_fields(arch):
+    """(L, d, H, H_kv, d_h, f, V, tied) of a Transformers config (dict or
+    object; its names are read first) or of an Arch.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    get = arch.get if isinstance(arch, dict) else (
+        lambda k: getattr(arch, k, None))
+    if get('num_hidden_layers') is not None:
+        L, d, H = (get('num_hidden_layers'), get('hidden_size'),
+                   get('num_attention_heads'))
+        tied = get('tie_word_embeddings')  # absent: Transformers' default
+        return (L, d, H, get('num_key_value_heads') or H,
+                get('head_dim') or d // H, get('intermediate_size'),
+                get('vocab_size'), True if tied is None else bool(tied))
+    return (arch.L, arch.d, arch.H, arch.H_kv, arch.d_h, arch.f, arch.vocab,
+            arch.tie)
+
+GPU_PEAK_BF16 = {  # dense bf16 FLOP/s with fp32 accumulation, per GPU
+    'NVIDIA GeForce RTX 4090': 165e12,
+    'NVIDIA A100-SXM4-40GB': 312e12, 'NVIDIA A100-SXM4-80GB': 312e12,
+    'NVIDIA H100 80GB HBM3': 989e12}
+
+def _peak_flops(device):
+    if device.type != 'cuda':
+        return None
+    return GPU_PEAK_BF16.get(torch.cuda.get_device_name(device))
+
+# Fields added after runs were committed, each with its default then: a
+# field is left out of _cfg_json only while it equals that value, so if a
+# default here ever changes, the committed configurations change with it.
+_CFG_ADDED = {'clip_from': None}
+
+def _cfg_json(cfg):
+    """A PretrainConfig as JSON values (the arch as a dict); a field added
+    after runs were committed is left out at its default, so the stored
+    configurations of those runs still match.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    out = d2l._jsonable(cfg)
+    out['arch'] = cfg.arch._asdict()
+    for k, default in _CFG_ADDED.items():
+        if out.get(k) == default:
+            del out[k]
+    return out
+
+def _cfg_from_json(d):
+    d = dict(d)
+    d['arch'] = d2l.Arch(**d['arch'])
+    for k in ('betas', 'ckpt_steps', 'state_steps'):
+        d[k] = tuple(d[k])
+    d['branches'] = tuple(tuple(b) for b in d['branches'])
+    return d2l.PretrainConfig(**d)
+
+def _train_shards(cfg):
+    """The training shards of a config: '100m' (one shard) or '4b' (the
+    first 32 of the 40 shards, 3.2B tokens: the reference run's epoch).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    with d2l._quiet():
+        if cfg.data == '100m':
+            return d2l.fwedu_shards('100m')
+        if cfg.data == '4b':
+            return d2l.fwedu_shards('4b', max_tokens=3_145_728_001)
+    raise ValueError(f'unknown data {cfg.data!r}')
+
+_Segment = collections.namedtuple('_Segment', 'name start total decay')
+
+class _PretrainRun:
+    """Everything pretrain does besides the step (see the file header).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    def __init__(self, model, stream, cfg, val_fn, resume):
+        self.cfg, self.stream, self.val_fn = cfg, stream, val_fn
+        self.rank, self.world, self.device = (
+            d2l._ddp_setup() if cfg.ddp else (0, 1, next(
+                model.parameters()).device))
+        if (stream.rank, stream.world) != (self.rank, self.world):
+            raise ValueError(f'stream is rank {stream.rank} of {stream.world}'
+                             f', the run {self.rank} of {self.world}')
+        self.raw = model.to(self.device)
+        cuda = self.device.type == 'cuda'
+        self.optimizer = torch.optim.AdamW(
+            d2l.param_groups(self.raw, cfg.wd), lr=cfg.peak_lr,
+            betas=cfg.betas, eps=cfg.eps, fused=cuda)
+        net = self.raw
+        if cfg.ddp:
+            net = torch.nn.parallel.DistributedDataParallel(
+                net, device_ids=[self.device] if cuda else None,
+                gradient_as_bucket_view=True)
+        self.model = torch.compile(net) if cfg.compile else net
+        self.accum = cfg.accum(self.world)
+        self.step_tokens = cfg.global_batch * cfg.arch.T
+        self.peak = _peak_flops(self.device)
+        self.gpu = (torch.cuda.get_device_name(self.device) if cuda
+                    else 'cpu')
+        self.out, self.rows, self.halt = cfg.out_dir, [], False
+        self.grad_hist = collections.deque(maxlen=100)
+        self._mem_states, self._expect = {}, None
+        self.start = 0
+        path = self._resume_path(resume)
+        if path is not None:
+            self.start = self._load_state(path)
+        self.log_path = self._log_file(cfg.preset)
+        if self.log_path and self.rank == 0:
+            d2l._truncate_log(self.log_path, self.start)
+
+    # -- segments: the main run, then each branch from its saved state --
+    def segments(self):
+        cfg = self.cfg
+        if self.start < cfg.steps:
+            self._expect = self.start + 1  # checked by the segment's 1st row
+            yield _Segment(cfg.preset, self.start, cfg.steps, cfg.decay)
+        for frm, dec in cfg.branches:
+            name = f'b{frm + dec}'
+            if self.halt or self._branch_done(name, frm + dec):
+                continue
+            self._load_state(self._state_source(frm))
+            self.log_path = self._log_file(name)
+            if self.log_path and self.rank == 0:
+                d2l._truncate_log(self.log_path, frm)
+            self._expect = frm + 1
+            yield _Segment(name, frm, frm + dec, dec)
+
+    def batch(self, step):
+        """This rank's batch at step, its micro-batches on the device, and
+        the step's global count of valid targets (one all-reduce)."""
+        b = self.stream.batch(step)
+        cuda = self.device.type == 'cuda'
+        dev = {k: (v.pin_memory() if cuda else v).to(self.device,
+                                                      non_blocking=True)
+               for k, v in b.items()}
+        n_valid = d2l._all_reduce_sum((dev['labels'] != -100).sum())
+        m = self.cfg.micro_batch
+        micro = [{k: v[i:i + m] for k, v in dev.items()}
+                 for i in range(0, len(dev['labels']), m)]
+        assert len(micro) == self.accum, (len(micro), self.accum)
+        return dev, micro, n_valid
+
+    def snapshot(self, step):
+        """Weights before the step, at probe steps (for the update RMS)."""
+        every = self.cfg.probe_every
+        if not every or (step + 1) % every:
+            return None
+        return {n: p.detach().clone() for n, p in self.raw.named_parameters()}
+
+    def record(self, seg, row, batch, before, wait, t0):
+        """Complete row in place (one host sync), probe, validate, save."""
+        cfg, done = self.cfg, row['step']
+        log_z = row.pop('log_z', None)  # logged at the stats steps only
+        for k, v in row.items():
+            if torch.is_tensor(v):
+                row[k] = v.item()
+        row['step_s'] = time.perf_counter() - t0
+        row['data_wait_s'], row['tok_s'] = wait, self.step_tokens / row[
+            'step_s']
+        row['mfu'] = (d2l.mfu(row['tok_s'], cfg.arch, self.peak, self.world)
+                      if self.peak else float('nan'))
+        row['run'], row['seed'] = seg.name, cfg.seed
+        row['world'], row['gpu'], row['job_start'] = (self.world, self.gpu,
+                                                      self.start)
+        if self._expect is not None:  # the segment starts where it should
+            assert done == self._expect, (done, self._expect)
+            self._expect = None
+        hist = sorted(self.grad_hist)
+        row['spike'] = bool(len(hist) >= 10 and row['grad_norm'] > 10 * hist[
+            len(hist) // 2])
+        self.grad_hist.append(row['grad_norm'])
+        if before is not None:
+            row.update(d2l._update_rms(self.raw, before, self.optimizer))
+        if cfg.stats_every and done % cfg.stats_every == 0:
+            stats = d2l.attn_logit_stats(self.raw, batch)
+            for l, s in stats.items():
+                row[f'max_logit_{l}'] = float(s.max_logit.max())
+            for l, s in stats.items():  # mean over heads, this rank's probe
+                row[f'entropy_{l}'] = float(s.entropy.mean())
+            if log_z is not None:
+                row['log_z'] = float(log_z)
+        last = done == seg.total
+        if self.val_fn is not None and self.rank == 0 and (
+                last or (cfg.val_every and done % cfg.val_every == 0)):
+            row['val_loss'] = self.val_fn(self.raw)
+        self.stream.step = done
+        self._save(seg, done, last or not math.isfinite(row['loss']))
+        row['time'] = time.time()  # wall clock after the step's I/O
+        if self.rank == 0:
+            self.rows.append(dict(row))
+            if self.log_path:
+                with open(self.log_path, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(d2l._jsonable(row)) + '\n')
+
+    def stopped(self, row):
+        """True (and no further segment) after a non-finite loss."""
+        if not math.isfinite(row['loss']):
+            self.halt = True
+        return self.halt
+
+    def finish(self):
+        if self.rank != 0:
+            return pd.DataFrame()
+        if self.out:
+            df = d2l._read_job_logs(self.out)
+        else:
+            df = pd.DataFrame(self.rows)
+        df.attrs['label'] = ''
+        return df
+
+    # -- checkpoints and states --
+    def _log_file(self, name):
+        if not self.out:
+            return None
+        os.makedirs(self.out, exist_ok=True)
+        return os.path.join(self.out, 'log.jsonl' if name == self.cfg.preset
+                            else f'log-{name}.jsonl')
+
+    def _save(self, seg, done, last):
+        cfg, main = self.cfg, seg.name == self.cfg.preset
+        if self.rank == 0 and self.out and ((main and done in cfg.ckpt_steps)
+                                            or (last and not main)):
+            name = f's{done}' if main else f'{seg.name}-s{done}'
+            d2l._save_bf16(os.path.join(self.out, 'ckpt',
+                                        name + '.safetensors'),
+                           self.raw, done)
+        pinned = done in cfg.state_steps or (main and last)
+        rolling = cfg.state_every and done % cfg.state_every == 0
+        if main and (pinned or rolling):
+            self._save_state(done, pinned)
+
+    def _save_state(self, step, pinned):
+        import torch.distributed as dist
+        rng = dict(cpu=torch.get_rng_state(), cuda=(
+            torch.cuda.get_rng_state(self.device)
+            if self.device.type == 'cuda' else None))
+        rngs = [rng]
+        if self.world > 1:
+            rngs = [None] * self.world
+            dist.all_gather_object(rngs, rng)
+        if self.rank == 0:
+            stream = dict(self.stream.state_dict(), step=step)
+            state = dict(model=self.raw.state_dict(),
+                         optim=self.optimizer.state_dict(), step=step,
+                         stream=stream, rng=rngs, cfg=_cfg_json(self.cfg))
+            if not self.out:
+                import copy
+                self._mem_states[step] = copy.deepcopy(
+                    {k: v for k, v in state.items()})
+            else:
+                d2l._write_state(self.out, step, state, pinned,
+                                 self.cfg.state_steps)
+        if self.world > 1:
+            dist.barrier()
+
+    def _load_state(self, src):
+        state = (src if isinstance(src, dict) else
+                 torch.load(src, map_location='cpu', weights_only=False))
+        self.raw.load_state_dict(state['model'])
+        self.optimizer.load_state_dict(state['optim'])
+        self.stream.load_state_dict(state['stream'])
+        rng = state['rng'][self.rank if len(state['rng']) == self.world
+                           else 0]
+        torch.set_rng_state(rng['cpu'])
+        if rng['cuda'] is not None and self.device.type == 'cuda':
+            torch.cuda.set_rng_state(rng['cuda'], self.device)
+        return state['step']
+
+    def _resume_path(self, resume):
+        if resume in (None, 'none'):
+            return None
+        if resume != 'auto':
+            return resume
+        steps = d2l._state_steps(self.out)
+        main = [s for s in steps if s <= self.cfg.steps]
+        return d2l._state_path(self.out, max(main)) if main else None
+
+    def _state_source(self, step):
+        if step in self._mem_states:
+            return self._mem_states[step]
+        if self.out and os.path.exists(d2l._state_path(self.out, step)):
+            return d2l._state_path(self.out, step)
+        raise FileNotFoundError(f'no saved state at step {step} to branch '
+                                'from (add it to state_steps)')
+
+    def _branch_done(self, name, total):
+        return bool(self.out) and os.path.exists(os.path.join(
+            self.out, 'ckpt', f'{name}-s{total}.safetensors'))
+
+def _state_path(out, step):
+    return os.path.join(out, 'state', f's{step}.pt')
+
+def _state_steps(out):
+    """Steps of the full states saved under out/state, ascending.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    folder = os.path.join(out or '', 'state')
+    if not out or not os.path.isdir(folder):
+        return []
+    return sorted(int(f[1:-3]) for f in os.listdir(folder)
+                  if f.startswith('s') and f.endswith('.pt'))
+
+def _write_state(out, step, state, pinned, pinned_steps):
+    """Write a full state through a temporary file; keep the pinned states,
+    the final one and the newest two of the rest.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    path = _state_path(out, step)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    torch.save(state, path + '.tmp')
+    os.replace(path + '.tmp', path)
+    keep = set(pinned_steps) | ({step} if pinned else set())
+    rolling = [s for s in _state_steps(out) if s not in keep]
+    for s in rolling[:-2]:
+        os.remove(_state_path(out, s))
+
+def _save_bf16(path, model, step):
+    """bf16 weights with the model's config() and step as metadata.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    from safetensors.torch import save_file
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    state = {k: v.detach().to(torch.bfloat16).contiguous().cpu()
+             for k, v in model.state_dict().items()}
+    save_file(state, path + '.tmp', metadata=dict(
+        config=json.dumps(model.config()), step=str(step)))
+    os.replace(path + '.tmp', path)
+
+def _load_bf16(path, dtype=torch.bfloat16, device='cpu'):
+    """The PackedGPT a _save_bf16 file holds, in eval mode.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+    with safe_open(path, 'pt') as f:
+        config = json.loads(f.metadata()['config'])
+    model = d2l._packed_from_config(config, meta=True)
+    state = {k: v.to(dtype) for k, v in load_file(path,
+                                                  device=str(device)).items()}
+    model.load_state_dict(state, assign=True)
+    return model.eval()
+
+def _truncate_log(path, step):
+    """Keep the rows of a jsonl log up to step (a resumed run rewrites the
+    rest).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding='utf-8') as f:
+        rows = [line for line in f if json.loads(line)['step'] <= step]
+    with open(path + '.tmp', 'w', encoding='utf-8') as f:
+        f.writelines(rows)
+    os.replace(path + '.tmp', path)
+
+def _read_job_logs(out):
+    """All rows of a job folder: the main log, then each branch's.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    files = ['log.jsonl'] + sorted(f for f in os.listdir(out)
+                                   if f.startswith('log-')
+                                   and f.endswith('.jsonl'))
+    rows = []
+    for name in files:
+        path = os.path.join(out, name)
+        if os.path.exists(path):
+            with open(path, encoding='utf-8') as f:
+                rows += [json.loads(line) for line in f]
+    return pd.DataFrame(rows)
+
+def _module_kind(name):
+    """'W_q', ..., 'W_2', 'token_emb' or 'norm' for a parameter name.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    parts = name.split('.')
+    if parts[0] in ('token_emb', 'pos_emb', 'lm_head'):
+        return parts[0]
+    return 'norm' if 'norm' in parts[-2] else parts[-2]
+
+def _update_rms(model, before, optimizer):
+    """Median over layers, per module kind, of the RMS of the step's AdamW
+    update in units of the learning rate (weight decay taken out).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    group = {id(p): g for g in optimizer.param_groups for p in g['params']}
+    kinds = collections.defaultdict(list)
+    for name, p in model.named_parameters():
+        g = group[id(p)]
+        u = (before[name] * (1 - g['lr'] * g['weight_decay']) - p.detach()
+             ) / g['lr']
+        kinds[_module_kind(name)].append(u.float().pow(2).mean().sqrt())
+    med = {k: torch.stack(v).median() for k, v in kinds.items()}
+    return {f'rms_{k}': v for k, v in zip(med, torch.stack(
+        list(med.values())).tolist())}
+
+def _val_fn(cfg, batch_size=None, inference=True):
+    """Validation loss on the first cfg.val_tokens tokens of the validation
+    shard, as windows of arch.T tokens with the training targets; under
+    torch.no_grad instead of inference mode when not inference (for layers
+    that refuse inference tensors).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    with d2l._quiet():
+        shards = d2l.fwedu_shards('val')
+    T, eos = cfg.arch.T, shards.eos_id
+    n = cfg.val_tokens // T
+    windows = np.stack([shards.read(i * T, T + 1) for i in range(n)])
+    bs = batch_size or cfg.micro_batch
+
+    def val(model):
+        dev = next(model.parameters()).device
+        total, count = 0.0, 0
+        grad_off = torch.inference_mode() if inference else torch.no_grad()
+        with grad_off, torch.autocast(
+                dev.type, torch.bfloat16, enabled=cfg.dtype == 'bf16'):
+            for i in range(0, n, bs):
+                W = torch.from_numpy(windows[i:i + bs]).long().to(dev)
+                X, Y = W[:, :-1], W[:, 1:].clone()
+                Y[X == eos] = -100
+                ctx = d2l.PackCtx(*d2l.doc_ids_from_eos(X.int(), eos))
+                H, Wt = model(X, ctx, return_hidden=True)
+                s, c = d2l.chunked_lm_loss(H, Wt, Y)
+                total, count = total + s.float(), count + c
+        return float(total / count)
+    return val
+
+def _probe_inputs(batch, max_seqs, model):
+    """Token ids and PackCtx of the first max_seqs sequences of batch, on
+    the model's device.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    dev = next(d2l._unwrap(model).parameters()).device
+    X = batch['input_ids'][:max_seqs].to(dev)
+    ctx = d2l.PackCtx(batch['doc_ids'][:max_seqs].to(dev),
+                      batch['pos_ids'][:max_seqs].to(dev))
+    return X, ctx
+
+def _attention_inputs(model, X, ctx):
+    """(attention module, its input, its RoPE tables) for every block of
+    one eager forward pass.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    raw, seen = d2l._unwrap(model), []
+
+    def grab(module, args, kwargs):
+        seen.append((module, args[0].detach(), kwargs.get('tables')))
+    hooks = [blk.attention.register_forward_pre_hook(grab, with_kwargs=True)
+             for blk in raw.blks]
+    try:
+        with torch.no_grad(), torch.autocast(X.device.type, torch.bfloat16,
+                                             enabled=X.is_cuda):
+            raw(X, ctx)
+    finally:
+        for h in hooks:
+            h.remove()
+    return seen
+
+def _chunked_logit_stats(q, k, ctx, chunk=512, softcap=None):
+    """Per head: the largest logit q.k / sqrt(d_h) a query gives a key it
+    may see (same document, not later; before the softcap, if any), and
+    the mean entropy of the attention the model computes (after the
+    softcap), from fp32 scores, chunk queries at a time.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    B, H, T, d_h = q.shape
+    q, k = q.float(), k.float()
+    mx = torch.full((H,), -math.inf, device=q.device)
+    ent = torch.zeros(H, device=q.device)
+    j = torch.arange(T, device=q.device)
+    for a in range(0, T, chunk):
+        s = q[:, :, a:a + chunk] @ k.transpose(-2, -1) / math.sqrt(d_h)
+        i = torch.arange(a, min(a + chunk, T), device=q.device)
+        ok = j[None, :] <= i[:, None]
+        if ctx is not None:
+            d = ctx.doc_ids
+            ok = ok & (d[:, i, None] == d[:, None, :])[:, None]
+        mx = torch.maximum(mx, s.masked_fill(~ok, -math.inf).amax((0, 2, 3)))
+        if softcap is not None:
+            s = d2l.softcap(s, softcap)
+        p = torch.softmax(s.masked_fill(~ok, -math.inf), -1)
+        ent += -(p * torch.log(p.clamp_min(1e-30))).sum(-1).sum((0, 2))
+    return mx, ent / (B * T)
+
+_RUN_NAMES = {  # presets of one launch_pretrain call: its regeneration name
+    ('t1',): 't1-runs', ('r2',): 'reference-run',
+    ('ladder-25m', 'ladder-54m', 'ladder-88m'): 'ladder'}
+
+def launch_pretrain(cfgs, n_gpus=4):
+    """The logs of pretraining runs (one config or a list: seeds, ladder
+    sizes) as one DataFrame with columns run and seed: the committed result
+    of this call's configuration, or, under D2L_RERUN, its runs launched
+    with torchrun on n_gpus GPUs (tools/lm_pretrain.py, one job folder per
+    run, resumable). While the reference run is pending its log is the t1
+    run's seed 0; a pending result prints its label.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    cfgs = [cfgs] if dataclasses.is_dataclass(cfgs) else list(cfgs)
+    presets = tuple(sorted({c.preset for c in cfgs}))
+    if presets not in _RUN_NAMES:
+        raise ValueError(f'no committed run for presets {presets}')
+    name = _RUN_NAMES[presets]
+    config = dict(n_gpus=n_gpus, runs=[_cfg_json(c) for c in cfgs])
+    log = d2l._pretrain_result(
+        name, lambda: _launch_jobs(cfgs, n_gpus), config,
+        fallback='t1-runs' if name == 'reference-run' else None)
+    if log.attrs.get('label', '').startswith('T2 run pending'):
+        label = log.attrs['label']
+        log = log[log['seed'] == 0].reset_index(drop=True)
+        log.attrs['label'] = label
+    return d2l._show_label(log)
+
+def reference_run_log():
+    """The reference run's log: launch_pretrain(r2_config('r2'),
+    n_gpus=4).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return launch_pretrain(d2l.r2_config('r2'), n_gpus=4)
+
+def _job_root():
+    return os.path.abspath(os.path.join('..', 'data', 'lm', 'rerun', 'ch21'))
+
+def _launch_jobs(cfgs, n_gpus, max_restarts=3, jobs=None, extra=None):
+    """Run every config's job that is not done (D2L_PRETRAIN_ONLY limits
+    this process to one preset or job); the merged logs (a column job names
+    each run's folder) once all are done, else None. jobs: folder names
+    (default <preset>-s<seed>); extra: more lm_pretrain.py arguments per
+    config.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    import subprocess
+    import sys
+    only = os.environ.get('D2L_PRETRAIN_ONLY')
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(d2l.__file__)))
+    for cfg in cfgs:  # extract the manifests before any rank starts
+        _train_shards(cfg)
+    logs, world = [], max(1, min(n_gpus, torch.cuda.device_count()))
+    jobs = jobs or [f'{c.preset}-s{c.seed}' for c in cfgs]
+    extra = extra or [[] for _ in cfgs]
+    for cfg, name, args in zip(cfgs, jobs, extra):
+        job = os.path.join(_job_root(), name)
+        done, bad = os.path.join(job, 'DONE'), os.path.join(job, 'NONFINITE')
+        if not os.path.exists(done) and (not only or only in (
+                cfg.preset, os.path.basename(job))):
+            os.makedirs(job, exist_ok=True)
+            with open(os.path.join(job, 'config.json'), 'w') as f:
+                json.dump(_cfg_json(dataclasses.replace(
+                    cfg, out_dir=job, ddp=world > 1)), f, indent=1)
+            cmd = [sys.executable, '-m', 'torch.distributed.run',
+                   '--standalone', f'--nproc-per-node={world}',
+                   os.path.join(repo, 'tools', 'lm_pretrain.py'), '--config',
+                   os.path.join(job, 'config.json'), '--resume', 'auto',
+                   *map(str, args)]
+            for attempt in range(max_restarts + 1):
+                with open(os.path.join(job, 'train.log'), 'a') as out:
+                    rc = subprocess.call(cmd, cwd=repo, stdout=out,
+                                         stderr=subprocess.STDOUT)
+                if rc == 0 or os.path.exists(done) or os.path.exists(bad):
+                    break
+            if os.path.exists(bad):
+                raise FloatingPointError(f'{job}: non-finite loss')
+            if not os.path.exists(done):
+                raise RuntimeError(f'{job}: failed {max_restarts + 1} times '
+                                   f'(exit {rc}); see train.log')
+        if os.path.exists(done):
+            logs.append(_read_job_logs(job).assign(job=name))
+    if len(logs) < len(cfgs):
+        return None
+    df = pd.concat(logs, ignore_index=True)
+    df.attrs['label'] = ''
+    return df
+
+def probe_throughput(cfg, micro_batches=(8, 4, 2), warmup=5, steps=20,
+                     out=None):
+    """The D1 probe: for each micro-batch size, compile time, median step
+    time (IQR), tokens/s, MFU, peak memory per rank, the all-reduce share
+    (steps without gradient sync), validation and checkpoint times, and
+    the initial loss and gradient norm. One dict per micro-batch size.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    import tempfile
+    rows = []
+    rank, world, device = d2l._ddp_setup() if cfg.ddp else (0, 1, torch.device(
+        'cuda' if torch.cuda.is_available() else 'cpu'))
+    shards = _train_shards(cfg)
+    for m in micro_batches:
+        c = dataclasses.replace(cfg, micro_batch=m, val_every=0, ckpt_steps=(),
+                                state_steps=(), state_every=0, branches=(),
+                                out_dir=None, probe_every=0, stats_every=0)
+        row = dict(preset=cfg.preset, gpus=world, micro=m)
+        try:
+            row.update(_probe_one(c, shards, rank, world, device, warmup,
+                                  steps))
+        except torch.OutOfMemoryError:
+            row['status'] = 'oom'
+        rows.append(row)
+        torch._dynamo.reset()
+        d2l.lm_free()
+    if rank == 0 and out:
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            rows.append(_probe_io(cfg, tmp, device))
+        d2l.write_jsonl(os.path.join(
+            out, f'probe-{cfg.preset}-g{world}.jsonl'), rows)
+    return rows
+
+def _probe_one(cfg, shards, rank, world, device, warmup, steps):
+    torch.manual_seed(cfg.seed)
+    model = d2l.PackedGPT.from_arch(cfg.arch).to(device)
+    stream = d2l.PackedStream(shards, cfg.arch.T, cfg.global_batch,
+                              seed=cfg.data_seed, rank=rank, world=world)
+    run = _PretrainRun(model, stream, cfg, None, None)
+    torch.cuda.reset_peak_memory_stats(device)
+
+    def timed(step):
+        for g in run.optimizer.param_groups:
+            g['lr'] = d2l.wsd_lr(step, cfg.steps, cfg.warmup, cfg.decay,
+                                 cfg.peak_lr)
+        torch.cuda.synchronize(device)
+        t = time.perf_counter()
+        _, micro, n = run.batch(step)
+        out = d2l.pretrain_step(run.model, run.optimizer, micro, cfg, n,
+                                step=step)
+        loss, norm = out['loss'].item(), out['grad_norm'].item()
+        torch.cuda.synchronize(device)
+        return time.perf_counter() - t, loss, norm
+    t0, loss0, norm0 = timed(0)
+    for s in range(1, warmup):
+        timed(s)
+    ts = np.array([timed(warmup + s)[0] for s in range(steps)])
+    d2l._FORCE_NO_SYNC[0] = world > 1
+    try:
+        t_ns = np.median([timed(warmup + steps + s)[0]
+                          for s in range(steps // 2)]) if world > 1 else None
+    finally:
+        d2l._FORCE_NO_SYNC[0] = False
+    gib = 2 ** 30
+    mem = torch.tensor([torch.cuda.max_memory_allocated(device) / gib,
+                        torch.cuda.max_memory_reserved(device) / gib],
+                       device=device)
+    mem = d2l._all_reduce_max(mem).tolist()
+    step_s = float(np.median(ts))
+    tok_s = cfg.global_batch * cfg.arch.T / step_s
+    peak = _peak_flops(device)
+    return dict(accum=cfg.accum(world), first_step_s=t0, step_s=step_s,
+                step_iqr_s=float(np.subtract(*np.percentile(ts, [75, 25]))),
+                tok_s=tok_s, mfu=d2l.mfu(tok_s, cfg.arch, peak, world)
+                if peak else None, peak_alloc_gib=mem[0],
+                peak_reserved_gib=mem[1],
+                allreduce_share=None if t_ns is None else (step_s - t_ns)
+                / step_s, init_loss=loss0, init_grad_norm=norm0, status='ok')
+
+def _probe_io(cfg, tmp, device):
+    """Seconds for one validation pass and for the two checkpoint kinds.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    torch.manual_seed(0)
+    model = d2l.PackedGPT.from_arch(cfg.arch).to(device)
+    opt = torch.optim.AdamW(d2l.param_groups(model, cfg.wd), lr=1e-4,
+                            fused=device.type == 'cuda')
+    for p in model.parameters():
+        p.grad = torch.zeros_like(p)
+    opt.step()
+    val = _val_fn(cfg)
+    t = time.perf_counter()
+    val_loss = val(model)
+    t_val = time.perf_counter() - t
+    t = time.perf_counter()
+    _save_bf16(os.path.join(tmp, 'ckpt.safetensors'), model, 0)
+    t_bf16 = time.perf_counter() - t
+    t = time.perf_counter()
+    _write_state(tmp, 0, dict(model=model.state_dict(),
+                              optim=opt.state_dict()), True, ())
+    t_state = time.perf_counter() - t
+    return dict(preset=cfg.preset, io=True, val_s=t_val, val_loss=val_loss,
+                ckpt_bf16_s=t_bf16, state_s=t_state)
+
+def _reference_key(preset, step):
+    if preset == 'r2':
+        step = 6000 if step is None else step
+        if step not in REFERENCE_STEPS:
+            raise ValueError(f'step is one of {REFERENCE_STEPS}')
+        return f'lm-r2-s{step}-v1'
+    if preset == 't1':
+        step = 1526 if step is None else step
+        if step not in T1_STEPS:
+            raise ValueError(f'step is one of {T1_STEPS}')
+        return f'lm-r2t1-s{step}-v1'
+    if preset in ('r2-16k-pi', 'r2-16k-yarn'):  # run 3's seed-0 T2 arms
+        return f'lm-{preset}-v2'
+    raise ValueError(f'unknown preset {preset!r}')
+
+def _job_checkpoint(preset, step):
+    """The bf16 checkpoint a campaign job folder holds for a committed
+    key, read only by the checkpoint evaluations that follow the run before
+    its upload (E1: reference-evals, t1-evals); None otherwise.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    folders = {'r2': ('r2-s0', 6000), 't1': ('t1-s0', 1526)}
+    evals = {'r2': 'reference-evals', 't1': 't1-evals'}
+    if preset not in folders or not d2l._regenerates(evals[preset]):
+        return None
+    job, last = folders[preset]
+    return os.path.join(_job_root(), job, 'ckpt',
+                        f's{last if step is None else step}.safetensors')
+
+def load_reference_model(step=None, dtype=torch.bfloat16, device='cpu',
+                         preset='r2'):
+    """A committed checkpoint of the reference run (preset 'r2', steps
+    REFERENCE_STEPS, default 6000), of the t1 run ('t1', steps T1_STEPS,
+    default 1526), or of a 16K arm ('r2-16k-pi', 'r2-16k-yarn'), as a
+    PackedGPT in eval mode. Its tokenizer is d2l.r2_tokenizer().
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    key = _reference_key(preset, step)
+    local = os.path.join(d2l._rerun_dir(), d2l._next_key(key)
+                         + '.safetensors')
+    job = _job_checkpoint(preset, step)
+    if d2l._regenerating() and os.path.exists(local):
+        path = local
+    elif job and os.path.exists(job):
+        path = job  # the evaluations right after the run (E1)
+    elif key in d2l.DATA_HUB:
+        with d2l._quiet():
+            path = d2l.download_keyed(key)
+    else:
+        raise KeyError('reference checkpoints not committed yet')
+    return _load_bf16(path, dtype, device)
+
+def _reference_pending():
+    """Whether the reference run's results are pending: a regeneration
+    run, or the campaign declared pending.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return bool(d2l._regenerating()) or (
+        'reference-run' in d2l.PRETRAIN_PENDING)
+
+T1_STAND_IN = ('T2 run pending; T1 checkpoints at the same fractions of '
+               'training')
+
+def load_reference_models(steps, dtype=torch.bfloat16, device='cpu'):
+    """{step: model} of the reference run's checkpoints at steps (of
+    REFERENCE_STEPS), each as load_reference_model gives it; while the run
+    is pending, the t1 run's checkpoints at the same fractions of training
+    (T1_STEPS), under a printed label.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if _reference_key('r2', steps[0]) in d2l.DATA_HUB or not (
+            _reference_pending()):
+        return {s: load_reference_model(s, dtype, device) for s in steps}
+    print(f'[{T1_STAND_IN}]')
+    t1 = dict(zip(REFERENCE_STEPS, T1_STEPS))
+    return {s: load_reference_model(t1[s], dtype, device, preset='t1')
+            for s in steps}
+
+def packed_to_hf(model):
+    """A Transformers LlamaForCausalLM with the weights of a PackedGPT
+    without QK-norm (RoPE pairs moved back to Llama's split halves).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    import transformers
+    c = model.config()
+    if c['qk_norm'] or c['softcap'] or c['pos'] != 'rope':
+        raise ValueError('Llama has no QK-norm, softcap or learned positions')
+    hf_cfg = transformers.LlamaConfig(
+        vocab_size=c['vocab_size'], hidden_size=c['num_hiddens'],
+        intermediate_size=c['ffn_hidden'], num_hidden_layers=c['num_blks'],
+        num_attention_heads=c['num_heads'],
+        num_key_value_heads=c['num_kv_heads'], head_dim=c['head_dim'],
+        rms_norm_eps=c['norm_eps'], rope_theta=c['rope_theta'],
+        max_position_embeddings=c['max_len'],
+        tie_word_embeddings=c['tie_embeddings'], attention_bias=False,
+        mlp_bias=False, bos_token_id=None, eos_token_id=0, pad_token_id=1)
+    d_h = c['head_dim']
+    inv = torch.argsort(d2l.qwen3_rope_permutation(d_h))
+
+    def unpermute(W):
+        return W.unflatten(0, (-1, d_h))[:, inv].flatten(0, 1)
+    names = {'token_emb': 'model.embed_tokens', 'norm': 'model.norm',
+             'lm_head': 'lm_head'}
+    layer = {'norm1': 'input_layernorm', 'norm2': 'post_attention_layernorm',
+             'attention.W_q': 'self_attn.q_proj',
+             'attention.W_k': 'self_attn.k_proj',
+             'attention.W_v': 'self_attn.v_proj',
+             'attention.W_o': 'self_attn.o_proj', 'ffn.W_g': 'mlp.gate_proj',
+             'ffn.W_1': 'mlp.up_proj', 'ffn.W_2': 'mlp.down_proj'}
+    state = {}
+    for k, v in model.state_dict().items():
+        mod = k[:-len('.weight')]
+        if mod in names:
+            state[names[mod] + '.weight'] = v
+            continue
+        _, i, rest = mod.split('.', 2)
+        if rest in ('attention.W_q', 'attention.W_k'):
+            v = unpermute(v)
+        state[f'model.layers.{i}.{layer[rest]}.weight'] = v
+    hf = transformers.LlamaForCausalLM(hf_cfg)  # (its RoPE buffer is built)
+    missing, unexpected = hf.load_state_dict(state, strict=False)
+    if unexpected or set(missing) - {'lm_head.weight'}:
+        raise ValueError(f'packed_to_hf: {missing} {unexpected}')
+    return hf.to(next(model.parameters()).dtype).eval()
+
+_VAL_COUNTS = {}  # (T, tokens): (scored targets, the UTF-8 bytes they spell)
+
+def val_loss(model, cfg, tokens=None):
+    """Validation loss (nats per scored target) of model on the first tokens
+    (default cfg.val_tokens) of the validation shard, in windows of
+    cfg.arch.T tokens with the training targets; on the GPU if there is one
+    (the model moves there).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    c = dataclasses.replace(cfg, val_tokens=tokens or cfg.val_tokens)
+    return _val_fn(c)(model.to(dev))
+
+def val_bpb(loss, cfg, tokens=None):
+    """Bits per UTF-8 byte of a val_loss(model, cfg, tokens) value (or an
+    array of them): loss x scored targets / (ln 2 x their bytes).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    T, n = cfg.arch.T, tokens or cfg.val_tokens
+    if (T, n) not in _VAL_COUNTS:
+        with d2l._quiet():
+            shards = d2l.fwedu_shards('val')
+            lengths = d2l.token_byte_lengths(d2l.r2_tokenizer())
+        W = np.stack([shards.read(i * T, T + 1) for i in range(n // T)])
+        scored = W[:, :-1] != shards.eos_id
+        _VAL_COUNTS[(T, n)] = (int(scored.sum()), int(lengths[
+            W[:, 1:][scored].astype(np.int64)].sum()))
+    count, n_bytes = _VAL_COUNTS[(T, n)]
+    return loss * count / (math.log(2) * n_bytes)
+
+def _job_log(name):
+    """The log or result a later job of the campaign reads: the committed
+    result of regeneration name if registered, else the file its
+    regeneration wrote (before the upload).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    artifact = d2l._RERUN_ARTIFACT[name]
+    key, kind = d2l.PRETRAIN_ARTIFACTS[artifact]
+    if key in d2l.DATA_HUB:
+        return d2l.load_artifact(artifact)
+    path = os.path.join(d2l._rerun_dir(), key + d2l._ARTIFACT_EXT[kind])
+    if not os.path.exists(path):
+        raise FileNotFoundError(f'{name} has not run yet (no {path})')
+    return d2l._read_result(path, kind)
+
+def _as_tuple(cls, result, tables, defaults=None):
+    """A computed, stored or pending result as the namedtuple cls; a pending
+    result (an empty table) gives empty tables (with the columns tables
+    names, a dict, so that the page's code runs on them) and the defaults
+    (else None) for the other fields.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    label = d2l._label_of(result)
+    if isinstance(result, pd.DataFrame):
+        result = None
+    fields = {f: getattr(result, f, None) for f in cls._fields if f != 'label'}
+    for f, v in (defaults or {}).items():
+        if fields[f] is None:
+            fields[f] = v
+    for f in tables:
+        if fields[f] is None:
+            cols = tables[f] if isinstance(tables, dict) else []
+            fields[f] = pd.DataFrame(columns=cols)
+    return cls(**fields, label=label)
+
+_PANEL_LABELS = {'loss': 'train loss', 'grad_norm': 'grad norm\n(pre-clip)',
+                 'rms': 'update RMS\n(units of lr)',
+                 'max_logit': 'largest\nattn. logit', 'mfu': 'MFU',
+                 'min_entropy': 'smallest attn.\nentropy (nats)'}
+
+def plot_run_log(log, cols, marks=(), figsize=(6, 7)):
+    """Stacked panels of a run's log against steps (its main run, not the
+    branches): 'loss', 'grad_norm' (log scale), 'rms' (update RMS per module
+    kind), 'max_logit' (largest over layers), 'mfu', or any column; marks
+    are steps drawn as dashed lines (phase boundaries).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    main = log[log['run'] == log['run'].iloc[0]]
+    d2l.use_svg_display()
+    fig, axes = d2l.plt.subplots(len(cols), 1, sharex=True, figsize=figsize)
+    for ax, col in zip(np.atleast_1d(axes), cols):
+        if col == 'rms':
+            kinds = sorted(c for c in main if c.startswith('rms_'))
+            sub = main.dropna(subset=kinds, how='all')
+            for k in kinds:
+                ax.plot(sub['step'], sub[k], lw=0.8, label=k[4:])
+            ax.legend(ncol=5, fontsize=6, loc='upper right')
+        else:
+            y = (main.filter(like='max_logit_').max(axis=1)
+                 if col == 'max_logit' else main[col])
+            ok = y.notna()
+            ax.plot(main['step'][ok], y[ok], lw=0.6)
+        if col == 'grad_norm':
+            ax.set_yscale('log')
+            d2l.set_log_ticks(ax.yaxis)
+        for m in marks:
+            ax.axvline(m, ls='--', color='black', lw=0.8)
+        ax.set_ylabel(_PANEL_LABELS.get(col, col), fontsize=8)
+    np.atleast_1d(axes)[-1].set_xlabel('step')
+    if d2l._label_of(log):  # a stand-in says so
+        fig.suptitle(f'[{d2l._label_of(log)}]', fontsize=8)
+    fig.align_ylabels()
+
+def plot_traces(traces, cols, by, logy=(), steps=None, figsize=(5, 4),
+                dashed=(), refs=None, legend=None):
+    """Stacked panels of per-step traces against step, one line per group
+    of the columns by (named by their values): cols as in plot_run_log
+    ('loss', 'grad_norm', 'max_logit', 'min_entropy') or any column; logy:
+    the columns on a log scale; steps: the (first, last) step shown;
+    dashed: the group names drawn dashed (a twin); refs: {column: value}
+    drawn as a dotted black line (a threshold); legend: keyword arguments
+    of the top panel's legend (e.g. loc, ncol).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    d2l.use_svg_display()
+    fig, axes = d2l.plt.subplots(len(cols), 1, sharex=True, figsize=figsize,
+                                 squeeze=False)
+    axes = axes[:, 0]
+    for key, g in traces.groupby(list(np.atleast_1d(by)), sort=False):
+        if steps is not None:
+            g = g[g['step'].between(*steps)]
+        name = ' '.join(f'{k:g}' if isinstance(k, float) else str(k)
+                        for k in np.atleast_1d(key))
+        for ax, col in zip(axes, cols):
+            ok = g[col].notna()
+            ax.plot(g['step'][ok], g[col][ok], lw=0.8, label=name,
+                    ls='--' if name in dashed else '-')
+    for ax, col in zip(axes, cols):
+        ax.set_ylabel(_PANEL_LABELS.get(col, col), fontsize=8)
+        if refs and col in refs:
+            ax.axhline(refs[col], color='k', ls=':', lw=0.8)
+        if col in logy:
+            ax.set_yscale('log')
+            d2l.set_log_ticks(ax.yaxis)
+    if len(traces):
+        axes[0].legend(**{'fontsize': 7, **(legend or {})})
+    axes[-1].set_xlabel('step')
+    fig.align_ylabels()
+
+def plot_lr_grid(arms, panels, variants, logy=(), figsize=(11, 3)):
+    """Side-by-side panels of a learning-rate grid (a table with variant, lr
+    and seed columns) on a log axis of the rate: per panel {column: (label,
+    reference)}, both seeds as points and a line through their mean per
+    variant, the reference (None: none) as a dotted black line; logy: the
+    columns on a log scale.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    d2l.use_svg_display()
+    fig, axes = d2l.plt.subplots(1, len(panels), figsize=figsize)
+    for i, (ax, (col, (label, ref))) in enumerate(zip(np.atleast_1d(axes),
+                                                      panels.items())):
+        X, Y = [], []
+        for v in variants:  # the mean lines first: the legend names them
+            g = arms[arms['variant'] == v].groupby('lr')[col].mean()
+            X.append(g.index.tolist())
+            Y.append(g.tolist())
+        for v in variants:
+            g = arms[arms['variant'] == v]
+            X.append(g['lr'].tolist())
+            Y.append(g[col].tolist())
+        fmts = ([f'C{k}-' for k in range(len(variants))]
+                + [f'C{k}o' for k in range(len(variants))])
+        if ref is not None and np.isfinite(ref):
+            X.append([arms['lr'].min(), arms['lr'].max()])
+            Y.append([ref, ref])
+            fmts.append('k:')
+        last = i == len(panels) - 1  # the legend beside the last panel
+        d2l.plot(X, Y, 'learning rate', label, xscale='log',
+                 yscale='log' if col in logy else 'linear', fmts=fmts,
+                 axes=ax, legend=list(variants) if last else None,
+                 legend_loc='outside')
+    fig.tight_layout()
+
+def plot_ladder_runs(*logs, figsize=(5, 3)):
+    """Validation loss against tokens of every job in the logs (column
+    job): the main run as a line, the ends of its branches as dots in the
+    same colour.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    d2l.use_svg_display()
+    d2l.set_figsize(figsize)
+    ax = d2l.plt.gca()
+    jobs = [g for log in logs if 'job' in log for _, g in log.groupby('job')]
+    for i, g in enumerate(jobs):
+        first = g['run'].iloc[0]  # the main run's rows come first
+        main = g[g['run'] == first].dropna(subset=['val_loss'])
+        ends = g[g['run'] != first].groupby('run').last()
+        ax.plot(main['tokens'], main['val_loss'], color=f'C{i}',
+                label=g['job'].iloc[0].rsplit('-s', 1)[0])
+        ax.plot(ends['tokens'], ends['val_loss'], 'o', color=f'C{i}')
+    ax.set_xscale('log')
+    d2l.set_log_ticks(ax.xaxis)
+    ax.set_xlabel('tokens')
+    ax.set_ylabel('validation loss')
+    if jobs:
+        ax.legend(fontsize=7)
+
+GradientEvent = collections.namedtuple('GradientEvent', [
+    'step', 'hour', 'ratio', 'mild', 'source', 'at', 'max_logit', 'layer',
+    'dloss', 'nonfinite', 'label'])
+
+def gradient_event(log, mild=3, delta=0.3, window=100, after=200):
+    """The largest gradient event of a run's log: the step whose pre-clip
+    norm is largest against the median of the window steps before it, its
+    hour into the run and that ratio. Read there (source: the run), or, if
+    the ratio is below mild, at the pre-registered fallback (source: the
+    unclipped arm of instability_arms at ten times the peak rate, at its
+    first step more than delta above the baseline's loss): the largest
+    attention logit and its layer at the nearest probe, and the loss change
+    over the next `after` steps against the `after` before it (nonfinite:
+    the first non-finite step, if any).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    run = log[log['run'] == log['run'].iloc[0]].set_index('step')
+    g = run['grad_norm']
+    ratio = g / g.rolling(window).median().shift()
+    step = int(ratio.idxmax())
+    head = dict(step=step, hour=(run['time'].loc[step] - run['time'].iloc[0])
+                / 3600, ratio=float(ratio[step]),
+                mild=bool(ratio[step] < mild), label=d2l._label_of(log))
+    if not head['mild']:
+        return GradientEvent(**head, source=f'{log["run"].iloc[0]} run',
+                             at=step, **_read_event(run, step, after))
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):  # its label, once
+        arms = d2l.instability_arms(  # the page's ten-x call
+            d2l.r2_config('r2'), lrs=(6e-3,), variants=('none', 'qk_clip'),
+            steps=500, tau=d2l.tau_rule(log, 300, 500))
+    if arms.label and arms.label != head['label']:
+        print(f'[{arms.label}]')
+    t = arms.traces.set_index('step')
+    arm = t[t['variant'] == 'none']
+    if arm.empty:
+        return GradientEvent(**head, source='unclipped arm (pending)',
+                             at=None, max_logit=math.nan, layer=None,
+                             dloss=math.nan, nonfinite=None)
+    gap = arm['loss'] - t.loc[t['variant'] == 'baseline', 'loss']
+    over = gap.index[~(gap <= delta)]  # non-finite, or above the margin
+    at = int(over[0] if len(over) else gap.idxmax())
+    source = f'unclipped arm at lr {arm["lr"].iloc[0]:g}'
+    return GradientEvent(**head, source=source, at=at,
+                         **_read_event(arm, at, after))
+
+def _read_event(run, at, after):
+    """max_logit, layer, dloss and nonfinite of gradient_event at step at
+    of run (indexed by step).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    logits = run.filter(like='max_logit_').dropna(how='all')
+    out = dict(max_logit=math.nan, layer=None, nonfinite=None)
+    if len(logits):
+        top = logits.loc[logits.index[np.abs(logits.index - at).argmin()]]
+        top = top.astype(float)
+        out.update(max_logit=float(top.max()),
+                   layer=int(top.idxmax().rsplit('_', 1)[1]) + 1)
+    loss = run['loss'].astype(float)
+    bad = loss.index[(loss.index >= at) & ~np.isfinite(loss.to_numpy())]
+    if len(bad):
+        out['nonfinite'] = int(bad[0])
+    out['dloss'] = float(loss.loc[at + 1:at + after].mean()
+                         - loss.loc[at - after + 1:at].mean())
+    return out
+
+CheckpointEvals = collections.namedtuple(
+    'CheckpointEvals', ['table', 'items', 'domains', 'chance', 'label'])
+
+LadderEvals = collections.namedtuple('LadderEvals',
+                                     ['points', 'items', 'label'])
+
+FULL_VAL_TOKENS = 2 ** 23  # the whole validation shard, in 4,096-token windows
+
+def domain_texts():
+    """The per-domain validation texts (FineWeb-Edu file 012 by URL-host
+    class, and the held-out book sections): doc_id, domain, text.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return d2l.load_artifact('val-domains')
+
+def _suite_chance(suite):
+    """Accuracy of guessing uniformly, per task: the mean of 1 / choices.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    out = {}
+    for t in suite.tasks:
+        k = [len(it.get('choices') or it.get('prompts') or ())
+             for it in suite.items(t.id)]
+        out[t.id] = float(np.mean([1 / n for n in k if n]))
+    return out
+
+def _score_point(model, suite, tokenizer, cfg, tokens, texts=None):
+    """Validation loss and BPB, per-item suite scores and per-domain BPB of
+    one model: (row, items, domain rows).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    loss = val_loss(model, cfg, tokens)
+    with d2l._quiet():
+        res = suite.run(model, tokenizer)
+    items = res.per_item[['task', 'item_id', 'score']]
+    row = dict(val_loss=loss, bpb=val_bpb(loss, cfg, tokens),
+               **items.groupby('task')['score'].mean())
+    doms = []
+    for dom, g in ([] if texts is None else texts.groupby('domain')):
+        with d2l._quiet():
+            doms.append(dict(domain=dom, bpb=d2l.bits_per_byte(
+                model, tokenizer, list(g['text']), ctx_len=cfg.arch.T)))
+    return row, items, doms
+
+def _eval_setup(tasks):
+    if not torch.cuda.is_available():
+        raise RuntimeError('the checkpoint evaluations run on a GPU')
+    with d2l._quiet():
+        return d2l.r2_tokenizer(), d2l.EvalSuite(list(tasks), name='r2',
+                                                 batch_size=32)
+
+def _reference_evals(steps, tasks, preset='r2'):
+    tok, suite = _eval_setup(tasks)
+    cfg, texts = d2l.r2_config(preset), domain_texts()
+    rows, items, doms = [], [], []
+    for s in steps:
+        model = load_reference_model(step=s, device='cuda', preset=preset)
+        row, it, dm = _score_point(model, suite, tok, cfg, cfg.val_tokens,
+                                   texts)
+        rows.append(dict(step=s, **row))
+        items.append(it.assign(step=s))
+        doms += [dict(step=s, **d) for d in dm]
+        del model
+        d2l.lm_free()
+    return CheckpointEvals(pd.DataFrame(rows), pd.concat(items, ignore_index=
+                           True), pd.DataFrame(doms), _suite_chance(suite), '')
+
+def reference_evals(steps, tasks, preset='r2'):
+    """The reference run's checkpoints at steps (or the t1 run's, preset
+    't1'), scored on validation loss and bits per byte (2^21 tokens), on the
+    suite tasks (full item sets, per-item scores kept) and per domain:
+    CheckpointEvals(table, items, domains, chance, label); table has one
+    row per step. While the reference run is pending: the t1 run's
+    checkpoints at the same fractions of training, its steps written as the
+    reference run's, under a printed label.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    config = dict(steps=list(steps), tasks=list(tasks))
+    name = 'reference-evals' if preset == 'r2' else f'{preset}-evals'
+    res = d2l._pretrain_result(name, lambda: _reference_evals(
+        steps, tasks, preset), config,
+        fallback='t1-evals' if preset == 'r2' else None)
+    tables = dict(table=['step', 'val_loss', 'bpb', *tasks],
+                  items=['task', 'item_id', 'score', 'step'],
+                  domains=['step', 'domain', 'bpb'])
+    res = _as_tuple(CheckpointEvals, res, tables, dict(
+        chance=dict.fromkeys(tasks, math.nan)))
+    if res.label.startswith('T2 run pending'):  # t1 steps -> r2 steps
+        r2_step = dict(zip(T1_STEPS, REFERENCE_STEPS))
+        renamed = {f: getattr(res, f) for f in tables}
+        for f, df in renamed.items():
+            if 'step' in df:
+                renamed[f] = df.assign(step=df['step'].map(r2_step))
+        res = res._replace(label=T1_STAND_IN, **renamed)
+    return d2l._show_label(res)
+
+def _ladder_points(logs):
+    """(job, run, step, finished, source) of every point ladder_evals
+    scores: per job, the finished main run and branches (bf16 checkpoints)
+    and the plateau states its branches start from.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    pts = []
+    for job in sorted(set(logs['job'])):
+        cfg = d2l.r2_config(job.rsplit('-s', 1)[0])
+        folder = os.path.join(_job_root(), job)
+        pts.append((job, cfg.preset, cfg.steps, True, os.path.join(
+            folder, 'ckpt', f's{cfg.steps}.safetensors')))
+        for frm, dec in cfg.branches:
+            end = frm + dec
+            pts.append((job, f'b{end}', end, True, os.path.join(
+                folder, 'ckpt', f'b{end}-s{end}.safetensors')))
+            pts.append((job, cfg.preset, frm, False, _state_path(folder,
+                                                                 frm)))
+    return pts
+
+def _ladder_evals(logs, tasks):
+    tok, suite = _eval_setup(tasks)
+    rows, items = [], []
+    for job, run, step, finished, src in _ladder_points(logs):
+        cfg = d2l.r2_config(job.rsplit('-s', 1)[0])
+        if finished:
+            model = _load_bf16(src, device='cuda')
+        else:
+            model = d2l.PackedGPT.from_arch(cfg.arch)
+            model.load_state_dict(torch.load(src, map_location='cpu',
+                                             weights_only=False)['model'])
+            model = model.to('cuda', torch.bfloat16).eval()
+        P = sum(p.numel() for p in model.parameters())
+        tokens = step * cfg.global_batch * cfg.arch.T
+        row, it, _ = _score_point(model, suite, tok, cfg, FULL_VAL_TOKENS)
+        rows.append(dict(size=cfg.preset, P=P, run=run, step=step,
+                         tokens=tokens, tokens_per_param=tokens / P,
+                         finished=finished, **row))
+        items.append(it.assign(size=cfg.preset, run=run, step=step))
+        del model
+        d2l.lm_free()
+    return LadderEvals(pd.DataFrame(rows), pd.concat(items, ignore_index=
+                       True), '')
+
+def ladder_evals(ladder, log, tasks):
+    """Full-validation loss (2^23 tokens) and per-item suite scores at the
+    finished points (main run and its two branches) and the plateau points
+    (the branches' starting states) of every ladder size and of the
+    reference run (log): LadderEvals(points, items, label).
+
+    A normal run reads the registered result. Regenerating it reads every
+    point from the job folders (_ladder_points): the three ladder runs, the
+    reference run's s6000 checkpoint, its plateau states s1275 and s2550 and
+    its branch checkpoints b1500-s1500 and b3000-s3000. The ladder folders,
+    the s6000 name and the states were removed after the result was
+    registered (the branch checkpoints follow), so the regeneration stops
+    with FileNotFoundError until the 'reference-run' and 'ladder'
+    regenerations have re-trained them (main runs and branches).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    logs = pd.concat([ladder, log], ignore_index=True)
+    config = dict(jobs=sorted(set(logs['job'])) if 'job' in logs else [],
+                  tasks=list(tasks))
+    res = d2l._pretrain_result('ladder-evals', lambda: _ladder_evals(
+        logs, tasks), config)
+    return d2l._show_label(_as_tuple(LadderEvals, res, dict(
+        points=['size', 'P', 'run', 'step', 'tokens', 'tokens_per_param',
+                'finished', 'val_loss', 'bpb', *tasks],
+        items=['task', 'item_id', 'score', 'size', 'run', 'step'])))
+
+InstabilityRuns = collections.namedtuple(
+    'InstabilityRuns', ['table', 'traces', 'tau', 'label', 'zero_layer'],
+    defaults=(math.nan,))
+
+_INST_PARTS = {'none': 'inst-t1-none', 'qk_norm': 'inst-t1-qknorm',
+               'qk_clip': 'inst-t1-qkclip', 'softcap': 'inst-t1-softcap',
+               'clip': 'inst-t1-clip', 'warmup': 'inst-t1-warmup'}
+
+INST_SOFTCAP = 50.0  # Gemma 2's attention-logit cap
+INST_CLIP = 1.0  # the 'clip' arm: the production recipe's gradient clipping
+INST_WARMUP = 0.2  # the 'warmup' arm: 4x the presets' 5% (305 of 1,526)
+INST_ZERO_LR = 1e-3  # the zero-layer reference (t1's own peak rate)
+INST_LOGIT_ALARM = 1000.0  # Kimi K2's "above 1,000"
+INST_STATS_EVERY = 10  # steps between logit and entropy statistics
+INST_VAL_TOKENS = 2 ** 20  # the final validation of every arm
+INST_STATS = 2  # version of the arm statistics: bump when they change
+
+_INST_TABLES = dict(  # the columns of an InstabilityRuns' tables
+    table=['variant', 'lr', 'seed', 'final_loss', 'max_logit',
+           'first_nonfinite', 'val_loss', 'steps', 'min_entropy',
+           'peak_entropy', 'first_logit_1000'],
+    traces=['step', 'loss', 'grad_norm', 'max_logit', 'min_entropy',
+            'variant', 'lr', 'seed'])
+
+def _qk_clip_hook(tau):
+    """A pretrain hook: QK-clip at tau after every optimizer step.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    def hook(step, model, optimizer, batch, row):
+        d2l.qk_clip_(model, d2l.attn_logit_stats(model, batch), tau)
+    return hook
+
+def _inst_config(cfg, lr, seed, steps=None, **kw):
+    """An arm at peak rate lr: the preset's full schedule (steps None: warmup,
+    constant rate, decay; update-RMS probes as the preset; the seed sets
+    the data order too) or cfg's warmup and then a constant rate for steps
+    (no probes); logit statistics every INST_STATS_EVERY steps, validation
+    at the end only, nothing saved.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    sched = (dict(data_seed=seed) if steps is None
+             else dict(steps=steps, decay=0, probe_every=0))
+    args = dict(peak_lr=lr, seed=seed, stats_every=INST_STATS_EVERY,
+                val_every=0, ckpt_steps=(), state_steps=(), state_every=0,
+                branches=(), out_dir=None, **sched)
+    return dataclasses.replace(cfg, **dict(args, **kw))
+
+def _inst_recipe():
+    """The library constants a stored T1 grid was computed with.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return dict(softcap=INST_SOFTCAP, clip=INST_CLIP, warmup=INST_WARMUP,
+                zero_layer=dict(L=0, lr=INST_ZERO_LR, seed=0),
+                logit_alarm=INST_LOGIT_ALARM, stats_every=INST_STATS_EVERY,
+                val_tokens=INST_VAL_TOKENS, stats=INST_STATS)
+
+def _inst_arm(cfg, variant, lr, seed, steps=None, L=None):
+    """The PretrainConfig and the PackedGPT options of one arm of variant
+    (L=0: the zero-layer model, embedding, final norm and tied head). A
+    later job that pairs a run with a grid cell builds the cell's config
+    here and checks that the two differ only where they should.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if variant not in _INST_PARTS:
+        raise ValueError(f'unknown variant {variant!r}; one of '
+                         f'{list(_INST_PARTS)}')
+    arch = cfg.arch._replace(qk_norm=variant == 'qk_norm' or cfg.arch.qk_norm,
+                             **({} if L is None else dict(L=L)))
+    kw = dict(arch=arch)
+    if variant == 'clip':
+        kw['clip'] = INST_CLIP
+    if variant == 'warmup':
+        kw['warmup'] = round(INST_WARMUP * (steps or cfg.steps))
+    extra = (dict(softcap=INST_SOFTCAP, backend='math')
+             if variant == 'softcap' else {})
+    return _inst_config(cfg, lr, seed, steps, **kw), extra
+
+def _arm_summary(log, variant, lr, seed, tail=20, peak_end=None):
+    """One arm's row: final loss (mean of the last tail steps; inf after a
+    non-finite loss), largest logit, first non-finite step, final
+    validation loss; the smallest mean attention entropy of any layer
+    over the statistics steps (min_entropy) and at the last one up to
+    peak_end (peak_entropy; the end of the peak phase, None: the last
+    statistics step); the first step whose largest logit exceeds
+    INST_LOGIT_ALARM (None: never).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    loss = log['loss'].to_numpy(float)
+    bad = np.flatnonzero(~np.isfinite(loss))
+    first = int(log['step'].iloc[bad[0]]) if len(bad) else None
+    logits = log.filter(like='max_logit_').to_numpy(float)
+    big = log.filter(like='max_logit_').max(axis=1)
+    small = log.filter(like='entropy_').min(axis=1)
+    peak = small[log['step'] <= (log['step'].max() if peak_end is None
+                                 else peak_end)].dropna()
+    alarm = log['step'][big > INST_LOGIT_ALARM]
+    val = log['val_loss'].dropna() if 'val_loss' in log else pd.Series([])
+    return dict(variant=variant, lr=lr, seed=seed,
+                final_loss=(math.inf if first is not None
+                            else float(loss[-tail:].mean())),
+                max_logit=float(np.nanmax(logits)) if np.isfinite(
+                    logits).any() else math.nan, first_nonfinite=first,
+                val_loss=float(val.iloc[-1]) if len(val) else math.nan,
+                steps=int(log['step'].max()),
+                min_entropy=float(small.min()) if small.notna().any()
+                else math.nan,
+                peak_entropy=float(peak.iloc[-1]) if len(peak) else math.nan,
+                first_logit_1000=int(alarm.iloc[0]) if len(alarm) else None)
+
+def _arm_trace(log, variant, lr, seed):
+    """Per step: loss and pre-clip norm; at the statistics steps the
+    largest logit and the mean attention entropy per layer, their extremes
+    over layers (max_logit, min_entropy) and log_z; at the probe steps the
+    update RMS per module (rms_*).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    keep = [c for c in log if c == 'log_z' or c.startswith((
+        'max_logit_', 'entropy_', 'rms_'))]
+    t = log[['step', 'loss', 'grad_norm'] + keep].copy()
+    t['max_logit'] = log.filter(like='max_logit_').max(axis=1)
+    t['min_entropy'] = log.filter(like='entropy_').min(axis=1)
+    return t.assign(variant=variant, lr=lr, seed=seed)
+
+def collapse_crossings(inst, lr, start, seed=0):
+    """The steps at which the baseline arm at (lr, seed) of a T1 grid
+    crosses each threshold, against its QK-norm twin (same rate, seed and
+    batches): largest logit above INST_LOGIT_ALARM; smallest entropy below
+    0.1 nats; gradient norm departs (d2l.departure of the paired log ratio
+    from start); loss 0.1 nats above the twin's (20-step rolling means, or
+    the first non-finite step if that comes first: a diverged arm stops).
+    None: never.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    tr = inst.traces[(inst.traces['lr'] == lr) & (inst.traces['seed'] == seed)]
+    run, twin = (tr[tr['variant'] == v].set_index('step')
+                 for v in ('none', 'qk_norm'))
+
+    def first(mask):  # the first step at which mask holds, or None
+        return int(mask.idxmax()) if mask.any() else None
+    t = inst.table
+    bad = t.loc[(t['variant'] == 'none') & (t['lr'] == lr)
+                & (t['seed'] == seed), 'first_nonfinite'].dropna()
+    loss = [int(s) for s in bad] + [s for s in [first(
+        run['loss'].sub(twin['loss']).rolling(20).mean() > 0.1)]
+        if s is not None]
+    return {'largest logit > 1,000': first(run['max_logit']
+                                           > INST_LOGIT_ALARM),
+            'entropy < 0.1': first(run['min_entropy'] < 0.1),
+            'grad norm moves': d2l.departure(
+                np.log(run['grad_norm'] / twin['grad_norm']), start),
+            'loss 0.1 above QK-norm': min(loss) if loss else None}
+
+def _inst_run(c, extra, variant, tau, shards, val_fn, device):
+    """One T1 arm (config c, PackedGPT options extra) in this process.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    torch.manual_seed(c.seed)
+    model = d2l.PackedGPT.from_arch(c.arch, **extra).to(device)
+    stream = d2l.PackedStream(shards, c.arch.T, c.global_batch,
+                              seed=c.data_seed)
+    hooks = [_qk_clip_hook(tau)] if variant == 'qk_clip' else []
+    log = d2l.pretrain(model, stream, c, val_fn=val_fn, hooks=hooks)
+    del model
+    torch._dynamo.reset()
+    d2l.lm_free()
+    return log
+
+def _inst_kept(path, config, compute):
+    """One arm's (row, trace): read from path if a finished arm of the same
+    configuration is there (a restarted job resumes), else compute() and
+    write it there first. Either way the values have been through the
+    file, so a resumed job's result equals an uninterrupted one's.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if os.path.exists(path):
+        kept = d2l._read_result(path, 'json-table')
+        if d2l._config_diff(config, d2l._stored_config(kept)) is None:
+            return kept.table.iloc[0].to_dict(), kept.traces
+    row, trace = compute()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    d2l._write_result(path, 'json-table', dict(
+        table=pd.DataFrame([row]), traces=trace), dict(config=config,
+                                                       label=''))
+    kept = d2l._read_result(path, 'json-table')
+    return kept.table.iloc[0].to_dict(), kept.traces
+
+def _inst_t1(cfg, lrs, variant, seeds, steps, tau, device=None):
+    """The T1 grid of one variant on one GPU (device: tests only), each arm
+    kept under _job_root()/inst-t1/<part>/ as it finishes; 'none' adds the
+    zero-layer reference (L = 0 at INST_ZERO_LR, seed 0, same schedule).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if device is None and not torch.cuda.is_available():
+        raise RuntimeError('the instability arms train on a GPU')
+    device, shards = torch.device(device or 'cuda'), _train_shards(cfg)
+    val = _val_fn(dataclasses.replace(cfg, val_tokens=INST_VAL_TOKENS))
+    folder = os.path.join(_job_root(), 'inst-t1', _INST_PARTS[variant])
+
+    def arm(lr, seed, L=None):
+        c, extra = _inst_arm(cfg, variant, lr, seed, steps, L)
+        config = d2l._jsonable(dict(
+            cfg=_cfg_json(c), variant=variant, model=extra,
+            recipe=_inst_recipe(), tau=tau if variant == 'qk_clip' else None))
+
+        def compute():
+            log = _inst_run(c, extra, variant, tau, shards, val, device)
+            return (_arm_summary(log, variant, lr, seed,
+                                 peak_end=c.steps - c.decay),
+                    _arm_trace(log, variant, lr, seed))
+        name = f'{"zero-layer" if L == 0 else variant}-{lr:g}-s{seed}'
+        return _inst_kept(os.path.join(folder, name + '.json.gz'), config,
+                          compute)
+    rows, traces = [], []
+    for lr in lrs:
+        for seed in seeds:
+            row, trace = arm(lr, seed)
+            rows.append(row)
+            traces.append(trace)
+    zero = (arm(INST_ZERO_LR, 0, L=0)[0]['val_loss'] if variant == 'none'
+            else math.nan)
+    return InstabilityRuns(pd.DataFrame(rows), pd.concat(
+        traces, ignore_index=True), tau, '', float(zero))
+
+def _inst_t2(cfg, lrs, variants, steps, tau):
+    """The T2 arms as torchrun jobs on every GPU, and the reference run's
+    first steps as the baseline (same recipe at its own learning rate).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if set(variants) - {'none', 'qk_clip', 'qk_norm'}:
+        raise ValueError('the torchrun job runs the none, qk_clip and '
+                         'qk_norm variants only')
+    base = _job_log('reference-run')
+    base = base[(base['run'] == cfg.preset) & (base['step'] <= steps)]
+    cfgs, jobs, extra, arms = [], [], [], []
+    for lr in lrs:
+        for v in variants:
+            arch = cfg.arch._replace(qk_norm=v == 'qk_norm')
+            cfgs.append(_inst_config(cfg, lr, cfg.seed, steps, arch=arch,
+                                     val_every=steps))
+            jobs.append(f'inst-t2-{v.replace("_", "")}-{lr:g}')
+            extra.append(['--allow-nonfinite'] + (
+                ['--qk-clip', tau] if v == 'qk_clip' else []))
+            arms.append((v, lr))
+    logs = _launch_jobs(cfgs, torch.cuda.device_count(), jobs=jobs,
+                        extra=extra)
+    if logs is None:
+        return None
+    rows = [_arm_summary(base, 'baseline', cfg.peak_lr, cfg.seed)]
+    traces = [_arm_trace(base, 'baseline', cfg.peak_lr, cfg.seed)]
+    for (v, lr), job in zip(arms, jobs):
+        g = logs[logs['job'] == job].reset_index(drop=True)
+        rows.append(_arm_summary(g, v, lr, cfg.seed))
+        traces.append(_arm_trace(g, v, lr, cfg.seed))
+    return InstabilityRuns(pd.DataFrame(rows), pd.concat(
+        traces, ignore_index=True), tau, '')
+
+def _merge_arms(parts):
+    """The variants' parts as one InstabilityRuns; the zero-layer loss
+    from the part that ran it ('none').
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    runs = list(parts.values())
+    zero = [z for z in (getattr(r, 'zero_layer', None) for r in runs)
+            if z is not None and math.isfinite(z)]
+    return InstabilityRuns(
+        pd.concat([r.table for r in runs], ignore_index=True),
+        pd.concat([r.traces for r in runs], ignore_index=True), runs[0].tau,
+        '', zero[0] if zero else math.nan)
+
+T1_STAND_IN_LR = 1.6e-2  # the T1 grid's rate shown while inst-t2 is pending
+
+def _t1_stand_in(res):
+    """The T1 grid's arms shown in place of a pending inst-t2: the t1 peak
+    rate as the baseline and the none and qk_clip arms at T1_STAND_IN_LR
+    (seed 0), under the pending label.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    t1_lr = d2l.r2_config('t1').peak_lr
+    out = []
+    for df in (res.table, res.traces):
+        df = df[df['seed'] == 0]
+        base = df[(df['variant'] == 'none') & (df['lr'] == t1_lr)]
+        arms = df[df['variant'].isin(['none', 'qk_clip'])
+                  & (df['lr'] == T1_STAND_IN_LR)]
+        out.append(pd.concat([base.assign(variant='baseline'), arms],
+                             ignore_index=True))
+    return InstabilityRuns(*out, res.tau, d2l._label_of(res))
+
+def instability_arms(cfg, lrs, variants, seeds=(0,), steps=None, tau=None):
+    """Runs of cfg at each learning rate, per variant and seed: 'none';
+    'qk_norm'; 'qk_clip' (QK-clip at tau after every step); 'softcap'
+    (attention logits capped at INST_SOFTCAP, the math backend); 'clip'
+    ('none' with gradient clipping at INST_CLIP); 'warmup' ('none' with a
+    warmup of INST_WARMUP of the run). steps=None: the preset's full
+    schedule (the t1 grid); else cfg's warmup and then a constant rate for
+    steps. InstabilityRuns(table, traces, tau, label, zero_layer): a table
+    row per arm (_arm_summary), traces per step and, for t1 with 'none',
+    the final validation loss of the zero-layer model at INST_ZERO_LR. The
+    t1 preset trains here on one GPU, one regeneration name per variant;
+    the reference preset launches torchrun jobs (inst-t2) and adds the
+    reference run's first steps as the baseline.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if set(variants) - set(_INST_PARTS):
+        raise ValueError(f'unknown variants {set(variants) - set(_INST_PARTS)}'
+                         f'; the variants are {list(_INST_PARTS)}')
+    if 'qk_clip' in variants and tau is None:  # tau comes from tau_rule
+        raise ValueError('the qk_clip variant needs tau')
+    config = dict(cfg=_cfg_json(cfg), lrs=list(lrs), variants=list(variants),
+                  seeds=list(seeds), steps=steps, tau=tau)
+    if cfg.preset == 't1':
+        config['recipe'] = _inst_recipe()
+        parts = {_INST_PARTS[v]: (lambda v=v: _inst_t1(
+            cfg, lrs, v, seeds, steps, tau), dict(config, variants=[v]))
+            for v in variants}
+        res = d2l._pretrain_merged(None, parts, _merge_arms, config)
+        return d2l._show_label(_as_tuple(InstabilityRuns, res, _INST_TABLES,
+                                         dict(zero_layer=math.nan)))
+    if steps is None:
+        raise ValueError('the reference-preset arms run a given number of '
+                         'steps (the full schedule is the t1 grid)')
+    res = d2l._pretrain_result('inst-t2', lambda: _inst_t2(
+        cfg, lrs, variants, steps, tau), config, fallback='instability-t1')
+    res = _as_tuple(InstabilityRuns, res, _INST_TABLES,
+                    dict(zero_layer=math.nan))
+    if res.label.startswith('T2 run pending') and len(res.table):
+        res = _t1_stand_in(res)
+    return d2l._show_label(res)
+
+SpikeReplay = collections.namedtuple('SpikeReplay',
+                                     ['table', 'traces', 'floor', 'label'])
+NgramFlags = collections.namedtuple('NgramFlags', ['table', 'windows'])
+
+SPIKE_STEPS = 150  # each replay's length from its state
+SPIKE_WINDOW = 100  # steps after the bad batch that the statistics read
+SPIKE_CLIP = 1.0  # the clip twins' threshold, on from the replay's state
+SPIKE_LATE = {1297: ('lm-r2t1-s1297-state-v1', 0.95)}  # committed states:
+# step: (key, its beta2); t1-runs seed 0 at the end of its plateau
+SPIKE_STATS = 2  # version of the statistics: bump when they change
+
+_SPIKE_TABLES = dict(  # the columns of a SpikeReplay's tables
+    table=['beta2', 'state', 'bad_step', 'batch', 'k', 'norm', 'median',
+           'norm_ratio', 'peak', 'recover', 'total', 'norm_clip',
+           'peak_clip', 'recover_clip', 'total_clip', 'clipped_before',
+           'clip_ratio', 'clip_predicted', 'drift'],
+    traces=['beta2', 'state', 'bad_step', 'batch', 'k', 'arm', 'step',
+            'loss', 'grad_norm', 'clipped'])
+
+_SpikeArm = collections.namedtuple('_SpikeArm',
+                                   'beta2 state bad_step batch k clip')
+
+class _BadBatchStream(d2l.PackedStream):
+    """A PackedStream whose batch of log step bad_step (1-based, as the log
+    counts; clip_from=bad_step - 1 clips that step) is make_bad_batch(kind,
+    k, period), drawn from the data batch of log step source (its seed and
+    n-gram pool; None: bad_step itself), so that a bad batch put at another
+    step is the same one; skipping that step removes it, and bad_step=None
+    gives the plain stream. make_bad_batch sees this rank's rows only, so
+    'ngram' (k rows of one n-gram) is refused under more than one rank.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    def __init__(self, shards, seq_len, global_batch, bad_step, kind, vocab,
+                 k=None, period=None, source=None, **kw):
+        super().__init__(shards, seq_len, global_batch, **kw)
+        if kind not in ('random', 'repeat', 'ngram'):
+            raise ValueError(f'unknown bad-batch kind {kind!r}')
+        if kind == 'ngram' and not (
+                isinstance(period, int) and 1 <= period <= 13
+                and (k is None or 1 <= k <= global_batch)):
+            raise ValueError(f'ngram needs 1 <= period <= 13 and 1 <= k <= '
+                             f'{global_batch} (k=None: all rows); got '
+                             f'k={k}, period={period}')
+        if kind == 'ngram' and self.world > 1:
+            raise ValueError("'ngram' replaces k of this rank's rows; one "
+                             'rank only')
+        if source is not None and not (isinstance(source, int)
+                                       and source >= 1):
+            raise ValueError(f'source is a log step >= 1, got {source!r}')
+        self.bad_step, self.kind, self.vocab = bad_step, kind, vocab
+        self.k, self.period, self.source = k, period, source
+
+    def batch(self, step):
+        b = super().batch(step)
+        if (self.bad_step is not None
+                and self.physical_index(step) == self.bad_step - 1):
+            src = self.source or self.bad_step
+            pool = (b if src == self.bad_step else self._unskipped(src - 1))
+            b = d2l.make_bad_batch(b, self.kind, self.vocab, seed=src,
+                                   k=self.k, period=self.period,
+                                   pool=pool['input_ids'])
+        return b
+
+    def _unskipped(self, physical):
+        """The data batch of a physical step, the skip set aside."""
+        skipped, self.skipped = self.skipped, ()
+        try:
+            return super().batch(physical)
+        finally:
+            self.skipped = skipped
+
+def spike_excess(bad, ref, bad_step, floor, window=SPIKE_WINDOW):
+    """The excess loss of a bad-batch replay over its skip replay (losses
+    by log step) on the window steps after bad_step, the bad step itself
+    excluded: its peak, recover (the excess was at least 2 * floor for the
+    last time this many steps after the bad batch: 0 if never, None if
+    still at the end of the window) and its sum. A replay that stopped
+    (non-finite loss) gives inf, None, inf.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    e = (bad - ref).loc[bad_step + 1:bad_step + window]
+    if len(e) < window or not np.isfinite(e.to_numpy(float)).all():
+        return dict(peak=math.inf, recover=None, total=math.inf)
+    above = e.index[e.abs() >= 2 * floor]
+    recover = (0 if not len(above) else None if above[-1] >= bad_step
+               + window else int(above[-1] - bad_step))
+    return dict(peak=float(e.max()), recover=recover, total=float(e.sum()))
+
+def _spike_arms(arms, global_batch, steps=SPIKE_STEPS, window=SPIKE_WINDOW,
+                late=None, warmup=0):
+    """The page's arm table as _SpikeArms, each (beta2, state, bad_step,
+    batch, k, clip twin), checked: 'random' replaces all global_batch rows,
+    'ngram' k of them; 0 < state < bad_step and the window fits into the
+    replay; the state at or after the end of warmup (so every replay runs
+    at the constant peak rate); a committed state (late) only at its own
+    beta2; no arm twice.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    late = SPIKE_LATE if late is None else late
+    out = []
+    for a in arms:
+        if len(a) != 6:
+            raise ValueError(f'an arm is (beta2, state, bad_step, batch, k, '
+                             f'clip twin), got {a!r}')
+        a = _SpikeArm(*a)
+        ok = (0 < a.beta2 < 1 and isinstance(a.state, int)
+              and isinstance(a.bad_step, int) and isinstance(a.k, int)
+              and isinstance(a.clip, bool) and 0 < a.state < a.bad_step
+              and a.bad_step + window <= a.state + steps
+              and (a.batch, a.k) in (('random', global_batch),) + tuple(
+                  ('ngram', k) for k in range(1, global_batch + 1)))
+        if not ok:
+            raise ValueError(f'bad arm {tuple(a)}: need 0 < beta2 < 1, '
+                             f'0 < state < bad_step <= state + {steps} - '
+                             f'{window}, batch random (k = {global_batch}) '
+                             f'or ngram (1 <= k <= {global_batch}), clip '
+                             'twin True or False')
+        if a.state < warmup:
+            raise ValueError(f'arm {tuple(a)}: the replay must start after '
+                             f'the {warmup} warmup steps (Adam\'s kick '
+                             'scales with the learning rate)')
+        if a.state in late and a.beta2 != late[a.state][1]:
+            raise ValueError(f'the committed state at step {a.state} has '
+                             f'beta2 {late[a.state][1]}, not {a.beta2}')
+        if any(b[:5] == a[:5] for b in out):
+            raise ValueError(f'arm {tuple(a)} twice')
+        out.append(a)
+    if not out:
+        raise ValueError('no arms')
+    return out
+
+def _spike_recipe():
+    """The library constants a stored spike result was computed with.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return dict(steps=SPIKE_STEPS, window=SPIKE_WINDOW, clip=SPIKE_CLIP,
+                late=[[s, key, b] for s, (key, b) in sorted(
+                    SPIKE_LATE.items())], stats=SPIKE_STATS)
+
+def _spike_state_file(key):
+    """A committed state: its file (key may be a path: tests only).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if os.path.exists(key):
+        return key
+    with d2l._quiet():
+        return d2l.download_keyed(key)
+
+def _spike(cfg, arms, period, source, steps=SPIKE_STEPS, window=SPIKE_WINDOW,
+           late=None, device=None):
+    """The paired replays behind spike_replay (device, steps, window and
+    late: tests only). Every replay starts from a full state of the same
+    run: at its state's step it has the state's weights, Adam moments and
+    data position, and it sees the same batches as its skip replay except
+    the bad one. The skip replay takes the ordinary batch at the bad step,
+    so that every later step sees identical data in both; skipping the
+    step in the stream (PaLM) would shift every later batch by one and put
+    batch-to-batch noise into the difference.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    import shutil
+    late = SPIKE_LATE if late is None else late
+    arms = _spike_arms(arms, cfg.global_batch, steps, window, late,
+                       cfg.warmup)
+    if cfg.clip is not None or cfg.clip_from is not None:
+        raise ValueError('the states run with clipping off and the clip '
+                         'twins switch it on themselves: pass clip=None '
+                         f'(got clip={cfg.clip}, clip_from={cfg.clip_from})')
+    if device is None and not torch.cuda.is_available():
+        raise RuntimeError('the spike protocol trains on a GPU')
+    device = device or 'cuda'
+    shards = _train_shards(cfg)  # the states: only this driver's folder
+    folder = os.path.join(_job_root(), 'spike', 'v2')
+    shutil.rmtree(folder, ignore_errors=True)
+
+    def out(beta2):
+        return os.path.join(folder, f'beta2-{beta2:g}')
+
+    def state_file(beta2, step):
+        if step not in late:
+            return _state_path(out(beta2), step)
+        path = _spike_state_file(late[step][0])
+        state = torch.load(path, map_location='cpu', weights_only=False)
+        betas = tuple(state['optim']['param_groups'][0]['betas'])
+        if (state['step'] != step or state['stream']['seed'] != cfg.data_seed
+                or betas != (cfg.betas[0], beta2)):
+            raise ValueError(f'{late[step][0]}: step {state["step"]}, data '
+                             f'seed {state["stream"]["seed"]}, betas '
+                             f'{betas}; the arms need step {step}, data seed '
+                             f'{cfg.data_seed}, betas {(cfg.betas[0], beta2)}')
+        return path
+
+    def run(beta2, start, bad=None, batch='random', k=None, clip=False,
+            save=()):
+        c = _inst_config(
+            cfg, cfg.peak_lr, cfg.seed, max(save) if save else start + steps,
+            stats_every=0, betas=(cfg.betas[0], beta2),
+            clip=SPIKE_CLIP if clip else None,
+            clip_from=start if clip else None, state_steps=tuple(save),
+            out_dir=out(beta2) if save else None)
+        torch.manual_seed(cfg.seed)
+        model = d2l.PackedGPT.from_arch(cfg.arch).to(device)
+        ngram = batch == 'ngram'
+        stream = _BadBatchStream(shards, cfg.arch.T, cfg.global_batch, bad,
+                                 batch, cfg.arch.vocab, k=k if ngram else None,
+                                 period=period if ngram else None,
+                                 source=source, seed=cfg.data_seed)
+        log = d2l.pretrain(model, stream, c, resume=state_file(beta2, start)
+                           if start else None)
+        del model
+        torch._dynamo.reset()
+        d2l.lm_free()
+        return log.set_index('step')[['loss', 'grad_norm', 'clipped']]
+    for beta2 in dict.fromkeys(a.beta2 for a in arms):  # the states
+        made = sorted({a.state for a in arms
+                       if a.beta2 == beta2 and a.state not in late})
+        if made:
+            run(beta2, 0, save=made)
+    logs, traces = {}, []
+
+    def keep(log, a, arm):
+        logs[a[:5] if arm.startswith('bad') else a[:2], arm] = log
+        traces.append(log.reset_index().assign(
+            beta2=a.beta2, state=a.state, arm=arm,
+            bad_step=a.bad_step if arm.startswith('bad') else 0,
+            batch=a.batch if arm.startswith('bad') else 'none',
+            k=a.k if arm.startswith('bad') else 0))
+    for beta2, state in dict.fromkeys(a[:2] for a in arms):
+        group = [a for a in arms if a[:2] == (beta2, state)]
+        keep(run(beta2, state), group[0], 'skip')
+        if any(a.clip for a in group):
+            keep(run(beta2, state, clip=True), group[0], 'skip+clip')
+        for a in group:
+            keep(run(beta2, state, a.bad_step, a.batch, a.k), a, 'bad')
+            if a.clip:
+                keep(run(beta2, state, a.bad_step, a.batch, a.k, clip=True),
+                     a, 'bad+clip')
+    first = arms[0]
+    keep(run(first.beta2, first.state), first, 'floor')
+
+    def gap(x, y, lo, hi):  # largest |loss difference| on steps lo..hi
+        return float((x['loss'] - y['loss']).loc[lo:hi].abs().max())
+    drift = {}  # every arm is a same-state replay before its bad step
+    for a in arms:
+        pre = [(logs[a[:5], 'bad'], logs[a[:2], 'skip'])] + (
+            [(logs[a[:5], 'bad+clip'], logs[a[:2], 'skip+clip'])]
+            if a.clip else [])
+        drift[a] = max([0.0] + [g for x, y in pre for g in [
+            gap(x, y, a.state + 1, a.bad_step - 1)] if not math.isnan(g)])
+    floor = max([gap(logs[first[:2], 'floor'], logs[first[:2], 'skip'],
+                     first.bad_step + 1, first.bad_step + window)]
+                + list(drift.values()))
+    rows = []
+    for a in arms:
+        ref, bad = logs[a[:2], 'skip'], logs[a[:5], 'bad']
+        row = dict(a._asdict(), norm=float(bad['grad_norm'][a.bad_step]),
+                   drift=drift[a],
+                   median=float(ref['grad_norm'].median()),
+                   **spike_excess(bad['loss'], ref['loss'], a.bad_step, floor,
+                                  window))
+        row['norm_ratio'] = row['norm'] / row['median']
+        if a.clip:
+            cref, cbad = logs[a[:2], 'skip+clip'], logs[a[:5], 'bad+clip']
+            ex = spike_excess(cbad['loss'], cref['loss'], a.bad_step, floor,
+                              window)
+            norm = float(cbad['grad_norm'][a.bad_step])
+            row.update(norm_clip=norm, peak_clip=ex['peak'],
+                       recover_clip=ex['recover'], total_clip=ex['total'],
+                       clipped_before=int(cbad['clipped'].loc[
+                           a.state + 1:a.bad_step - 1].sum()),
+                       clip_ratio=ex['peak'] / row['peak'],
+                       clip_predicted=min(1.0, SPIKE_CLIP / norm))
+        rows.append(row)
+    shutil.rmtree(folder, ignore_errors=True)  # the states served their runs
+    try:  # spike/ itself only if nothing else is in it
+        os.rmdir(os.path.dirname(folder))
+    except OSError:
+        pass
+    return SpikeReplay(
+        pd.DataFrame(rows).reindex(columns=_SPIKE_TABLES['table']),
+        pd.concat(traces, ignore_index=True)[_SPIKE_TABLES['traces']], floor,
+        '')
+
+def spike_replay(cfg, arms, period=7, source=300):
+    """One bad batch under Adam at cfg (the t1 preset, clipping off). For
+    each beta2 of the arms one run keeps full states at the arms' states
+    (a state in SPIKE_LATE is the committed one). Each arm (beta2, state,
+    bad_step, batch, k, clip twin) is a replay of SPIKE_STEPS steps from
+    its state with the bad batch at bad_step ('random': all rows; 'ngram':
+    k rows of one n-gram of period tokens), built from the data batch of
+    log step source so that every state sees the same one; its clip twin
+    clips at SPIKE_CLIP from the state on. Each state's skip replay (with
+    clipping too where an arm has a twin) is the reference. The floor is
+    the largest |loss difference| between replays of one state without a
+    bad batch: a second skip replay of the first arm's state over its
+    window, and every arm (and twin) against its skip replay before its
+    bad step (a row's own part: drift). SpikeReplay(table, traces, floor,
+    label), one table row per arm (spike_excess's statistics, the
+    pre-clip norm at the bad step over the skip replay's median).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    arms = tuple(tuple(a) for a in arms)
+    _spike_arms(arms, cfg.global_batch,  # refused before anything else
+                warmup=cfg.warmup)
+    config = dict(cfg=_cfg_json(cfg), arms=d2l._jsonable(arms),
+                  period=period, source=source, recipe=_spike_recipe())
+    res = d2l._pretrain_result('spike-replay', lambda: _spike(
+        cfg, arms, period, source), config)
+    return d2l._show_label(_as_tuple(SpikeReplay, res, _SPIKE_TABLES,
+                                     dict(floor=math.nan)))
+
+def _spike_job():
+    """The page's call (cell 27) for tools/lm_regen.py.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return dict(cfg=d2l.r2_config('t1', clip=None), arms=(
+        (0.95, 250, 300, 'random', 64, True),
+        (0.95, 250, 300, 'ngram', 1, True),
+        (0.95, 250, 300, 'ngram', 8, True),
+        (0.95, 250, 300, 'ngram', 64, True),
+        (0.999, 250, 300, 'random', 64, True),
+        (0.999, 250, 300, 'ngram', 8, True),
+        (0.95, 76, 80, 'ngram', 8, False),
+        (0.95, 1297, 1301, 'ngram', 8, False)), period=7, source=300)
+
+def _spike_label(batch, k):
+    return 'random' if batch == 'random' else f'n-gram ×{k}'
+
+def _spike_curve(spike, r, arm, window=SPIKE_WINDOW):
+    """|Excess loss| of table row r's arm ('bad' or 'bad+clip') over its
+    skip replay, by steps after the bad batch.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    tr = spike.traces
+    at = (tr['beta2'] == r.beta2) & (tr['state'] == r.state)
+    bad = tr[at & (tr['arm'] == arm) & (tr['batch'] == r.batch)
+             & (tr['k'] == r.k)].set_index('step')['loss']
+    ref = tr[at & (tr['arm'] == ('skip+clip' if arm == 'bad+clip' else
+                                 'skip'))].set_index('step')['loss']
+    e = (bad - ref).loc[r.bad_step + 1:r.bad_step + window].abs()
+    return (e.index - r.bad_step).tolist(), e.where(e > 0).tolist()
+
+def plot_spike(spike, figsize=(6.5, 3)):
+    """|Excess loss| over the skip replay against steps after the bad batch
+    (log y): every arm at the first arm's beta2 and state, the first arm's
+    clip twin dashed, the first arm's batch at the other beta2s from the
+    same state, and the replay floor. Nothing is drawn for an empty
+    table.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    t = spike.table
+    if not len(t):
+        return
+    a = t.iloc[0]
+    same = t[(t['state'] == a.state) & ((t['beta2'] == a.beta2) | (
+        (t['batch'] == a.batch) & (t['k'] == a.k)))]
+    X, Y, legend, fmts = [], [], [], []
+    for i, r in enumerate(same.itertuples()):
+        x, y = _spike_curve(spike, r, 'bad')
+        X.append(x), Y.append(y), fmts.append(f'C{i}-')
+        legend.append(f'β2 {r.beta2:g}, {_spike_label(r.batch, r.k)}')
+    if not pd.isna(a.peak_clip):
+        x, y = _spike_curve(spike, a, 'bad+clip')
+        X.append(x), Y.append(y), fmts.append('C0--')
+        legend.append(f'β2 {a.beta2:g}, {_spike_label(a.batch, a.k)}, '
+                      f'clip {SPIKE_CLIP:.1f}')
+    X.append([1, SPIKE_WINDOW]), Y.append([spike.floor] * 2)
+    fmts.append('k:'), legend.append('replay floor')
+    d2l.use_svg_display()
+    fig, ax = d2l.plt.subplots(figsize=figsize)
+    d2l.plot(X, Y, 'steps after the bad batch', '|excess loss| (nats)',
+             legend=legend, yscale='log', fmts=fmts, axes=ax,
+             legend_loc='outside')
+    fig.tight_layout()
+
+def repeated_ngram_flags(shards, T=1024, min_repeats=32, max_n=13,
+                         tokenizer=None, chars=50):
+    """OLMo 2's repeated n-gram rule on the inputs of the training windows
+    (T tokens at offsets i * T, as PackedStream cuts them): a window is
+    flagged if it holds min_repeats or more consecutive repeats of one
+    n-gram of 1 to max_n tokens. Per period n, x[i] == x[i + n] at
+    (min_repeats - 1) * n consecutive positions is such a run; a running
+    sum finds it in every window at once. One table row per flagged
+    window: its smallest such period, the repeats of its longest run at
+    that period, where the run starts, and the run's first chars decoded
+    characters, quoted (tokenizer: the reference one if None).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    import json
+    windows = (shards.n_tokens - 1) // T
+    x = shards.read(0, windows * T).reshape(windows, T)
+    dtype = np.int16 if T < 2 ** 15 else np.int32
+    period = np.zeros(windows, np.int64)
+    for n in range(1, max_n + 1):
+        L = (min_repeats - 1) * n
+        if L > T - n:
+            break
+        run = np.zeros((windows, T - n + 1), dtype)
+        np.cumsum(x[:, :-n] == x[:, n:], axis=1, dtype=dtype, out=run[:, 1:])
+        hit = ((run[:, L:] - run[:, :-L]) == L).any(1)
+        period[hit & (period == 0)] = n
+    rows = []
+    for w in np.flatnonzero(period):
+        n = int(period[w])
+        same = np.concatenate([[0], x[w, :-n] == x[w, n:], [0]]).astype(int)
+        edges = np.flatnonzero(np.diff(same))  # run starts, ends in pairs
+        starts, ends = edges[::2], edges[1::2]
+        j = int(np.argmax(ends - starts))
+        rows.append(dict(window=int(w), period=n,
+                         repeats=int((ends[j] - starts[j]) // n + 1),
+                         start=int(starts[j]),
+                         ids=x[w, starts[j]:ends[j] + n].tolist()))
+    if rows and tokenizer is None:
+        with d2l._quiet():
+            tokenizer = d2l.r2_tokenizer()
+    for r in rows:
+        r['text'] = json.dumps(tokenizer.decode(r.pop('ids'))[:chars],
+                               ensure_ascii=False)
+    return NgramFlags(pd.DataFrame(rows, columns=[
+        'window', 'period', 'repeats', 'start', 'text']), windows)
+
+def _inst_t1_job():
+    """The page's T1 grid call (cell 25) for tools/lm_regen.py, with tau
+    from the t1 run's seed-0 log by the page's rule.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    t1 = _job_log('t1-runs')
+    return dict(cfg=d2l.r2_config('t1', clip=None),
+                lrs=(1e-3, 2e-3, 4e-3, 8e-3, 1.6e-2, 3.2e-2),
+                variants=('none', 'qk_norm', 'qk_clip', 'softcap', 'clip',
+                          'warmup'),
+                seeds=(0, 1), tau=d2l.tau_rule(t1[t1['seed'] == 0], 76, 400))
+
+SizeTransfer = collections.namedtuple(
+    'SizeTransfer', ['table', 'traces', 'fit', 'gate', 'registered',
+                     'label'])
+
+XFER_PILOT = dict(shapes=('t1', 'ladder-88m'), lrs=(4e-3, 8e-3))  # the gate
+XFER_LEVEL = 0.95  # the prediction interval and the slope's interval
+XFER_STATS = 2  # version of the run statistics: bump when they change
+
+_XFER_TABLES = dict(  # the columns of a SizeTransfer's tables
+    table=['shape', 'N', 'lr', 'seed', 'logit', 'loss', 'first_nonfinite',
+           'finished'],
+    traces=['step', 'loss', 'max_logit', 'shape', 'lr', 'seed'],
+    fit=['lr', 'slope', 'slope_hw', 'intercept', 'predicted', 'lo', 'hi'])
+
+def t_quantile(dof, level=0.95):
+    """The two-sided level quantile of Student's t with dof degrees of
+    freedom.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if level == 0.95 and 1 <= dof <= len(d2l._T975):
+        return d2l._T975[dof - 1]
+    from scipy import stats
+    return float(stats.t.ppf((1 + level) / 2, dof))
+
+def _non_embedding(arch):
+    """The parameters of a PackedGPT of arch without its embedding (and
+    head, if untied), counted on the meta device.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    with torch.device('meta'):
+        model = d2l.PackedGPT.from_arch(arch)
+    P = sum(p.numel() for p in model.parameters())
+    return P - arch.vocab * arch.d * (1 if arch.tie else 2)
+
+def _xfer_config(shape, lr, seed, steps):
+    """One size-transfer run: shape's architecture at t1's T = 1,024 on the
+    T1 grid's baseline recipe (t1's 64 sequences, warmup 76, z-loss and
+    weight decay; clipping off), then a constant rate for the rest of
+    steps; statistics every INST_STATS_EVERY steps, no validation, nothing
+    saved. The seed sets the data order too, so every shape at a seed sees
+    the same batches.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    base = d2l.r2_config('t1', clip=None)
+    arch = d2l.r2_config(shape).arch._replace(T=base.arch.T)
+    return _inst_config(dataclasses.replace(base, preset=shape, arch=arch),
+                        lr, seed, steps, data_seed=seed)
+
+def _xfer_recipe():
+    """The library constants a stored size transfer was computed with.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return dict(pilot=d2l._jsonable(XFER_PILOT), level=XFER_LEVEL,
+                stats_every=INST_STATS_EVERY, stats=XFER_STATS)
+
+def _xfer_path(shape, lr, seed):
+    """Where one finished size-transfer run is kept (a restarted job
+    reads it instead of training again).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return os.path.join(_job_root(), 'size-xfer',
+                        f'{shape}-{lr:g}-s{seed}.json.gz')
+
+def _xfer_run(shape, lr, seed, steps, shards, device):
+    """One run's (row, trace), kept at _xfer_path: the largest attention
+    logit at the last step (over layers; NaN if the loss went non-finite),
+    the final loss (mean of the last 20 steps; inf after a non-finite
+    loss), the first non-finite step, when the run finished (UTC; the
+    stored order of prediction and held-out runs), and the trace at the
+    statistics steps.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    c = _xfer_config(shape, lr, seed, steps)
+    config = d2l._jsonable(dict(cfg=_cfg_json(c), recipe=_xfer_recipe()))
+
+    def compute():
+        log = _inst_run(c, {}, 'none', None, shards, None, device)
+        s = _arm_summary(log, 'none', lr, seed)
+        last = log.loc[log['step'] == steps].filter(like='max_logit_')
+        logit = (float(last.max(axis=1).iloc[0]) if len(last)
+                 and s['first_nonfinite'] is None else math.nan)
+        row = dict(shape=shape, N=_non_embedding(c.arch), lr=lr, seed=seed,
+                   logit=logit, loss=s['final_loss'],
+                   first_nonfinite=s['first_nonfinite'],
+                   finished=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        tr = _arm_trace(log, 'none', lr, seed)
+        tr = tr.loc[tr['max_logit'].notna(), ['step', 'loss', 'max_logit']]
+        return row, tr.assign(shape=shape, lr=lr, seed=seed).reset_index(
+            drop=True)
+    return _inst_kept(_xfer_path(shape, lr, seed), config, compute)
+
+def _xfer_above(table, lr, seed):
+    """Whether the larger pilot shape is above the smaller one at lr and
+    seed: its largest logit is higher, or it diverged (a non-finite loss)
+    while the smaller shape did not, the trend in its strongest form. A
+    missing run, a diverged smaller shape or a non-finite logit of a run
+    that did not diverge counts against.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    small, large = XFER_PILOT['shapes']
+    t = table.set_index(['shape', 'lr', 'seed'])
+    if (small, lr, seed) not in t.index or (large, lr, seed) not in t.index:
+        return False
+    a, b = t.loc[(small, lr, seed)], t.loc[(large, lr, seed)]
+    if pd.notna(a['first_nonfinite']):
+        return False
+    if pd.notna(b['first_nonfinite']):
+        return True
+    return bool(b['logit'] > a['logit'])  # NaN counts against
+
+def _xfer_gate(table, seeds):
+    """The pilot's pre-registered rule: 'go' if at each of XFER_PILOT's
+    rates and for every seed the larger pilot shape is above the smaller
+    one (_xfer_above; the seeds agree on the order); else 'no-go'.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return 'go' if all(_xfer_above(table, lr, s) for lr in XFER_PILOT['lrs']
+                       for s in seeds) else 'no-go'
+
+def diverged_note(runs):
+    """'k of n runs diverged (first: shape seed s, step j)' for the runs
+    (rows of a size transfer's table) with a non-finite loss, '' if none.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    d = runs[runs['first_nonfinite'].notna()].sort_values('first_nonfinite')
+    if not len(d):
+        return ''
+    r = d.iloc[0]
+    return (f'{len(d)} of {len(runs)} runs diverged (first: {r["shape"]} '
+            f'seed {r["seed"]}, step {int(r["first_nonfinite"])})')
+
+def _xfer_register(fit, held):
+    """Write the prediction (fit, at the held-out shape) with its UTC time
+    to _job_root()/size-xfer/prediction.json before the first run of the
+    held-out shape; a restarted job finds it and checks it against fit
+    (the kept runs give the same fit). Refused if a held-out run is kept
+    without a prediction (it would have run first). Returns the time.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    path = os.path.join(_job_root(), 'size-xfer', 'prediction.json')
+    if os.path.exists(path):
+        with open(path) as f:
+            doc = json.load(f)
+        stored = pd.DataFrame(doc['fit'])[fit.columns].to_numpy(float)
+        if stored.shape != fit.shape or not np.allclose(
+                stored, fit.to_numpy(float), rtol=1e-12, equal_nan=True):
+            raise ValueError(f'{path} differs from the fit of the kept runs')
+        return doc['registered']
+    if any(os.path.exists(p) for p in held):
+        raise RuntimeError('a held-out run is kept without a prediction: '
+                           'the prediction is written before it runs')
+    doc = dict(registered=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+               fit=fit.to_dict('list'))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.tmp', 'w') as f:
+        json.dump(doc, f, indent=1)
+    os.replace(path + '.tmp', path)
+    print(f'size transfer: prediction registered {doc["registered"]}\n'
+          f'{fit.to_string(index=False)}', flush=True)  # the job's log
+    return doc['registered']
+
+def _size_transfer(shapes, lrs, seeds, steps, full, device=None):
+    """The pilot (XFER_PILOT's runs and the gate) or, if full, every run:
+    the pilot's runs first (a no-go stops the job), then every shape but
+    the last, the fit (logit_fit) at the last shape's N registered
+    (_xfer_register), and only then the last shape. device: tests only.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if device is None and not torch.cuda.is_available():
+        raise RuntimeError('the size-transfer runs train on a GPU')
+    device = torch.device(device or 'cuda')
+    shards = _train_shards(_xfer_config(shapes[0], lrs[0], seeds[0], steps))
+    done = {}
+
+    def run(shapes_, lrs_):
+        for shape in shapes_:
+            for lr in lrs_:
+                for seed in seeds:
+                    if (shape, lr, seed) not in done:
+                        done[shape, lr, seed] = _xfer_run(
+                            shape, lr, seed, steps, shards, device)
+
+    def result(fit, gate, registered=None):
+        keys = [(s, lr, seed) for s in shapes for lr in lrs for seed in seeds
+                if (s, lr, seed) in done]
+        return SizeTransfer(pd.DataFrame([done[k][0] for k in keys]),
+                            pd.concat([done[k][1] for k in keys],
+                                      ignore_index=True),
+                            fit, gate, registered, '')
+    run(XFER_PILOT['shapes'], XFER_PILOT['lrs'])
+    gate = _xfer_gate(result(None, None).table, seeds)
+    print(f'size transfer: pilot gate {gate}', flush=True)
+    if not full:
+        return result(pd.DataFrame(columns=_XFER_TABLES['fit']), gate)
+    if gate != 'go':
+        raise RuntimeError("the pilot's gate is no-go: the full size "
+                           'transfer does not run')
+    *fitted, held = shapes
+    run(fitted, lrs)
+    at = _non_embedding(_xfer_config(held, lrs[0], seeds[0], steps).arch)
+    fit = d2l.logit_fit(result(None, None).table, at, XFER_LEVEL)
+    registered = _xfer_register(fit, [_xfer_path(held, lr, s) for lr in lrs
+                                      for s in seeds])
+    run([held], lrs)
+    if any(done[held, lr, s][0]['finished'] < registered for lr in lrs
+           for s in seeds):
+        raise RuntimeError('a held-out run finished before the prediction '
+                           'was registered')
+    return result(fit, gate, registered)
+
+def size_transfer(shapes, lrs, seeds=(0, 1), steps=300):
+    """The largest attention logit against model size (Wortsman et al.):
+    runs of each shape (a preset's architecture at t1's T = 1,024; the T1
+    grid's baseline recipe, _xfer_config) per rate and seed for steps, and
+    a fit on every shape but the last that predicts the last. The
+    statistic is the largest logit at the last step, over layers.
+    SizeTransfer(table, traces, fit, gate, registered, label): a row per
+    run (shape, non-embedding parameters N, lr, seed, logit, final loss,
+    first non-finite step), the traces at the statistics steps, the
+    prediction (logit_fit at the last shape's N) as the job stored it
+    before it ran the last shape and when (registered, UTC), and the
+    pilot's gate ('go' or 'no-go'). Regenerations: size-xfer-pilot
+    (XFER_PILOT's runs and the gate; nothing else runs, the fit is empty)
+    and, after a go, size-xfer (every run; the pilot's runs are reused).
+    Once size-xfer is registered (the go), size-xfer-pilot alone is
+    refused: it would write a pilot-only result under the same load name.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if not (set(XFER_PILOT['shapes']) <= set(shapes[:-1])
+            and set(XFER_PILOT['lrs']) <= set(lrs)):
+        raise ValueError(f'the pilot {XFER_PILOT} needs its shapes among '
+                         'the fitted shapes and its rates among lrs')
+    runs = {}
+    for s in shapes:  # each shape's run configuration, rate and seed aside
+        runs[s] = _cfg_json(_xfer_config(s, 0.0, 0, steps))
+        for k in ('peak_lr', 'seed', 'data_seed'):
+            del runs[s][k]
+    config = dict(shapes=list(shapes), lrs=list(lrs), seeds=list(seeds),
+                  steps=steps, runs=runs, recipe=_xfer_recipe())
+    rerun = d2l._regenerating()
+    full = 'size-xfer' in rerun
+    if ('size-xfer-pilot' in rerun and not full
+            and 'size-xfer' in d2l.PRETRAIN_RERUN_NAMES):
+        raise ValueError("the pilot's gate went go (size-xfer is "
+                         'registered): regenerate size-xfer, which runs '
+                         'the pilot first')
+    res = _as_tuple(SizeTransfer, d2l._pretrain_result(
+        'size-xfer' if full else 'size-xfer-pilot',
+        lambda: _size_transfer(shapes, lrs, seeds, steps, full), config),
+        _XFER_TABLES, dict(gate=None, registered=None))
+    if (res.gate == 'go' and 'size-xfer-pilot' not in rerun
+            and not (res.table['shape'] == shapes[-1]).any()):
+        raise ValueError(f'{d2l.PRETRAIN_ARTIFACTS["size-transfer"][0]} '
+                         'holds the pilot only (gate go): run size-xfer')
+    return d2l._show_label(res)
+
+def _size_xfer_job():
+    """The page's size-transfer call (cell 25c) for tools/lm_regen.py: the
+    pilot (size-xfer-pilot) and, after its go, the full job (size-xfer)
+    take the same arguments. The full job's name is conditional (spec
+    5.3); the pilot's gate went 'go' on 2026-11-27, so 'size-xfer' is in
+    PRETRAIN_RERUN_NAMES, _RERUN_ARTIFACT, PRETRAIN_JOBS and the tests'
+    list, and only size-xfer regenerates (size_transfer refuses the pilot
+    alone).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return dict(shapes=('t1', 'ladder-54m', 'ladder-88m', 'r2'),
+                lrs=(2e-3, 4e-3, 8e-3, 1.6e-2), seeds=(0, 1), steps=300)
+
+def plot_size_transfer(xfer, fit, held, figsize=(5.5, 3)):
+    """The largest logit at the last step against non-embedding parameters
+    (log-log): per rate the fitted line (fit: logit_fit's table) extended
+    to the held-out shape, the fitted runs as points, the held-out shape's
+    runs as open markers; x ticks at the shapes' N in millions. Nothing
+    is drawn if fit is empty (every rate had a diverged run).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if not len(fit):
+        return
+    d2l.use_svg_display()
+    fig, ax = d2l.plt.subplots(figsize=figsize)
+    runs = xfer.table
+    grid = np.geomspace(runs['N'].min(), runs['N'].max(), 20)
+    lines, dots = [], []
+    for r in fit.itertuples():
+        lines.append(np.exp(r.intercept + r.slope * np.log(grid)).tolist())
+        g = runs[(runs['lr'] == r.lr) & (runs['shape'] != held)]
+        dots.append((g['N'].tolist(), g['logit'].tolist()))
+    k = range(len(fit))
+    d2l.plot([grid.tolist()] * len(fit) + [x for x, _ in dots],
+             lines + [y for _, y in dots], 'non-embedding parameters',
+             f'largest logit at step {int(xfer.traces["step"].max())}',
+             legend=[f'lr {lr:g}' for lr in fit['lr']], xscale='log',
+             yscale='log', fmts=[f'C{i}-' for i in k] + [f'C{i}o' for i in k],
+             axes=ax, legend_loc='outside')
+    for i, r in enumerate(fit.itertuples()):
+        g = runs[(runs['lr'] == r.lr) & (runs['shape'] == held)]
+        ax.plot(g['N'], g['logit'], 'o', color=f'C{i}', mfc='none')
+    Ns = sorted(runs['N'].unique())
+    ax.set_xticks(Ns, [f'{n / 1e6:.1f}M' for n in Ns])
+    ax.xaxis.set_minor_locator(d2l.plt.NullLocator())
+    fig.tight_layout()
+
+EpsHeadroom = collections.namedtuple(
+    'EpsHeadroom', ['readout', 'pair', 'traces', 'eps', 'matrix_median',
+                    'registered', 'label'])
+
+EPS_STATES = {'t1': 'lm-r2t1-s1297-state-v1',  # t1 seed 0 at its plateau
+              'r2': 'lm-r2-s5100-state-v1'}  # the reference run at 5,100
+
+EPS_GROUPS = {'token_emb': 'embedding', 'W_q': 'attention',
+              'W_k': 'attention', 'W_v': 'attention', 'W_o': 'attention',
+              'W_g': 'MLP', 'W_1': 'MLP', 'W_2': 'MLP', 'norm': 'gains'}
+
+EPS_MATRICES = ('attention', 'MLP')  # their pooled median sets the new eps
+EPS_BELOW = (1e-5, 1e-7)  # the readout's thresholds on sqrt(v)
+EPS_BASE = 1e-8  # the presets' eps (PyTorch's default): the grid cell's
+EPS_STATS = 1  # version of the readout and pair statistics
+
+_EPS_TABLES = dict(  # the columns of an EpsHeadroom's tables
+    readout=['model', 'group', 'n', 'median', 'below_hi', 'below_lo'],
+    pair=['eps', 'seed', 'val_loss', 'final_loss', 'first_nonfinite',
+          'update_rms', 'source'],
+    traces=['step', 'loss', 'grad_norm', 'update_rms', 'eps', 'seed'])
+
+def _adam_sqrt_v(state):
+    """sqrt of AdamW's bias-corrected second moment, the quantity eps is
+    added to, per group of EPS_GROUPS (in that order) as one flat float
+    tensor, from a full state of _PretrainRun (its optimizer groups carry
+    the parameter names).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    optim, out = state['optim'], {}
+    for g in optim['param_groups']:
+        beta2 = g['betas'][1]
+        for name, i in zip(g['names'], g['params']):
+            s = optim['state'][i]
+            v = s['exp_avg_sq'].float() / (1 - beta2 ** float(s['step']))
+            out.setdefault(EPS_GROUPS[_module_kind(name)], []).append(
+                v.sqrt().flatten())
+    order = list(dict.fromkeys(EPS_GROUPS.values()))
+    return {k: torch.cat(out[k]) for k in order if k in out}
+
+def _eps_readout(state, model):
+    """(table, matrix median): per group the coordinate count, the median
+    of sqrt(v) (the lower middle value for an even count, as torch.median)
+    and the shares of coordinates below each of EPS_BELOW; and the median
+    over the coordinates of EPS_MATRICES pooled.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    groups, rows = _adam_sqrt_v(state), []
+    for group, x in groups.items():
+        hi, lo = ((x < t).double().mean().item() for t in EPS_BELOW)
+        rows.append(dict(model=model, group=group, n=x.numel(),
+                         median=x.median().item(), below_hi=hi, below_lo=lo))
+    pooled = torch.cat([groups[g] for g in EPS_MATRICES if g in groups])
+    return pd.DataFrame(rows), pooled.median().item()
+
+def _eps_update_rms(trace, cfg):
+    """An arm's update RMS (in units of the learning rate): the median over
+    the probe steps of the constant phase (end of warmup to the decay's
+    start) of the mean over the matrix kinds (EPS_MATRICES) of rms_<kind>
+    (_update_rms: the median over layers).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    kinds = [f'rms_{k}' for k, g in EPS_GROUPS.items() if g in EPS_MATRICES]
+    t = trace.set_index('step')[kinds].dropna(how='all')
+    t = t.loc[cfg.warmup:cfg.steps - cfg.decay]
+    return float(t.mean(axis=1).median()) if len(t) else math.nan
+
+def _cfg_pair_check(cell, new, field):
+    """Refuse a pair (PretrainConfigs of a grid cell and a new run) whose
+    configurations differ in anything but field, or not in field.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    a, b = _cfg_json(cell), _cfg_json(new)
+    diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+    if diff != [field]:
+        raise ValueError(f'the {field} pair must differ in {field} only; it '
+                         f'differs in {diff or "nothing"}')
+
+def _eps_pair_check(cell, new):
+    """Refuse an eps pair that differs in anything but eps.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    _cfg_pair_check(cell, new, 'eps')
+
+def _grid_cell(grid, variant, lr, seeds):
+    """The T1 grid's cell of variant at lr: (its PretrainConfig at the
+    first of seeds, its table rows and traces at seeds), checked: the grid
+    ran the full t1 schedule, variant, lr and the seeds, with this
+    library's recipe (INST_CLIP, the statistics). A pilot that pairs one
+    new run with the cell reads it here.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    stored = d2l._stored_config(grid)
+    d = d2l._config_diff(d2l._jsonable(_inst_recipe()), stored['recipe'])
+    if d:
+        raise ValueError(f'the T1 grid ran another recipe: recipe.{d[0]} '
+                         f'{d[1]!r} != {d[2]!r}')
+    if (stored['steps'] is not None or variant not in stored['variants']
+            or lr not in stored['lrs']
+            or not set(seeds) <= set(stored['seeds'])):
+        raise ValueError(f'the T1 grid has no full-schedule {variant} cell '
+                         f'at lr {lr:g}, seeds {list(seeds)}')
+    cell, _ = _inst_arm(_cfg_from_json(stored['cfg']), variant, lr, seeds[0])
+    t, tr = grid.table, grid.traces
+    rows = t[(t['variant'] == variant) & (t['lr'] == lr)
+             & t['seed'].isin(seeds)].sort_values('seed')
+    traces = tr[(tr['variant'] == variant) & (tr['lr'] == lr)
+                & tr['seed'].isin(seeds)]
+    return cell, rows, traces
+
+def _eps_cell(grid, lr, seeds=(0, 1)):
+    """The T1 grid's 'clip' cell at lr (_grid_cell).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return _grid_cell(grid, 'clip', lr, seeds)
+
+def _eps_register(eps, readout, held):
+    """Write the new eps (with the readout it came from and the UTC time)
+    to _job_root()/eps-headroom/eps.json before the new run starts; a
+    restarted job finds it and checks it. Refused if the run (file held)
+    is kept without it. Returns the time.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    path = os.path.join(_job_root(), 'eps-headroom', 'eps.json')
+    if os.path.exists(path):
+        with open(path) as f:
+            doc = json.load(f)
+        stored = pd.DataFrame(doc['readout'])[readout.columns]
+        if doc['eps'] != eps or not stored.equals(readout):
+            raise ValueError(f'{path} differs from this readout')
+        return doc['registered']
+    if os.path.exists(held):
+        raise RuntimeError('the eps run is kept without its registered eps: '
+                           'the eps is written before it runs')
+    doc = dict(registered=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+               eps=eps, readout=readout.to_dict('list'))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.tmp', 'w') as f:
+        json.dump(doc, f, indent=1)
+    os.replace(path + '.tmp', path)
+    print(f'eps headroom: eps {eps:g} registered {doc["registered"]}',
+          flush=True)  # the job's log
+    return doc['registered']
+
+def _eps_headroom(lr, device=None):
+    """The job behind adam_eps_headroom (device: tests only): the readout
+    of both committed states (CPU), the new eps = the t1 matrix median to
+    one significant digit, registered; then one t1 run of the grid's clip
+    recipe at lr, seed 0, with that eps (kept under
+    _job_root()/eps-headroom/, so that a restarted job reads it), paired
+    with the grid's clip cell (eps EPS_BASE) at seeds 0 and 1.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    if device is None and not torch.cuda.is_available():
+        raise RuntimeError('the eps run trains on a GPU')
+    tables, medians = [], {}
+    for model, key in EPS_STATES.items():
+        state = torch.load(_spike_state_file(key), map_location='cpu',
+                           weights_only=False, mmap=True)
+        table, medians[model] = _eps_readout(state, model)
+        tables.append(table)
+        del state
+    readout = pd.concat(tables, ignore_index=True)
+    eps = float(f'{medians["t1"]:.0e}')
+    cell, rows, cell_traces = _eps_cell(d2l.load_artifact('instability-t1'),
+                                        lr)
+    c, extra = _inst_arm(d2l.r2_config('t1', clip=None), 'clip', lr, 0)
+    c = dataclasses.replace(c, eps=eps)
+    _eps_pair_check(cell, c)
+    if cell.eps != EPS_BASE:
+        raise ValueError(f'the grid cell ran eps {cell.eps:g}, not '
+                         f'{EPS_BASE:g}')
+    held = os.path.join(_job_root(), 'eps-headroom',
+                        f'clip-{lr:g}-eps{eps:g}-s0.json.gz')
+    registered = _eps_register(eps, readout, held)
+    config = d2l._jsonable(dict(cfg=_cfg_json(c), variant='clip',
+                                model=extra, recipe=_inst_recipe(), tau=None))
+    shards = _train_shards(c)
+    val = _val_fn(dataclasses.replace(c, val_tokens=INST_VAL_TOKENS))
+
+    def compute():
+        log = _inst_run(c, extra, 'clip', None, shards, val,
+                        torch.device(device or 'cuda'))
+        return (_arm_summary(log, 'clip', lr, 0, peak_end=c.steps - c.decay),
+                _arm_trace(log, 'clip', lr, 0))
+    row, trace = _inst_kept(held, config, compute)
+    pair, traces = [], []
+    for e, r, tr, source in (
+            [(EPS_BASE, r, cell_traces[cell_traces['seed'] == r['seed']],
+              'instability-t1') for _, r in rows.iterrows()]
+            + [(eps, row, trace, 'eps-headroom')]):
+        pair.append(dict(eps=e, seed=int(r['seed']), val_loss=r['val_loss'],
+                         final_loss=r['final_loss'],
+                         first_nonfinite=r['first_nonfinite'],
+                         update_rms=_eps_update_rms(tr, c), source=source))
+        if r['seed'] == 0:
+            kinds = [f'rms_{k}' for k, g in EPS_GROUPS.items()
+                     if g in EPS_MATRICES]
+            traces.append(tr[['step', 'loss', 'grad_norm']].assign(
+                update_rms=tr[kinds].mean(axis=1, skipna=False), eps=e,
+                seed=0))
+    return EpsHeadroom(readout, pd.DataFrame(pair), pd.concat(
+        traces, ignore_index=True), eps, medians['t1'], registered, '')
+
+def _eps_recipe():
+    """The library constants a stored epsilon headroom was computed with.
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    return dict(states=dict(EPS_STATES), groups=dict(EPS_GROUPS),
+                matrices=list(EPS_MATRICES), below=list(EPS_BELOW),
+                base=EPS_BASE, inst=_inst_recipe(), stats=EPS_STATS)
+
+def adam_eps_headroom(lr):
+    """How far Adam's sqrt(v) sits above eps, and what eps at its median
+    does. The readout: per group (embedding, attention, MLP, gains) of the
+    committed t1 and r2 states (EPS_STATES) the median of sqrt(v), the
+    bias-corrected second moment's root, and the shares of coordinates
+    below 1e-5 and 1e-7. The pair at peak rate lr on the T1 grid's 'clip'
+    recipe (full t1 schedule, clipping at INST_CLIP): eps = EPS_BASE is
+    the grid's cell (seeds 0 and 1, read from 'instability-t1', not
+    re-run); one new run (seed 0) has eps = the t1 median of sqrt(v) over
+    the matrices to one significant digit, registered before it runs; the
+    two configurations differ in eps only (checked). EpsHeadroom(readout,
+    pair, traces, eps, matrix_median, registered, label): pair rows carry
+    the final validation loss and the update RMS (_eps_update_rms).
+    Regeneration: eps-headroom (after inst-t1-clip).
+
+    Defined in :numref:`sec_lm_reference_model`"""
+    run, _ = _inst_arm(d2l.r2_config('t1', clip=None), 'clip', lr, 0)
+    run = _cfg_json(run)
+    del run['eps']  # the job sets it from the readout
+    config = dict(lr=lr, run=run, recipe=_eps_recipe(), cell=dict(
+        key=d2l.PRETRAIN_ARTIFACTS['instability-t1'][0], variant='clip',
+        seeds=[0, 1]))
+    res = d2l._pretrain_result('eps-headroom', lambda: _eps_headroom(lr),
+                               config)
+    return d2l._show_label(_as_tuple(EpsHeadroom, res, _EPS_TABLES, dict(
+        eps=math.nan, matrix_median=math.nan)))
+
+d2l.DATA_HUB['lm-lowp-runs-v1'] = (
+    d2l.LM_DATA_URL + 'lm-lowp-runs-v1.json.gz',
+    '4954512fee110cd470d3888a497aa68732336892')
+d2l.DATA_HUB['lm-fp8-gemm-sweep-v1'] = (
+    d2l.LM_DATA_URL + 'lm-fp8-gemm-sweep-v1.json.gz',
+    '2e30da36f8761317419d1608dc15e1a1b6ba8c5f')
+
+d2l.PRETRAIN_ARTIFACTS['gemm-sweep'] = (
+    'lm-fp8-gemm-sweep-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['lowp-runs'] = (
+    'lm-lowp-runs-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['lowp-blackwell'] = (  # campaign 21.3-lowp-blackwell
+    'lm-lowp-blackwell-v1', 'json-table')      # (tools/lm_campaigns.yaml)
+
+d2l.PRETRAIN_JOBS['gemm-sweep'] = ('fp8_gemm_sweep', lambda: dict(
+    m=16384, ns=(512, 768, 1024, 1536, 2048, 3072, 4096),
+    shapes=[(16384, 768, 768), (16384, 768, 256), (16384, 768, 2048),
+            (16384, 2048, 768)]))
+d2l.PRETRAIN_JOBS['lowp-runs'] = ('lowp_arms', lambda: dict(
+    cfg=d2l.r2_config('fp8'),
+    arms={'bf16': ('bf16', (0, 1, 2, 3)),
+          'tensorwise': ('torchao-tensorwise', (0, 1)),
+          'rowwise': ('torchao-rowwise', (0,)),
+          'delayed': ('fp8-delayed', (0,)),
+          'nvfp4-mlp': ('nvfp4-mlp', (0,))}))
+
+d2l.PRETRAIN_JOBS['lowp-blackwell'] = ('lowp_blackwell', lambda: dict(
+    cfg=d2l.r2_config('fp8', steps=400, decay=60, val_every=100),
+    arms={'bf16': ('bf16', (0, 1, 2, 3)),
+          'nvfp4-sim': ('nvfp4-mlp-sim', (0,)),
+          'nvfp4-native': ('nvfp4-mlp-native', (0,))}))
+
+_FP8_MANTISSA = {'e4m3': 3, 'e5m2': 2}
+
+def _fp8_tiles(x, granularity):
+    """x as rows of its scaling tiles (one scale per row) and the function
+    that puts a tile-shaped tensor back into x's shape; a (rows, 1) tensor
+    of scales comes back in a shape that broadcasts against x.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    shape = x.shape
+    if granularity == 'tensor':
+        return x.reshape(1, -1), lambda t: (t.reshape(()) if t.shape[-1] == 1
+                                            else t.reshape(shape))
+    if granularity == 'row':
+        return x.reshape(-1, shape[-1]), lambda t: t.reshape(
+            *shape[:-1], t.shape[-1])
+    if granularity not in ('block1x128', 'block128x128'):
+        raise ValueError(f'unknown granularity {granularity!r}')
+    X = x.reshape(-1, shape[-1])
+    M, K = X.shape
+    b = 128 if granularity == 'block128x128' else 1
+    if K % 128 or M % b:
+        raise ValueError(f'{granularity} needs shapes divisible by the tile;'
+                         f' got {M} x {K}')
+    tiles = X.reshape(M // b, b, K // 128, 128).transpose(1, 2).reshape(
+        -1, b * 128)
+
+    def untile(t):
+        t = t.expand(-1, b * 128) if t.shape[-1] == 1 else t
+        return t.reshape(M // b, K // 128, b, 128).transpose(1, 2).reshape(
+            shape)
+    return tiles, untile
+
+def _fp8_granularity(granularity, role):
+    """Fp8Linear's granularity per operand: 'block' means 1 x 128 tiles for
+    activations and gradients and 128 x 128 blocks for weights (the
+    DeepSeek-V3 recipe).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if granularity == 'block':
+        return 'block128x128' if role == 'w' else 'block1x128'
+    return granularity
+
+def _fp8_fractions(x, scale, fmt):
+    """Saturated (|x / scale| above the format's max) and underflowing
+    (non-zero, below half the smallest subnormal) shares of x.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    dtype = {'e4m3': torch.float8_e4m3fn, 'e5m2': torch.float8_e5m2}[fmt]
+    info = torch.finfo(dtype)
+    sub = info.tiny * 2.0 ** -_FP8_MANTISSA[fmt]  # smallest subnormal
+    z, nonzero = (x.float() / scale).abs(), x != 0
+    clipped = z > info.max * (1 + 2 ** -20)  # not the amax's own rounding
+    return (clipped.float().mean(),
+            ((z < sub / 2) & nonzero).sum() / nonzero.sum().clamp(min=1))
+
+def _fp8_record(x, q, scale, fmt, granularity, role):
+    """One operand cast as Fp8Linear.stats() reads it: saturation,
+    underflow and relative error under the scale used, and saturation and
+    underflow under a current scale of the same tensor (the replay delayed
+    scaling is read against). Device tensors, no host synchronization.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    x = x.detach()
+    sat, under = _fp8_fractions(x, scale, fmt)
+    err = torch.linalg.vector_norm(q.float() * scale - x.float()) / (
+        torch.linalg.vector_norm(x.float()).clamp(min=1e-30))
+    _, current = d2l.fp8_quant(x, fmt, granularity)
+    sat_c, under_c = _fp8_fractions(x, current, fmt)
+    return role, torch.stack([sat, under, err, sat_c, under_c])
+
+_FP8_STAT_COLUMNS = ('saturation', 'underflow', 'error',
+                     'saturation_current', 'underflow_current')
+
+def _fp8_stats_table(records):
+    """The mean over records of each statistic per operand role (a
+    DataFrame indexed by role: x, w, dy).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    rows = {}
+    for role, v in records:
+        rows.setdefault(role, []).append(v)
+    roles = [r for r in ('x', 'w', 'dy') if r in rows]
+    if not roles:
+        return pd.DataFrame(columns=_FP8_STAT_COLUMNS)
+    means = torch.stack([torch.stack(rows[r]).mean(0) for r in roles])
+    return pd.DataFrame(means.cpu().numpy(), index=roles,
+                        columns=_FP8_STAT_COLUMNS)
+
+def has_fp8_cores(device):
+    """Whether device has fp8 tensor cores (CUDA, compute capability 8.9:
+    Ada, or newer).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    device = torch.device(device)
+    return device.type == 'cuda' and (
+        torch.cuda.get_device_capability(device) >= (8, 9))
+
+def device_name(device):
+    """A short name of device: 'RTX 4090', 'A100-SXM4-80GB', or 'CPU'.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    device = torch.device(device)
+    if device.type != 'cuda':
+        return device.type.upper()
+    name = torch.cuda.get_device_name(device)
+    return re.sub(r'^NVIDIA (GeForce )?', '', name)
+
+def _out_dtype(X):
+    """The dtype nn.Linear would return for X: bf16 under autocast.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if torch.is_autocast_enabled(X.device.type):
+        return torch.get_autocast_dtype(X.device.type)
+    return X.dtype
+
+def _f32_mm(A, B, out_dtype):
+    """A @ B in fp32 (autocast off), returned as out_dtype.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    with torch.autocast(A.device.type, enabled=False):
+        return (A.float() @ B.float()).to(out_dtype)
+
+def _fp8_mm(a, b, native, out_dtype, ta=False, tb=False):
+    """op(A) @ op(B) for fp8 operands a = (q, scale) and b (op transposes
+    when ta, tb): simulated, or native with tensor scales.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if not native:
+        A, B = a[0].float() * a[1], b[0].float() * b[1]
+        return _f32_mm(A.t() if ta else A, B.t() if tb else B, out_dtype)
+    if a[1].numel() != 1 or b[1].numel() != 1:
+        raise ValueError('native fp8 GEMMs take tensor scales only')
+    A = (a[0].t() if ta else a[0]).contiguous()  # row-major
+    B = b[0].t() if tb else b[0]
+    if B.stride(0) != 1:
+        B = B.t().contiguous().t()  # column-major
+    out = torch.bfloat16 if out_dtype == torch.float32 else out_dtype
+    return torch._scaled_mm(A, B, scale_a=a[1].reshape(()).float(),
+                            scale_b=b[1].reshape(()).float(),
+                            out_dtype=out).to(out_dtype)
+
+def _hadamard(n, generator=None):
+    """The n x n Hadamard matrix (Sylvester's construction, n a power of
+    two) scaled to be orthogonal; with a generator, its columns flip sign
+    at random (the random Hadamard transform).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    H = torch.ones(1, 1)
+    while H.shape[0] < n:
+        H = torch.cat([torch.cat([H, H], 1), torch.cat([H, -H], 1)])
+    if H.shape[0] != n:
+        raise ValueError(f'n = {n} is not a power of two')
+    H = H / math.sqrt(n)
+    if generator is not None:
+        H = H * (torch.randint(0, 2, (n,), generator=generator) * 2 - 1)
+    return H
+
+def _rotate_rows(X, H):
+    """H applied to each group of len(H) consecutive rows of X (in fp32):
+    the rotation over tokens of Fp4Linear's weight gradient.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    n = H.shape[0]
+    if X.shape[0] % n:
+        raise ValueError(f'{X.shape[0]} rows do not split into groups of {n}')
+    Xg = X.float().reshape(-1, n, X.shape[-1])
+    return torch.einsum('ij,gjc->gic', H.to(X.device), Xg).reshape(X.shape)
+
+def _fp4_weight(W, block, block2d, dim=-1, scale='e4m3'):
+    """W fake-quantized to FP4 (NVFP4 by default): in block x block tiles
+    (one scale each, so the forward and the input-gradient GEMM read the
+    same quantized W) or in 1 x block blocks along dim.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if not block2d:
+        return d2l.fake_quant_fp4(W, block, scale, dim=dim)
+    N, K = W.shape
+    if N % block or K % block:
+        raise ValueError(f'{N} x {K} does not split into {block}-blocks')
+    tiles = W.reshape(N // block, block, K // block, block).transpose(1, 2)
+    q = d2l.fake_quant_fp4(tiles.reshape(-1, block * block), block * block,
+                           scale)
+    return q.reshape(N // block, K // block, block, block).transpose(
+        1, 2).reshape(N, K)
+
+_FP4_CAPABILITIES = ((10, 0), (10, 3), (12, 0), (12, 1))  # B200/B300, RTX 50
+
+_FP4_HW = {'e4m3': ('NVFP4', 16, torch.float8_e4m3fn, 'E4M3'),
+           'pow2': ('MXFP4', 32, getattr(torch, 'float8_e8m0fnu', None),
+                    'E8M0')}  # scale kind: format, block, scale dtype
+
+_FP4_PROBES = {}  # (device type, index, scale kind): None or why not
+
+def _fp4_api():
+    """None if the installed torch has what the native FP4 path calls (the
+    float4_e2m1fn_x2 and float8_e8m0fnu dtypes, torch._scaled_mm and
+    torch.nn.functional.scaled_mm, all in torch 2.11.0), else why not.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    missing = [n for n in ('float4_e2m1fn_x2', 'float8_e8m0fnu',
+                           '_scaled_mm') if not hasattr(torch, n)]
+    missing += [f'F.{n}' for n in ('scaled_mm', 'ScalingType', 'SwizzleType')
+                if not hasattr(F, n)]
+    if missing:
+        return f'torch {torch.__version__} lacks {", ".join(missing)}'
+    return None
+
+def _fp4_to_blocked(s):
+    """A (rows, cols) uint8 matrix of block scales in cuBLAS's layout for
+    1 x 16 and 1 x 32 block scaling, flattened: rows padded to a multiple
+    of 128 and columns to a multiple of 4 (with zeros), tiles of 128 x 4
+    in row-major tile order, scale (r, c) of a tile at offset
+    (r % 32) * 16 + (r // 32) * 4 + c (the cuBLAS documentation, '1D block
+    scaling factors layout').
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    R, C = s.shape
+    nr, nc = -(-R // 128), -(-C // 4)
+    p = s.new_zeros(nr * 128, nc * 4)
+    p[:R, :C] = s
+    tiles = p.reshape(nr, 128, nc, 4).permute(0, 2, 1, 3)
+    return tiles.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1)
+
+def _fp4_from_blocked(flat, rows, cols):
+    """The (rows, cols) scale matrix that _fp4_to_blocked laid out.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    nr, nc = -(-rows // 128), -(-cols // 4)
+    t = flat.reshape(nr * nc, 32, 4, 4).transpose(1, 2)
+    t = t.reshape(nr, nc, 128, 4).permute(0, 2, 1, 3)
+    return t.reshape(nr * 128, nc * 4)[:rows, :cols]
+
+def _fp4_block_scales(x, block, scale, tiles=False):
+    """The scales fake_quant_fp4(x, block, scale) gives the rows of x
+    (blocks along the last dimension), or with tiles the scales of
+    _fp4_weight's block x block tiles repeated over each tile's rows: the
+    scale codes (rows, K // block) as uint8, their values in fp32 (tensor
+    scale applied, as the simulator multiplies), and the tensor scale.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    R, K = x.shape
+    xf = x.detach().float()
+    if tiles:
+        if R % block or K % block:
+            raise ValueError(f'{R} x {K} does not split into {block}-tiles')
+        amax = xf.reshape(R // block, block, K // block, block).abs().amax(
+            (1, 3)).repeat_interleave(block, 0)
+    else:
+        amax = xf.reshape(R, K // block, block).abs().amax(-1)
+    if scale == 'e4m3':  # NVFP4: amax / 6 in E4M3 under one fp32 scale
+        s = amax / 6
+        t = s.amax() / 448
+        t = torch.where(t > 0, t, 1.0)
+        s8 = (s / t).to(torch.float8_e4m3fn)
+        return s8.view(torch.uint8), s8.float() * t, t
+    e = torch.floor(torch.log2(amax)) - 2  # MXFP4: E8M0, 2^e
+    bits = (e + 127).clamp(0, 254)  # an all-zero block: any scale
+    return bits.to(torch.uint8), torch.exp2(e), torch.ones((), device=x.device)
+
+def _fp4_codes(q, s):
+    """The 4-bit E2M1 codes of q = value x s (s per element): bit 3 the
+    sign, bits 0-2 the index of |q / s| in E2M1 (0, 0.5, 1, 1.5, 2, 3, 4,
+    6 are codes 0 to 7); 0 where s is 0.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    grid = torch.tensor(d2l.E2M1, device=q.device)
+    z = torch.where(s > 0, q.float().abs() / s, 0.0)
+    i = torch.bucketize(z, (grid[1:] + grid[:-1]) / 2)  # nearest grid value
+    return (i | ((q < 0).long() << 3)).to(torch.uint8)
+
+def _fp4_operand(q, x, block, scale, tiles=False):
+    """The hardware form of q, the simulator's quantization of x (both
+    (R, K), blocks along K): the E2M1 codes packed two per byte (element
+    2j in the low half of byte j) as an (R, K / 2) float4_e2m1fn_x2 tensor,
+    the block scales (R, K / block) as E4M3 or E8M0 in _fp4_to_blocked's
+    layout, and the fp32 tensor scale (1 for MXFP4).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    bits, s, t = _fp4_block_scales(x, block, scale, tiles)
+    c = _fp4_codes(q, s.repeat_interleave(block, -1))
+    packed = (c[:, ::2] | (c[:, 1::2] << 4)).view(torch.float4_e2m1fn_x2)
+    return packed, _fp4_to_blocked(bits).view(_FP4_HW[scale][2]), t
+
+def _fp4_scaled_mm(a, b, scale_a, scale_b):
+    """The FP4 GEMM on the tensor cores, with fp32 output, through the entry
+    points torchao 0.17 uses with torch 2.11.0: a is an (M, K / 2)
+    float4_e2m1fn_x2 tensor (row-major), b (K / 2, N) (column-major: the
+    transpose of a row-major (N, K / 2) tensor), scale_a and scale_b the
+    (M, K / block) and (N, K / block) block scales flat in
+    _fp4_to_blocked's layout. NVFP4 (float8_e4m3fn scales, block 16):
+    torch._scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.float32).
+    MXFP4 (float8_e8m0fnu, block 32): torch.nn.functional.scaled_mm with
+    ScalingType.BlockWise1x32 and SwizzleType.SWIZZLE_32_4_4 (torch._scaled_mm
+    refuses it: 'Invalid scaling configuration'; torch 2.11 runs it on
+    B200/B300 only). The fp32 tensor scales are not passed: the caller
+    multiplies the product.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if scale_a.dtype == torch.float8_e4m3fn:
+        return torch._scaled_mm(a, b, scale_a, scale_b,
+                                out_dtype=torch.float32)
+    blockwise = F.ScalingType.BlockWise1x32
+    swizzle = F.SwizzleType.SWIZZLE_32_4_4
+    return F.scaled_mm(a, b, scale_a, blockwise, scale_b, blockwise,
+                       swizzle_a=swizzle, swizzle_b=swizzle,
+                       output_dtype=torch.float32)
+
+def _fp4_native_mm(a, b, block, scale):
+    """A @ B in fp32 on FP4 tensor cores for a = (Aq, A[, tiles]) with A
+    (M, K) and b = (Bq, B[, tiles]) with B (K, N): Aq, Bq the simulator's
+    quantization of A and B in blocks along K.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    fa = _fp4_operand(a[0], a[1], block, scale, *a[2:])
+    fb = _fp4_operand(b[0].T, b[1].T, block, scale, *b[2:])
+    with torch.autocast(a[0].device.type, enabled=False):
+        Y = _fp4_scaled_mm(fa[0], fb[0].T, fa[1], fb[1])
+    return Y * (fa[2] * fb[2])
+
+def _fp4_probe(device, scale):
+    """One (192 x 160) @ (160 x 96) GEMM through the native path against
+    the simulator's on device: None if they agree to 1e-4 (relative
+    Frobenius error; both accumulate the same operands in fp32, about 1e-7
+    apart), else why not, in one line. Neither 192 nor 96 rows are a
+    multiple of 128 and K / 16 = 10, K / 32 = 5 are no multiples of 4, so
+    the probe reads padded scale tiles (every size a multiple of 32).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    block = _FP4_HW[scale][1]
+    g = torch.Generator().manual_seed(0)
+    A = torch.randn(192, 160, generator=g).to(device)
+    B = torch.randn(160, 96, generator=g).to(device)
+    qa = d2l.fake_quant_fp4(A, block, scale)
+    qb = d2l.fake_quant_fp4(B, block, scale, dim=0)
+    try:
+        got = _fp4_native_mm((qa, A), (qb, B), block, scale)
+    except (RuntimeError, TypeError, ValueError, NotImplementedError) as e:
+        msg = (str(e).strip().splitlines() or [''])[0][:60]
+        return f'the probe GEMM failed: {type(e).__name__}: {msg}'
+    ref = _f32_mm(qa, qb, torch.float32)
+    err = float(torch.linalg.norm(got.float() - ref) / torch.linalg.norm(ref))
+    if not err < 1e-4:
+        return f'the probe GEMM is off the simulator by {err:.1e}'
+    return None
+
+def _fp4_why_not(device, scale='e4m3'):
+    """None if device runs FP4 GEMMs with scale kind scale natively, else
+    why not (the probe runs once per device and scale kind).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    device = torch.device(device)
+    if device.type != 'cuda':
+        return 'native needs a Blackwell GPU'
+    if torch.cuda.get_device_capability(device) not in _FP4_CAPABILITIES:
+        return 'native needs Blackwell: sm_100/103/120/121'
+    why = _fp4_api()
+    if why is not None:
+        return why
+    key = (device.type, device.index, scale)
+    if key not in _FP4_PROBES:
+        _FP4_PROBES[key] = _fp4_probe(device, scale)
+    return _FP4_PROBES[key]
+
+def has_fp4_cores(device, scale='e4m3'):
+    """Whether device multiplies FP4 operands natively: a Blackwell GPU
+    (compute capability 10.0, 10.3, 12.0 or 12.1) whose native GEMM, NVFP4
+    ('e4m3') or MXFP4 ('pow2'), passes a probe against the simulator.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    return _fp4_why_not(device, scale) is None
+
+def fp4_backend(device, scale='e4m3'):
+    """One line: which path Fp4Linear's GEMMs take on device, and why.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    device = torch.device(device)
+    where = device_name(device)
+    if device.type == 'cuda':
+        where += ' (sm_{}{})'.format(*torch.cuda.get_device_capability(
+            device))
+    why = _fp4_why_not(device, scale)
+    fmt, block, _, kind = _FP4_HW[scale]
+    how = (f'native ({fmt}: {kind} scales, blocks of {block})'
+           if why is None else f'simulated ({why})')
+    return f'FP4 GEMMs on {where}: {how}'
+
+def _fp4_native(lin, device):
+    """Whether Fp4Linear lin multiplies on FP4 tensor cores on device:
+    lin.native, or when it is None, whether the device has them for lin's
+    format (NVFP4: E4M3 scales, block 16; MXFP4: E8M0, block 32).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if lin.native is False:
+        return False
+    hw = _FP4_HW.get(lin.scale)
+    if hw is None or hw[1] != lin.block:
+        if lin.native:
+            raise ValueError(f'native FP4 takes NVFP4 (e4m3, block 16) or '
+                             f'MXFP4 (pow2, block 32), not {lin.scale!r} '
+                             f'with block {lin.block}')
+        return False
+    return bool(lin.native) or has_fp4_cores(device, lin.scale)
+
+def _fp4_mm(Aq, Bq, lin, out_dtype, raw, weight=True):
+    """Aq @ Bq for Fp4Linear lin, Aq and Bq the simulator's quantization
+    of raw = (A, B) in blocks along K (B is the layer's weight, in lin's
+    tiles, unless weight=False): in fp32 (simulated) or on FP4 tensor cores
+    (encoded from raw), returned as out_dtype. The simulator's operands are
+    rounded to the inputs' dtype (bf16 under autocast), the hardware's are
+    not: the two differ by at most that rounding.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if _fp4_native(lin, Aq.device):
+        b = (Bq, raw[1], weight and lin.weight_block2d)
+        return _fp4_native_mm((Aq, raw[0]), b, lin.block,
+                              lin.scale).to(out_dtype)
+    return _f32_mm(Aq, Bq, out_dtype)
+
+_FP4_CHECK_BOUNDS = {'fp32': 1e-5, 'bf16': 4e-3}  # bf16: one ulp, 2^-8
+
+def _fp4_gemm_check(shapes, device, seed=0):
+    """Native against simulated Fp4Linear on device, one batch per shape
+    (tokens, in, out) of random inputs, in fp32 and in bf16 under autocast,
+    the same stochastic-rounding draws on both paths: the relative
+    Frobenius error of the forward (Y), input-gradient (dX) and
+    weight-gradient (dW) GEMMs, with the bound each must stay under.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    device, rows = torch.device(device), []
+    precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision('highest')  # fp32 means IEEE fp32
+    try:
+        for M, n_in, n_out in shapes:
+            g = torch.Generator().manual_seed(seed)
+            X, dY = (torch.randn(M, n, generator=g).to(device)
+                     for n in (n_in, n_out))
+            W = torch.randn(n_out, n_in, generator=g) / math.sqrt(n_in)
+            for dtype, bound in _FP4_CHECK_BOUNDS.items():
+                bf16 = dtype == 'bf16'
+                out = {}
+                for native in (False, True):
+                    lin = d2l.Fp4Linear(n_in, n_out, native=native).to(device)
+                    with torch.no_grad():
+                        lin.weight.copy_(W)
+                    x = X.bfloat16() if bf16 else X.clone()  # a leaf
+                    x.requires_grad_()
+                    torch.manual_seed(seed)  # the same SR draws
+                    with torch.autocast(device.type, torch.bfloat16,
+                                        enabled=bf16):
+                        Y = lin(x)
+                    Y.backward(dY.to(Y.dtype))
+                    out[native] = (Y.detach(), x.grad, lin.weight.grad)
+                for gemm, a, b in zip(('Y', 'dX', 'dW'), *out.values()):
+                    err = torch.linalg.norm(b.float() - a.float()) / \
+                        torch.linalg.norm(a.float())
+                    rows.append((f'{M}x{n_in}x{n_out}', dtype, gemm,
+                                 float(err), bound))
+    finally:
+        torch.set_float32_matmul_precision(precision)
+    return pd.DataFrame(rows, columns=['shape', 'dtype', 'GEMM', 'rel err',
+                                       'bound'])
+
+class _Captured(Exception):
+    pass
+
+def mlp_input(model, block, n_seqs=4, T=1024):
+    """The input of block `block`'s MLP (after its RMSNorm) on the first
+    n_seqs validation windows of T tokens, as an fp32 (n_seqs * T, d)
+    matrix; the forward pass stops there.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    with d2l._quiet():
+        shards = d2l.fwedu_shards('val')
+    X = torch.from_numpy(np.stack([shards.read(i * T, T)
+                                   for i in range(n_seqs)]).astype(np.int64))
+    dev = next(model.parameters()).device
+    ctx = d2l.PackCtx(*(t.to(dev) for t in d2l.doc_ids_from_eos(
+        X.int(), shards.eos_id)))
+    seen = {}
+
+    def grab(module, args):
+        seen['x'] = args[0].detach()
+        raise _Captured
+    hook = model.blks[block].ffn.register_forward_pre_hook(grab)
+    try:
+        with torch.inference_mode():
+            model(X.to(dev), ctx, logits_to_keep=1)
+    except _Captured:
+        pass
+    finally:
+        hook.remove()
+    return seen['x'].float().flatten(0, -2).cpu()
+
+def _fp8_copy_op():
+    """torch.ops.d2l.fp8_copy, registered on first use: x.contiguous() as
+    an operator Inductor cannot fuse.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if not hasattr(torch.ops.d2l, 'fp8_copy'):
+        @torch.library.custom_op('d2l::fp8_copy', mutates_args=())
+        def fp8_copy(x: torch.Tensor) -> torch.Tensor:
+            return x.contiguous()
+
+        @fp8_copy.register_fake
+        def _(x):
+            return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    return torch.ops.d2l.fp8_copy.default
+
+def _fp8_clone_pass():
+    """An Inductor post-grad pass: every aten.clone of an fp8 tensor becomes
+    torch.ops.d2l.fp8_copy (no two-layout fp8 stores in one kernel).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    from torch._inductor.custom_graph_pass import CustomGraphPass
+    op, fp8 = _fp8_copy_op(), (torch.float8_e4m3fn, torch.float8_e5m2)
+
+    class Fp8ClonePass(CustomGraphPass):
+        def __call__(self, graph):
+            for node in list(graph.nodes):
+                v = node.meta.get('val')
+                if (node.op == 'call_function'
+                        and str(node.target) == 'aten.clone.default'
+                        and isinstance(v, torch.Tensor) and v.dtype in fp8):
+                    with graph.inserting_before(node):
+                        new = graph.call_function(op, (node.args[0],))
+                    new.meta = dict(node.meta)
+                    node.replace_all_uses_with(new)
+                    graph.erase_node(node)
+
+        def uuid(self):
+            return 'd2l-fp8-clone-pass-v1'
+    return Fp8ClonePass()
+
+def _lowp_compile_settings():
+    """The Inductor settings of the arms and the sweep (the fp8 copy pass).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    import torch._inductor.config as inductor_config
+    return inductor_config.patch(
+        {'post_grad_custom_post_pass': _fp8_clone_pass()})
+
+def _fp8_compile_check(recipes=('tensorwise',), tol=0.1):
+    """Gradients of a compiled torchao MLP (1,024 -> 4,096 -> 1,024 on 8,192
+    tokens) against the eager ones, per float8 recipe: raises unless every
+    gradient is finite and within tol (relative Frobenius error); returns
+    {recipe: errors}.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    from torchao.float8 import (Float8LinearConfig,
+                                convert_to_float8_training)
+    dev = torch.device('cuda')
+    torch.manual_seed(0)
+    X = torch.randn(8192, 1024, device=dev)
+
+    def grads(recipe, compiled):
+        torch.manual_seed(0)
+        mlp = nn.Sequential(nn.Linear(1024, 4096, bias=False), nn.GELU(),
+                            nn.Linear(4096, 1024, bias=False)).to(dev)
+        convert_to_float8_training(
+            mlp, config=Float8LinearConfig.from_recipe_name(recipe))
+        net = torch.compile(mlp) if compiled else mlp
+        with torch.autocast('cuda', torch.bfloat16):
+            net(X).float().pow(2).mean().backward()
+        return [p.grad.float() for p in mlp.parameters()]
+    out = {}
+    for recipe in recipes:
+        torch._dynamo.reset()
+        with _lowp_compile_settings(), d2l._quiet():
+            got = grads(recipe, True)
+        ref = grads(recipe, False)
+        torch._dynamo.reset()
+        out[recipe] = _check_close(got, ref, tol, f'compiled {recipe}')
+    return out
+
+def _check_close(got, ref, tol, what):
+    """Relative Frobenius errors of got against ref; raises unless each is
+    finite and below tol.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    errs = [float(torch.linalg.norm(g.float() - r.float()) /
+                  torch.linalg.norm(r.float())) for g, r in zip(got, ref)]
+    if not all(math.isfinite(e) and e < tol for e in errs):
+        raise RuntimeError(f'{what} differs from eager: {errs}')
+    return errs
+
+GemmSweep = collections.namedtuple('GemmSweep', 'table shapes label')
+
+_SWEEP_COLUMNS = ('bf16', 'fp8 with casts', 'fp8 GEMM only')
+
+def _train_gemms_fp8(X, W, dY):
+    """One linear layer's three products in fp8, casts included.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    x, w = d2l.fp8_quant(X), d2l.fp8_quant(W)
+    dy = d2l.fp8_quant(dY, 'e5m2')
+    return (_fp8_mm(x, w, True, torch.bfloat16, tb=True),
+            _fp8_mm(dy, w, True, torch.bfloat16),
+            _fp8_mm(dy, x, True, torch.bfloat16, ta=True))
+
+def _train_gemms_check(compiled, m=4096, n=1024, tol=1e-2):
+    """The compiled _train_gemms_fp8 against the eager one on an m x n x n
+    layer: raises unless all three products agree within tol.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    dev = torch.device('cuda')
+    g = torch.Generator(dev).manual_seed(0)
+    X, W, dY = (torch.randn(r, n, device=dev, generator=g,
+                            dtype=torch.bfloat16) for r in (m, n, m))
+    return _check_close(compiled(X, W, dY), _train_gemms_fp8(X, W, dY), tol,
+                        'compiled _train_gemms_fp8')
+
+def _gemm_times(m, k, n, repeats, compiled):
+    """Seconds per training step of one m x k -> n linear layer: bf16, fp8
+    with casts, fp8 GEMMs only (medians over repeats).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    dev = torch.device('cuda')
+    X = torch.randn(m, k, device=dev, dtype=torch.bfloat16)
+    W = torch.randn(n, k, device=dev, dtype=torch.bfloat16) / math.sqrt(k)
+    dY = torch.randn(m, n, device=dev, dtype=torch.bfloat16)
+    x, w = d2l.fp8_quant(X), d2l.fp8_quant(W)
+    dy = d2l.fp8_quant(dY, 'e5m2')
+    # the layouts torch._scaled_mm reads, made once for the GEMM-only time
+    xr, xc = x[0].contiguous(), x[0].t().contiguous().t()
+    wt, wc = w[0].t(), w[0].t().contiguous().t()
+    dyr, dyt = dy[0].contiguous(), dy[0].t().contiguous()
+    mm, bf = torch._scaled_mm, torch.bfloat16
+
+    def gemm_only():
+        mm(xr, wt, x[1], w[1], out_dtype=bf)
+        mm(dyr, wc, dy[1], w[1], out_dtype=bf)
+        mm(dyt, xc, dy[1], x[1], out_dtype=bf)
+    fns = (lambda: (X @ W.t(), dY @ W, dY.t() @ X),
+           lambda: compiled(X, W, dY), gemm_only)
+    times = [[d2l.Benchmark(f, warmup=10, repeats=50).time for f in fns]
+             for _ in range(repeats)]
+    return np.median(np.array(times), axis=0)
+
+def fp8_gemm_sweep(m, ns, shapes, repeats=3):
+    """TFLOP/s of one linear layer's training step (Y = X W^T, dX = dY W,
+    dW = dY^T X) in bf16, fp8 with casts and fp8 GEMMs only, at m x n x n
+    for each n in ns (table), and milliseconds at each (m, k, n) of shapes
+    (shapes). Needs fp8 tensor cores (Ada or newer): measured only in a
+    regeneration, on a whole card in a process of its own; else the
+    committed result.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    config = dict(m=m, ns=list(ns), shapes=[list(s) for s in shapes],
+                  repeats=repeats)
+
+    def compute():
+        if not has_fp8_cores('cuda' if torch.cuda.is_available() else 'cpu'):
+            raise RuntimeError('the GEMM sweep needs an Ada or newer GPU')
+        tflop = lambda m, k, n: 3 * 2 * m * k * n / 1e12
+        with _lowp_compile_settings(), d2l._quiet():
+            compiled = torch.compile(_train_gemms_fp8)
+            _train_gemms_check(compiled)
+            rows = [[n, *(tflop(m, n, n) / _gemm_times(m, n, n, repeats,
+                                                         compiled))]
+                    for n in ns]
+            srows = [[*s, *(1e3 * _gemm_times(*s, repeats, compiled))]
+                     for s in shapes]
+        gpu = torch.cuda.get_device_name()
+        return GemmSweep(
+            pd.DataFrame(rows, columns=['n', *_SWEEP_COLUMNS]),
+            pd.DataFrame(srows, columns=['m', 'k', 'n', *_SWEEP_COLUMNS]),
+            label='' if gpu == 'NVIDIA GeForce RTX 4090' else gpu)
+    result = d2l._pretrain_result('gemm-sweep', compute, config)
+    return d2l._show_label(d2l._as_tuple(GemmSweep, result, {
+        'table': ['n', *_SWEEP_COLUMNS],
+        'shapes': ['m', 'k', 'n', *_SWEEP_COLUMNS]}))
+
+def plot_gemm_sweep(sweep, peaks=(165, 330)):
+    """TFLOP/s against n of the sweep's three series, with the datasheet
+    peaks (bf16, fp8) as dotted lines.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    t = sweep.table
+    n = t['n'].tolist()
+    d2l.plot(n, [t[c].tolist() for c in _SWEEP_COLUMNS] +
+             [[p] * len(n) for p in peaks], 'n (16,384 x n x n, training)',
+             'TFLOP/s', xscale='log', fmts=('-o', '-s', '-^', 'k:', 'k:'),
+             ylim=(0, 1.1 * max(peaks)), figsize=(4.5, 3.3))
+    ax = d2l.plt.gca()
+    ax.legend([*_SWEEP_COLUMNS, 'datasheet peaks'], loc='lower center',
+              bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False)
+    d2l.set_log_ticks(ax.xaxis)
+
+LowpRuns = collections.namedtuple('LowpRuns',
+                                  'table losses stats profile label')
+
+_LOWP_COLUMNS = {
+    'table': ['arm', 'n', 'native', 'val loss', 'tok/s', 'IQR', '÷bf16',
+              'GiB'],
+    'losses': ['arm', 'seed', 'step', 'tokens', 'loss', 'val_loss'],
+    'stats': ['step', 'role', *_FP8_STAT_COLUMNS],
+    'profile': ['arm', 'kernels', 'ms', 'share']}
+
+_PROFILE_COLUMNS = ('kernels', 'ms', 'share')
+
+_BLOCK_LINEARS = ('attention.W_q', 'attention.W_k', 'attention.W_v',
+                  'attention.W_o', 'ffn.W_g', 'ffn.W_1', 'ffn.W_2')
+
+def _swap_linears(model, make, names=_BLOCK_LINEARS):
+    """Replace the named nn.Linear of every block by make(in, out), keeping
+    its weights; the new modules run eagerly inside a compiled model.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    for blk in model.blks:
+        for name in names:
+            parent, attr = name.split('.')
+            old = getattr(getattr(blk, parent), attr)
+            new = make(old.in_features, old.out_features).to(
+                old.weight.device, old.weight.dtype)
+            new.weight.data.copy_(old.weight.data)
+            new.forward = torch.compiler.disable(new.forward)
+            setattr(getattr(blk, parent), attr, new)
+
+def _rowwise_ok(dev):
+    """Whether torch._scaled_mm runs one rowwise-scaled product on dev.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    try:
+        a = torch.ones(32, 32, device=dev).to(torch.float8_e4m3fn)
+        torch._scaled_mm(a, a.t(), torch.ones(32, 1, device=dev),
+                         torch.ones(1, 32, device=dev),
+                         out_dtype=torch.bfloat16)
+        return True
+    except RuntimeError:
+        return False
+
+def _torchao_float8(model, recipe):
+    """torchao's float8 training (recipe 'tensorwise' or 'rowwise') on the
+    block linears whose dimensions are multiples of 16; False (and nothing
+    converted) when this card cannot run the recipe natively.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    try:
+        from torchao.float8 import (Float8LinearConfig,
+                                    convert_to_float8_training)
+    except ImportError:
+        return False
+    dev = next(model.parameters()).device
+    if not has_fp8_cores(dev):
+        return False
+    if recipe == 'rowwise' and not _rowwise_ok(dev):
+        return False
+    keep = lambda mod, fqn: ('blks.' in fqn and mod.in_features % 16 == 0
+                             and mod.out_features % 16 == 0)
+    with d2l._quiet():
+        convert_to_float8_training(
+            model, config=Float8LinearConfig.from_recipe_name(recipe),
+            module_filter_fn=keep)
+    return True
+
+def _lowp_convert(model, recipe):
+    """Convert model for a recipe; returns 'yes' (native fp8, compiled),
+    'eager' (native fp8 or FP4 GEMMs outside the compiled graph),
+    'simulated', or '—' (bf16). 'nvfp4-mlp' takes the FP4 tensor cores
+    where the card has them (has_fp4_cores), 'nvfp4-mlp-sim' never,
+    'nvfp4-mlp-native' always (an error elsewhere).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    dev = next(model.parameters()).device
+    if recipe == 'bf16':
+        return '—'
+    if recipe in ('torchao-tensorwise', 'torchao-rowwise'):
+        gran = recipe.split('-')[1]
+        if _torchao_float8(model, gran):
+            return 'yes'
+        if gran == 'tensorwise':
+            raise RuntimeError('torchao tensorwise needs an Ada or newer GPU')
+        _swap_linears(model, lambda i, o: d2l.Fp8Linear(
+            i, o, granularity='row'))
+        return 'simulated'
+    if recipe == 'fp8-delayed':  # native GEMMs if the card has them, run
+        native = has_fp8_cores(dev)  # eagerly: its speed is not claimed
+        _swap_linears(model, lambda i, o: d2l.Fp8Linear(
+            i, o, scale_mode='delayed', native=native))
+        return 'eager' if native else 'simulated'
+    if recipe.startswith('nvfp4-mlp'):  # the FP4 GEMMs run eagerly
+        native = {'nvfp4-mlp': None, 'nvfp4-mlp-sim': False,
+                  'nvfp4-mlp-native': True}.get(recipe, 'unknown')
+        if native == 'unknown':
+            raise ValueError(f'unknown recipe {recipe!r}')
+        if native is None:
+            native = d2l.has_fp4_cores(dev)
+        elif native and not d2l.has_fp4_cores(dev):
+            raise RuntimeError(f'{recipe}: {d2l.fp4_backend(dev)}')
+        _swap_linears(model, lambda i, o: d2l.Fp4Linear(i, o, native=native),
+                      ('ffn.W_g', 'ffn.W_1', 'ffn.W_2'))
+        return 'eager' if native else 'simulated'
+    raise ValueError(f'unknown recipe {recipe!r}')
+
+def _stats_hook(model, rows, every=10):
+    """A pretrain hook: Fp8Linear operand statistics on every `every`-th
+    step (the mean over the layers per operand role).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    mods = [m for m in model.modules() if isinstance(m, d2l.Fp8Linear)]
+
+    def hook(step, net, opt, batch, row):
+        if mods and mods[0].track:
+            table = _fp8_stats_table([r for m in mods for r in m.records])
+            for role, v in table.iterrows():
+                rows.append(dict(step=row['step'], role=role, **v))
+        for m in mods:
+            m.records.clear()
+            m.track = (step + 2) % every == 0  # the next step is tracked
+    return hook
+
+def _profile_hook(cfg, out, start=200, stop=210):
+    """A pretrain hook that profiles the steps after `start` up to `stop`
+    (1-based) and writes out['table'] (_profile_table).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    from torch.profiler import ProfilerActivity, profile
+    state = {}
+
+    def hook(step, net, opt, batch, row):
+        if row['step'] == start:
+            torch.cuda.synchronize()
+            state['prof'] = profile(activities=[ProfilerActivity.CPU,
+                                                ProfilerActivity.CUDA],
+                                    record_shapes=True)
+            state['prof'].__enter__()
+            state['t0'] = time.perf_counter()
+        elif row['step'] == stop and 'prof' in state:
+            torch.cuda.synchronize()
+            wall = (time.perf_counter() - state['t0']) / (stop - start)
+            state['prof'].__exit__(None, None, None)
+            out['table'] = _profile_table(state.pop('prof'), cfg, wall,
+                                          stop - start)
+    return hook
+
+def _profile_table(prof, cfg, wall, steps):
+    """Milliseconds per step and share of the step: the GEMMs of the block
+    linears, the head's GEMMs (a dimension equal to the vocabulary), the
+    fp8 copies of the compiler workaround (torch.ops.d2l.fp8_copy), the
+    other kernels, and the rest of the wall-clock step (host, launches).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    parts = {'block GEMMs': 0.0, 'head GEMMs': 0.0, 'fp8 copies': 0.0}
+    total = 0.0  # the kernels' time: device events, not annotations
+    for e in prof.key_averages(group_by_input_shape=True):
+        t = e.self_device_time_total / 1e3 / steps  # ms per step
+        if e.device_type == torch.autograd.DeviceType.CUDA:
+            if not (getattr(e, 'is_user_annotation', False)
+                    or e.key.startswith('## ')):
+                total += t
+        elif e.key in ('aten::mm', 'aten::addmm', 'aten::bmm',
+                       'aten::_scaled_mm'):  # the kernels it launched
+            shapes = [s for s in e.input_shapes if s]
+            head = any(cfg.arch.vocab in s for s in shapes)
+            parts['head GEMMs' if head else 'block GEMMs'] += t
+        elif e.key == 'd2l::fp8_copy':  # its kernels run in child ops
+            parts['fp8 copies'] += e.device_time_total / 1e3 / steps
+    ms = 1e3 * wall
+    rows = [*parts.items(), ('other kernels', total - sum(parts.values())),
+            ('host and launches', max(ms - total, 0.0))]
+    return pd.DataFrame([(k, v, v / ms) for k, v in rows],
+                        columns=_PROFILE_COLUMNS)
+
+def _lowp_run(cfg, recipe, seed, profile=False, stats=False):
+    """One run of lowp_arms on the GPU: the log, the peak memory, whether
+    it ran natively, and the statistics or profile it was asked for. The
+    validation runs under torch.no_grad, not inference mode: torchao's
+    float8 layers refuse inference tensors (torchao 0.17).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    dev = torch.device('cuda')
+    c = dataclasses.replace(cfg, seed=seed, data_seed=seed, probe_every=0,
+                            stats_every=0)  # nothing here reads the probes
+    torch._dynamo.reset()
+    torch.manual_seed(seed)
+    model = d2l.PackedGPT.from_arch(c.arch).to(dev)
+    native = _lowp_convert(model, recipe)
+    stream = d2l.PackedStream(d2l._train_shards(c), c.arch.T,
+                              c.global_batch, seed=c.data_seed)
+    rows, prof, hooks = [], {}, []
+    if stats:
+        hooks.append(_stats_hook(model, rows))
+    if profile:
+        hooks.append(_profile_hook(c, prof))
+    torch.cuda.reset_peak_memory_stats(dev)
+    with _lowp_compile_settings(), d2l._quiet():
+        log = d2l.pretrain(model, stream, c, hooks=hooks,
+                           val_fn=d2l._val_fn(c, inference=False))
+    if not np.isfinite(log['loss']).all():
+        raise RuntimeError(f'{recipe} seed {seed}: non-finite loss')
+    return dict(log=log, native=native, stats=pd.DataFrame(rows),
+                gib=torch.cuda.max_memory_allocated(dev) / 2 ** 30,
+                profile=prof.get('table'))
+
+def _lowp_backend(recipe, dev):
+    """The native column _lowp_convert gives recipe on dev where it depends
+    on the card's fp8 or FP4 tensor cores; None for the other recipes.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if recipe == 'nvfp4-mlp':
+        return 'eager' if d2l.has_fp4_cores(dev) else 'simulated'
+    if recipe == 'fp8-delayed':
+        return 'eager' if has_fp8_cores(dev) else 'simulated'
+    return {'nvfp4-mlp-sim': 'simulated',
+            'nvfp4-mlp-native': 'eager'}.get(recipe)
+
+def _lowp_run_cached(cfg, name, recipe, seed, profile, stats,
+                     job='lowp-runs'):
+    """_lowp_run, or the file an earlier attempt of the same run wrote (in
+    the job's folder), which must have run on the path this card takes (a
+    resumed regeneration never mixes simulated and native seeds).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    folder = os.path.join(d2l._job_root(),
+                          'lowp' if job == 'lowp-runs' else job)
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f'{name}-s{seed}.json.gz')
+    config = dict(cfg=d2l._cfg_json(cfg), recipe=recipe, seed=seed,
+                  profile=profile, stats=stats)
+    if os.path.exists(path):
+        r = d2l._read_result(path, 'json-table')
+        d2l._check_config(r, config, path)
+        want = _lowp_backend(recipe, torch.device('cuda'))
+        if want is not None and r.native != want:
+            raise RuntimeError(f'{path} ran {recipe} {r.native}, this card '
+                               f'runs it {want}: resume on a card of the '
+                               f'kind that wrote it, or delete the file')
+        return r._asdict()
+    r = _lowp_run(cfg, recipe, seed, profile, stats)
+    parts = dict(log=r['log'], stats=r['stats'], profile=(
+        r['profile'] if r['profile'] is not None else pd.DataFrame(
+            columns=_PROFILE_COLUMNS)),
+                 native=r['native'], gib=r['gib'])
+    d2l._write_result(path, 'json-table', parts,
+                      dict(config=d2l._jsonable(config), label=''))
+    return parts
+
+def _lowp_merge(runs, arms):
+    """LowpRuns from {(arm, seed): run}; the first arm is the baseline.
+    Speeds are left out (NaN) for arms whose fp8 GEMMs do not run natively
+    inside the compiled step (native 'eager' or 'simulated').
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    losses, table, stats, profiles = [], [], None, []
+    for name, (recipe, seeds) in arms.items():
+        vals, rates, iqrs, gib = [], [], [], 0.0
+        for seed in seeds:
+            r = runs[(name, seed)]
+            log = r['log']
+            window = log.loc[log['step'].between(200, 400), 'tok_s']
+            rates.append(window.median())
+            iqrs.append(window.quantile(0.75) - window.quantile(0.25))
+            gib = max(gib, r['gib'])
+            part = log.reindex(columns=['step', 'tokens', 'loss',
+                                        'val_loss'])
+            part.insert(0, 'seed', seed)
+            part.insert(0, 'arm', name)
+            losses.append(part)
+            vals.append(log['val_loss'].dropna().iloc[-1])
+            if len(r['stats']):
+                stats = r['stats']
+            if len(r['profile']):
+                profiles.append(r['profile'].assign(arm=name))
+        table.append([name, len(seeds), r['native'], float(np.mean(vals)),
+                      float(np.mean(rates)), float(np.mean(iqrs)), 0.0,
+                      gib])
+    table = pd.DataFrame(table, columns=_LOWP_COLUMNS['table'])
+    table['÷bf16'] = table['tok/s'] / table['tok/s'].iloc[0]
+    claimed = table['native'].isin(['yes', '—'])
+    table.loc[~claimed, ['tok/s', 'IQR', '÷bf16']] = np.nan
+    empty = lambda k: pd.DataFrame(columns=_LOWP_COLUMNS[k])
+    profile = (pd.concat(profiles, ignore_index=True)[_LOWP_COLUMNS[
+        'profile']] if profiles else empty('profile'))
+    return LowpRuns(table, pd.concat(losses, ignore_index=True),
+                    stats if stats is not None else empty('stats'),
+                    profile, label='')
+
+def _lowp_compute(cfg, arms, job):
+    """The runs of lowp_arms (each run's file in job's folder), merged.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    if not has_fp8_cores('cuda' if torch.cuda.is_available() else 'cpu'):
+        raise RuntimeError('the arms need an Ada or newer GPU')
+    _fp8_compile_check(_torchao_recipes(arms))
+    runs = {(name, s): _lowp_run_cached(
+        cfg, name, recipe, s, profile=(s == seeds[0]),
+        stats=(recipe == 'fp8-delayed'), job=job)
+        for name, (recipe, seeds) in arms.items() for s in seeds}
+    return _lowp_merge(runs, arms)
+
+def lowp_arms(cfg, arms):
+    """Train cfg once per arm and seed; arms = {name: (recipe, seeds)} with
+    recipes 'bf16', 'torchao-tensorwise', 'torchao-rowwise' (native if the
+    card can, else the simulated rowwise Fp8Linear), 'fp8-delayed' (the
+    from-scratch Fp8Linear with delayed scaling, operand statistics every
+    10 steps) and 'nvfp4-mlp' (Fp4Linear on the MLP; native FP4 GEMMs on
+    Blackwell, simulated elsewhere; '-sim' and '-native' force either;
+    the backend is not part of the configuration). A run's model and
+    data seed are its seed. The first arm is the baseline; every arm's
+    first seed is profiled over steps 200-210. Returns LowpRuns: table (per
+    arm: runs, native, final validation loss (seed mean), tokens/s (median
+    over steps 200-400) and its IQR, ratio to the baseline, peak GiB;
+    speeds only where the fp8 GEMMs run natively in the compiled step),
+    losses, stats, profile (per arm). Computed only in a regeneration (one
+    whole card, about an hour); else the committed result.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    config = dict(cfg=d2l._cfg_json(cfg),
+                  arms={k: [r, list(s)] for k, (r, s) in arms.items()})
+    result = d2l._pretrain_result(
+        'lowp-runs', lambda: _lowp_compute(cfg, arms, 'lowp-runs'), config)
+    return d2l._show_label(d2l._as_tuple(LowpRuns, result, _LOWP_COLUMNS))
+
+LowpBlackwell = collections.namedtuple(
+    'LowpBlackwell', 'table losses stats profile gemms backend label')
+
+def lowp_blackwell(cfg, arms):
+    """The Blackwell campaign of claim 13 (regeneration 'lowp-blackwell',
+    one Blackwell card): the card's fp4_backend line, then
+    _fp4_gemm_check on one batch of cfg's two MLP shapes (W_g and W_1:
+    d to f, W_2: f to d; micro_batch x T tokens), then lowp_arms's runs of
+    arms in their own folder. Returns LowpBlackwell: lowp_arms's four
+    tables, gemms (per shape, dtype and GEMM: native against simulated
+    relative error and its bound) and backend (the line). Refuses to start
+    on a card without FP4 tensor cores (the line says why).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    config = dict(cfg=d2l._cfg_json(cfg),
+                  arms={k: [r, list(s)] for k, (r, s) in arms.items()})
+
+    def compute():
+        dev = torch.device('cuda')
+        backend = fp4_backend(dev)
+        if not has_fp4_cores(dev):
+            raise RuntimeError(f'lowp-blackwell: {backend}')
+        a, M = cfg.arch, cfg.micro_batch * cfg.arch.T
+        gemms = _fp4_gemm_check([(M, a.d, a.f), (M, a.f, a.d)], dev)
+        runs = _lowp_compute(cfg, arms, 'lowp-blackwell')
+        return LowpBlackwell(*runs[:4], gemms, backend, label='')
+    result = d2l._pretrain_result('lowp-blackwell', compute, config)
+    tables = dict(_LOWP_COLUMNS, gemms=['shape', 'dtype', 'GEMM', 'rel err',
+                                        'bound'])
+    return d2l._show_label(d2l._as_tuple(LowpBlackwell, result, tables,
+                                         defaults={'backend': ''}))
+
+def _torchao_recipes(arms):
+    """The torchao float8 recipes among arms that this card runs natively
+    (the ones the compile check covers).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    recipes = {r.split('-')[1] for r, _ in arms.values()
+               if r.startswith('torchao-')}
+    if 'rowwise' in recipes and not _rowwise_ok(torch.device('cuda')):
+        recipes.remove('rowwise')
+    return tuple(sorted(recipes))
+
+def plot_lowp_runs(runs, bound):
+    """Left: each arm's validation loss minus the baseline's seed mean
+    against tokens (seed means), with the band of the baseline's seeds.
+    Right: tokens/s relative to the baseline for the arms whose speed is
+    measured, with the Amdahl bound.
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    fig, (ax1, ax2) = d2l.plt.subplots(1, 2, figsize=(7.5, 3))
+    v = runs.losses.dropna(subset=['val_loss'])
+    base = runs.table['arm'].iloc[0]
+    seeds = v[v['arm'] == base].pivot_table('val_loss', 'tokens', 'seed')
+    mean = seeds.mean(axis=1)
+    x = mean.index / 1e6
+    ax1.fill_between(x, seeds.min(axis=1) - mean, seeds.max(axis=1) - mean,
+                     color='C0', alpha=0.2, label=f'{base} seeds')
+    for i, arm in enumerate(runs.table['arm']):
+        a = v[v['arm'] == arm].groupby('tokens')['val_loss'].mean()
+        ax1.plot(a.index / 1e6, a.values - mean.reindex(a.index).values,
+                 '-o', ms=3, color=f'C{i}', label=arm)
+    ax1.set_xlabel('tokens (millions)')
+    ax1.set_ylabel(f'validation loss − {base} mean')
+    ax1.legend(fontsize=8)
+    t = runs.table.dropna(subset=['÷bf16'])
+    ax2.bar(t['arm'], t['÷bf16'], color='C0')
+    ax2.set_ylim(0, 1.15 * max(bound, t['÷bf16'].max()))
+    ax2.axhline(bound, color='black', ls='--', lw=1)
+    ax2.text(len(t) - 0.5, bound, 'Amdahl bound', ha='right', va='bottom',
+             fontsize=8)
+    ax2.set_ylabel('tokens/s ÷ bf16')
+    ax2.tick_params(axis='x', labelsize=8)
+    fig.tight_layout()
+
+def plot_lowp_stats(stats, marks=()):
+    """Per operand role, against step: the saturated share under delayed
+    scales (left; current scales never saturate) and the underflowing share
+    under delayed (solid) and current (dashed) scales of the same tensors
+    (right, log scale), both in parts per million, with vertical lines at
+    marks (warmup end, decay start).
+
+    Defined in :numref:`sec_lm_low_precision`"""
+    fig, (ax1, ax2) = d2l.plt.subplots(1, 2, figsize=(7.5, 2.8))
+    for i, (role, s) in enumerate(stats.groupby('role', sort=False)):
+        s = s.groupby('step')[list(_FP8_STAT_COLUMNS)].mean()
+        c = f'C{i}'
+        ax1.plot(s.index, 1e6 * s['saturation'], color=c, label=role)
+        ax2.plot(s.index, 1e6 * s['underflow'], color=c, label=role)
+        ax2.plot(s.index, 1e6 * s['underflow_current'], color=c, ls='--')
+    ax2.set_yscale('log', nonpositive='mask')
+    ax2.legend([d2l.plt.Line2D([], [], color='black'),
+                d2l.plt.Line2D([], [], color='black', ls='--')],
+               ['delayed', 'current'], fontsize=8)
+    for ax, what in ((ax1, 'saturation'), (ax2, 'underflow')):
+        for m in marks:
+            ax.axvline(m, color='black', ls=':', lw=1)
+        ax.set_xlabel('step')
+        ax.set_ylabel(f'{what} (ppm)')
+    ax1.legend(fontsize=8, title='operand', title_fontsize=8)
+    fig.tight_layout()
+
+d2l.DATA_HUB['lm-fwedu-replay-12m-v1'] = (
+    d2l.LM_DATA_URL + 'lm-fwedu-replay-12m-v1.tar',
+    '46232cacbe8b9eb30ca7ce6a2d3f7e14ac765c24')
+d2l.DATA_HUB['lm-smollm3-trajectory-v1'] = (
+    d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v1.json.gz',
+    '03aa35aca040cab3b127e3870b45c11b147b94b7')
+d2l.DATA_HUB['lm-smollm3-trajectory-v3'] = (
+    d2l.LM_DATA_URL + 'lm-smollm3-trajectory-v3.json.gz',
+    'dd97b83a90b0e4214806d53b6d91dc7abaf991b8')
+d2l.DATA_HUB['lm-cpt-t1-v3'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-t1-v3.json.gz',
+    'cecb4cabd2a96676d33323e8307a46fdbe145fee')
+d2l.DATA_HUB['lm-cpt-runs-v4'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-runs-v4.json.gz',
+    '1e4ecfa5188eefbd39421ba31bc811c3ff3b5056')
+d2l.DATA_HUB['lm-cpt-qwen-manifest-v4'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v4.json.gz',
+    'd93b5c34c7a93ba6ce48fc0f2375dbfe52154e6e')
+d2l.DATA_HUB['lm-cpt-qwen-manifest-v6'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-qwen-manifest-v6.json.gz',
+    '0c9170e1af76089402a9c178106edc22cb542373')
+d2l.DATA_HUB['lm-traces-12m-v2'] = (
+    d2l.LM_DATA_URL + 'lm-traces-12m-v2.tar',
+    '980c2433b6ba8eed19a5c20221c3f1602c5c7272')
+d2l.DATA_HUB['lm-traces-val-v2'] = (
+    d2l.LM_DATA_URL + 'lm-traces-val-v2.tar',
+    'fb99121aa3cc15c9f96012d082f830adb5fdd6fe')
+
+d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'] = (
+    'lm-cpt-qwen-manifest-v6', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['cpt-traces-12m'] = ('lm-traces-12m-v2', 'shards')
+d2l.PRETRAIN_ARTIFACTS['cpt-traces-val'] = ('lm-traces-val-v2', 'shards')
+d2l.PRETRAIN_ARTIFACTS['cpt-fwedu-replay-12m'] = (
+    'lm-fwedu-replay-12m-v1', 'shards')
+d2l.PRETRAIN_ARTIFACTS['cpt-t1'] = (
+    'lm-cpt-t1-v3', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['cpt-runs'] = (
+    'lm-cpt-runs-v4', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'] = (
+    'lm-smollm3-trajectory-v3', 'json-table')
+
+d2l.PRETRAIN_SOURCE_FILES['openthoughts3-all'] = tuple(
+    f'data/train-{k:05d}-of-00120.parquet' for k in range(120))
+d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1'] = (
+    d2l.LM_DATA_URL + 'lm-cpt-short-qwen3-8b-v1.jsonl.gz',
+    'c6750852ec39a4eed38b1b67d99b165ecc208354')
+d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1-notices'] = (  # licence notices
+    d2l.LM_DATA_URL + 'lm-cpt-short-qwen3-8b-v1.json',
+    '6ddc361c607d47240c46509860eca584f1a75741')
+
+d2l.PRETRAIN_JOBS['cpt-t1'] = ('cpt_arms', lambda: d2l._cpt_t1_call())
+d2l.PRETRAIN_JOBS['cpt-qwen-A'] = ('cpt_arms', lambda: d2l._cpt_qwen_call())
+d2l.PRETRAIN_JOBS['cpt-qwen-B'] = ('cpt_arms', lambda: d2l._cpt_qwen_call())
+d2l.PRETRAIN_JOBS['cpt-qwen-C'] = ('cpt_arms', lambda: d2l._cpt_qwen_call())
+d2l.PRETRAIN_JOBS['cpt-qwen-A2'] = ('cpt_arms',
+                                    lambda: d2l._cpt_qwen_call())
+d2l.PRETRAIN_JOBS['cpt-qwen-evals'] = ('cpt_arms',
+                                       lambda: d2l._cpt_qwen_call())
+d2l.PRETRAIN_JOBS['smollm3-0'] = ('smollm3_trajectory',
+                                  lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-1'] = ('smollm3_trajectory',
+                                  lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-2'] = ('smollm3_trajectory',
+                                  lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-3'] = ('smollm3_trajectory',
+                                  lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-4'] = ('smollm3_trajectory',
+                                  lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-5'] = ('smollm3_trajectory',
+                                  lambda: d2l._smollm3_call())
+# the MATH-500 rung (_SMOLLM3_RUNGS), ruled in by the gate in run 4
+d2l.PRETRAIN_JOBS['smollm3-math-2'] = ('smollm3_trajectory',
+                                       lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-math-4'] = ('smollm3_trajectory',
+                                       lambda: d2l._smollm3_call())
+d2l.PRETRAIN_JOBS['smollm3-math-5'] = ('smollm3_trajectory',
+                                       lambda: d2l._smollm3_call())
+
+CPT_TASKS = ('hellaswag', 'arc_easy', 'arc_challenge', 'piqa', 'sciq',
+             'winogrande')
+
+_CPT_QWEN_NAMES = {'A': 'cpt-qwen-A', 'B': 'cpt-qwen-B', 'C': 'cpt-qwen-C',
+                   'A′': 'cpt-qwen-A2'}
+
+def _cpt_qwen_call():
+    """cpt_arms' arguments in the page's T2 cell.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    arms = {'A': dict(peak_lr=1e-4, replay=0.0, data_seed=0),
+            'B': dict(peak_lr=1e-4, replay=0.25, data_seed=0),
+            'C': dict(peak_lr=1e-5, replay=0.0, data_seed=0),
+            'A′': dict(peak_lr=1e-4, replay=0.0, data_seed=1)}
+    return dict(arms=arms, base='Qwen/Qwen3-0.6B-Base', tokens=80_000_000,
+                seq_len=2048, batch_tokens=262_144, warmup=10,
+                final_frac=0.1)
+
+def _cpt_t1_call():
+    """cpt_arms' arguments in the page's T1 cell."""
+    arms = {'A': dict(peak_lr=3e-4, replay=0.0, data_seed=0),
+            'A′': dict(peak_lr=3e-4, replay=0.0, data_seed=1),
+            'A″': dict(peak_lr=3e-4, replay=0.0, data_seed=2),
+            'B': dict(peak_lr=3e-4, replay=0.25, data_seed=0),
+            'cold': dict(peak_lr=None, replay=0.0, data_seed=0, warmup=0),
+            'cold-plateau': dict(peak_lr=None, replay=0.0, data_seed=0,
+                                 warmup=0, start='plateau',
+                                 schedule='linear', moments='fresh'),
+            'branch': dict(peak_lr=None, replay=0.0, data_seed=0, warmup=0,
+                           start='plateau', schedule='linear')}
+    return dict(arms=arms, base='r2', tokens=12_000_000, seq_len=1024,
+                batch_tokens=65_536)
+
+def cpt_qwen_runs():
+    """The four Qwen3-0.6B-Base arms as the section's T2 cell computes
+    them (cpt_arms); while they are pending, the T1 arms under a printed
+    label."""
+    return cpt_arms(**_cpt_qwen_call())
+
+def _epoch_perm(stream, e):
+    """The permutation of all windows of stream in its epoch e (the one
+    PackedStream's own steps take slices of), cached per stream.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    key = (stream.seed, stream.epoch + int(e))
+    cached = getattr(stream, '_perm', None)
+    if cached is None or cached[0] != key:
+        stream._perm = (key, np.random.default_rng(list(key)).permutation(
+            stream.n_seq))
+    return stream._perm[1]
+
+def _stream_windows(stream, start, n):
+    """Windows start, ..., start + n - 1 of stream's permutation order
+    (epochs follow each other), as an int64 array (n, seq_len + 1)."""
+    if n == 0:
+        return np.empty((0, stream.seq_len + 1), dtype=np.int64)
+    pos = np.arange(start, start + n, dtype=np.int64)
+    idx = np.empty(n, dtype=np.int64)
+    for e in np.unique(pos // stream.n_seq):
+        sel = pos // stream.n_seq == e
+        idx[sel] = _epoch_perm(stream, e)[pos[sel] % stream.n_seq]
+    return d2l._windows(stream, idx)
+
+def _window_batch(W, eos_id):
+    """A PackedStream batch from windows W (n, T + 1)."""
+    W = torch.from_numpy(np.ascontiguousarray(W))
+    X, Y = W[:, :-1].contiguous(), W[:, 1:].clone()
+    Y[X == eos_id] = -100  # the next token starts a document
+    doc_ids, pos_ids = d2l.doc_ids_from_eos(X.int(), eos_id)
+    return dict(input_ids=X, labels=Y, doc_ids=doc_ids, pos_ids=pos_ids)
+
+def _mix_tokens(mix, step, streams):
+    """Tokens the streams with the given indices gave before step."""
+    return int(mix.cursors(step)[list(streams)].sum()) * mix.seq_len
+
+CptData = collections.namedtuple('CptData', ['table', 'shards', 'label'])
+
+_CPT_STREAMS = (  # key, row label, source, licence
+    ('traces', 'domain: reasoning traces',
+     'OpenThoughts3-1.2M + Qwen3-8B CoT', 'Apache-2.0, MIT'),
+    ('replay', 'replay: FineWeb-Edu', 'FineWeb-Edu file 005', 'ODC-By'),
+    ('val_domain', 'val: held-out traces', 'question-disjoint',
+     'Apache-2.0'),
+    ('val_general', 'val: FineWeb-Edu', 'FineWeb-Edu validation',
+     'ODC-By'),
+    ('val_book', 'held-out book', 'never trained', 'CC BY-SA 4.0'))
+
+_CPT_T1_TRACES = 'OpenThoughts3-1.2M'  # T1 keeps recipe 1's selection
+_CPT_T1_LICENCE = 'Apache-2.0'  # its licence (the T2 mix adds MIT)
+
+_CPT_DIRS = {  # 'heldout': recipe 1's split.json and held-out set
+    't1': os.path.join('..', 'data', 'lm', 'cpt-t1-traces-v1'),
+    # v3: the mix with Qwen3-8B solutions (manifest v6); v2 backs v5
+    't2': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v3'),
+    'heldout': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v1')}
+
+_CPT_T1_KEYS = {'traces': 'cpt-traces-12m', 'val_domain': 'cpt-traces-val',
+                'replay': 'cpt-fwedu-replay-12m'}
+
+def book_split(every=5):
+    """The book's sections, sorted by document id, as (train, held_out)
+    lists of (doc_id, text): every fifth section is held out.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    with d2l._quiet():
+        corpus = d2l.book_corpus()
+    docs = sorted(corpus.docs.values(), key=lambda d: d['doc_id'])
+    pairs = [(d['doc_id'], d['text']) for d in docs]
+    held = [p for i, p in enumerate(pairs) if i % every == every - 1]
+    return [p for i, p in enumerate(pairs) if i % every != every - 1], held
+
+def _cpt_tokenizer(tier):
+    """The tokenizer of a tier: the reference tokenizer (T1) or Qwen3's."""
+    with d2l._quiet():
+        if tier == 't1':
+            return d2l.r2_tokenizer()
+        import transformers
+        name = 'Qwen/Qwen3-0.6B-Base'
+        return transformers.AutoTokenizer.from_pretrained(
+            name, revision=d2l.HF_REVISIONS[name])
+
+def _locked(path):
+    """An exclusive file lock (a context manager) for a build that several
+    processes may start at once."""
+    import fcntl
+
+    @contextlib.contextmanager
+    def lock():
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        with open(path, 'w') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+    return lock()
+
+def _book_shards(tier):
+    """{'val_book': the held-out sections} as TokenShards under the tier's
+    tokenizer, built on first use (the train sections are never trained,
+    so they are not built)."""
+    tag = 'r2' if tier == 't1' else 'qwen'
+    root = os.path.join('..', 'data', 'lm', f'cpt-book-{tag}-v1')
+    out = {}
+    with _locked(root + '.lock'):
+        for key, docs in (('val_book', book_split()[1]),):
+            folder = os.path.join(root, key)
+            if not os.path.exists(os.path.join(folder, 'manifest.json')):
+                tmp = f'{folder}.{os.getpid()}.tmp'
+                shutil.rmtree(tmp, ignore_errors=True)
+                with d2l._quiet():
+                    d2l.write_shards(docs, _cpt_tokenizer(tier), tmp,
+                                     'train', shard_tokens=10 ** 9)
+                os.makedirs(root, exist_ok=True)
+                os.replace(tmp, folder)
+            out[key] = d2l.TokenShards(folder, 'train')
+    return out
+
+def _cpt_t1_shards():
+    """The T1 shards: the hosted ones, or the builder's local output before
+    their upload."""
+    out = {}
+    for key, name in _CPT_T1_KEYS.items():
+        local = os.path.join(_CPT_DIRS['t1'], key)
+        if d2l.PRETRAIN_ARTIFACTS[name][0] in d2l.DATA_HUB:
+            out[key] = d2l.load_artifact(name)
+        elif os.path.exists(os.path.join(local, 'manifest.json')):
+            out[key] = d2l.TokenShards(local, 'train')
+        else:
+            raise KeyError(f'{name} is not committed yet; build it with '
+                           'tools/build_pretraining_data.py --stage '
+                           'cpt-t1-traces')
+    out['val_general'] = d2l.reference_shards('val')
+    return dict(out, **_book_shards('t1'))
+
+def _run_builder(stage):
+    """Run tools/build_pretraining_data.py --stage stage (quietly)."""
+    import subprocess
+    import sys
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(d2l.__file__)))
+    subprocess.run([sys.executable, os.path.join(
+        repo, 'tools', 'build_pretraining_data.py'), '--stage', stage],
+        check=True, cwd=repo, stdout=subprocess.DEVNULL)
+
+def _cpt_manifest_committed():
+    return d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'][0] in d2l.DATA_HUB
+
+def _cpt_qwen_shards():
+    """The T2 shards (Qwen tokens, local), built through the builder when
+    missing; checked against the committed manifest when there is one."""
+    keys = [k for k, *_ in _CPT_STREAMS if k != 'val_book']
+    root = _CPT_DIRS['t2']
+    have = lambda: all(os.path.exists(os.path.join(root, k,
+                                                   'manifest.json'))
+                       for k in keys)
+    with _locked(root + '.lock'):
+        if not have():
+            _run_builder('cpt-qwen-traces')
+    out = {k: d2l.TokenShards(os.path.join(root, k), 'train') for k in keys}
+    if _cpt_manifest_committed():
+        layout = d2l.load_artifact('cpt-qwen-manifest').layout
+        for k, s in out.items():
+            if d2l._layout_hash(s) != layout[k]:
+                raise ValueError(f'{k}: the local shards differ from the '
+                                 'committed manifest; rebuild them')
+    return dict(out, **_book_shards('t2'))
+
+def chatml(messages):
+    """A conversation (dicts with role and content) as ChatML text: per
+    message <|im_start|>role, a newline, the content verbatim, <|im_end|>
+    and a newline. These are the ChatML markers of Qwen3 and SmolLM3, not
+    their full chat templates (Qwen3's adds a newline after <think> and an
+    empty think block to a reply without one)."""
+    return ''.join(f'<|im_start|>{m["role"]}\n{m["content"]}<|im_end|>\n'
+                   for m in messages)
+
+def trace_conversations():
+    """The 500 held-out reasoning-trace conversations of the section's
+    corpus (OpenThoughts3-1.2M; no training document asks their questions
+    or has more than 20% of its 50-token windows in them), in id order: a
+    DataFrame with doc_id, question_id, domain, source and messages (role,
+    content). Every reply is complete (its </think> present, below the
+    length cap). They are recipe 1's held-out set, unchanged by recipe 2's
+    training selection (the same ids, the manifest's ids_sha1). Local
+    only: read from recipe 1's folder (_CPT_DIRS['heldout'],
+    cpt-qwen-traces-v1, whose split.json and heldout.jsonl.gz are a
+    prerequisite of the T2 build), written on a fresh box by
+    tools/build_pretraining_data.py --stage cpt-qwen-heldout (recipe 1's
+    scan of 12 files, about 4 minutes; never the full T2 build), which
+    runs the first time they are needed under the folder's lock; when the
+    manifest is committed, the ids must be the ones it lists
+    (ids_sha1)."""
+    import gzip
+    path = os.path.join(_CPT_DIRS['heldout'], 'heldout.jsonl.gz')
+    if not os.path.exists(path):  # the builder takes the folder's lock
+        _run_builder('cpt-qwen-heldout')
+    with gzip.open(path, 'rt', encoding='utf-8') as f:
+        conv = pd.DataFrame([json.loads(line) for line in f])
+    if _cpt_manifest_committed():
+        want = d2l.load_artifact('cpt-qwen-manifest').ids_sha1['heldout']
+        got = hashlib.sha1(' '.join(conv['doc_id']).encode()).hexdigest()
+        if got != want:
+            raise ValueError(f'{path} holds other conversations than the '
+                             'committed manifest lists; rebuild it')
+    return conv
+
+def trace_windows(tokenizer, T=2048, n=None, render=chatml):
+    """One window per held-out conversation (the first n; all 500 by
+    default): the first min(T, length) token ids of render(messages) under
+    tokenizer (a Transformers tokenizer), as int64 arrays (a few
+    conversations are shorter than 2,048 tokens). With the default ChatML
+    rendering the chat markers must be the tokenizer's own special tokens,
+    so a window reads as the model's chat format does."""
+    conv = trace_conversations()
+    conv = conv if n is None else conv.iloc[:n]
+    if render is chatml:
+        marks = tokenizer.convert_tokens_to_ids(['<|im_start|>',
+                                                 '<|im_end|>'])
+        if None in marks or tokenizer.unk_token_id in marks:
+            raise ValueError('the tokenizer has no ChatML markers')
+    ids = tokenizer([render(m) for m in conv['messages']],
+                    add_special_tokens=False, verbose=False)['input_ids']
+    return [np.asarray(x[:T], dtype=np.int64) for x in ids]
+
+def qwen3_val_tokens(n=4, T=512):
+    """n sequences of T Qwen3 tokens, each the start of one FineWeb-Edu
+    validation document of at least T tokens, as a LongTensor (n, T)."""
+    import gzip
+    tok, out = _cpt_tokenizer('t2'), []
+    root = d2l.reference_shards('val').root
+    with gzip.open(os.path.join(root, 'val.jsonl.gz'), 'rt') as f:
+        for line in f:
+            ids = tok(json.loads(line)['text'])['input_ids']
+            if len(ids) >= T:
+                out.append(ids[:T])
+            if len(out) == n:
+                break
+    return torch.tensor(out)
+
+def _shard_table(shards, tier='t2'):
+    """stream, documents, tokens, source, licence of each stream (the
+    traces' source names their rendering: ChatML at T2, plain text at T1,
+    whose traces are recipe 1's OpenThoughts3-1.2M selection)."""
+    form = {'t1': 'plain text', 't2': 'ChatML'}[tier]
+    rows = []
+    for k, label, src, lic in _CPT_STREAMS:
+        if k == 'traces':
+            src = f'{_CPT_T1_TRACES if tier == "t1" else src}, {form}'
+            lic = _CPT_T1_LICENCE if tier == 't1' else lic
+        rows.append((label, shards[k].n_docs, shards[k].n_tokens, src, lic))
+    return pd.DataFrame(rows, columns=['stream', 'documents', 'tokens',
+                                       'source', 'licence'])
+
+def _cpt_qwen_regenerating():
+    names = set(_CPT_QWEN_NAMES.values()) | {'cpt-qwen-evals'}
+    return bool(d2l._regenerating() & names)
+
+def cpt_data(tier='t2'):
+    """The arms' data: CptData(table, shards, label). table: per stream
+    (domain reasoning: at T2 long OpenThoughts3-1.2M traces and short
+    Qwen3-8B solutions, 60:40 by tokens, at T1 OpenThoughts3-1.2M
+    traces; replay FineWeb-Edu; the three evaluation sets: held-out
+    traces, FineWeb-Edu validation, held-out book) documents, tokens,
+    source and licence. 't1': the R2-tokenized shards.
+    't2': in a normal run the committed manifest's table (no shard is
+    opened, built or downloaded; shards is None); in a regeneration of the
+    Qwen arms the local Qwen-tokenized shards. shards: 'traces', 'replay',
+    'val_domain', 'val_general', 'val_book' (the book is evaluation
+    only)."""
+    if tier == 't1':
+        shards = _cpt_t1_shards()
+        return CptData(_shard_table(shards, 't1'), shards, '')
+    if tier != 't2':
+        raise ValueError(f"tier is 't1' or 't2', not {tier!r}")
+    if _cpt_qwen_regenerating():
+        shards = _cpt_qwen_shards()
+        return CptData(_shard_table(shards), shards, '')
+    if _cpt_manifest_committed():
+        return CptData(d2l.load_artifact('cpt-qwen-manifest').table, None,
+                       '')
+    if d2l._regenerating():
+        return d2l._show_label(CptData(pd.DataFrame(columns=[
+            'stream', 'documents', 'tokens', 'source', 'licence']), None,
+            'cpt-qwen-manifest pending'))
+    raise KeyError('cpt-qwen-manifest is not committed yet')
+
+def _cpt_data_id(tier):
+    """The identity of a tier's training and evaluation streams (traces,
+    replay, val_domain, val_general; the book is left out): T2 the
+    committed manifest's layout hashes (the local shards are checked
+    against them when they are opened), T1 the sha1 of each hosted tar
+    (the local shards' layout hash before its upload) and the reference
+    model's validation shards' layout hash."""
+    keys = ('traces', 'replay', 'val_domain', 'val_general')
+    if tier == 't2':
+        if not _cpt_manifest_committed():
+            raise KeyError('cpt-qwen-manifest is not committed yet')
+        layout = d2l.load_artifact('cpt-qwen-manifest').layout
+        return {k: layout[k] for k in keys}
+    if tier != 't1':
+        raise ValueError(f"tier is 't1' or 't2', not {tier!r}")
+    out = {}
+    for k, name in _CPT_T1_KEYS.items():
+        key = d2l.PRETRAIN_ARTIFACTS[name][0]
+        out[k] = (d2l.DATA_HUB[key][1] if key in d2l.DATA_HUB else
+                  d2l._layout_hash(d2l.TokenShards(
+                      os.path.join(_CPT_DIRS['t1'], k), 'train')))
+    out['val_general'] = d2l._layout_hash(d2l.reference_shards('val'))
+    return {k: out[k] for k in keys}
+
+_CPT_EVAL_TOKENS = 2 ** 19  # the evaluations during training, per set
+
+_CPT_FULL_TOKENS = 2 ** 21  # the full evaluation, per set (2.1M tokens)
+
+_CPT_SETS = {'domain': 'val_domain', 'general': 'val_general',
+             'book': 'val_book'}
+
+def _token_nll(H, W, Y, chunk=2048):
+    """Per-target NLL in fp32 from hidden states and the output weight,
+    chunk positions at a time (0 where the target is ignored).
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    h, y = H.flatten(0, -2), Y.flatten()
+    out = torch.zeros(len(y), dtype=torch.float32, device=H.device)
+    for i in range(0, len(y), chunk):
+        logits = F.linear(h[i:i + chunk], W).float()
+        out[i:i + chunk] = F.cross_entropy(logits, y[i:i + chunk],
+                                           ignore_index=-100,
+                                           reduction='none')
+    return out.view(Y.shape)
+
+@torch.no_grad()
+def _doc_nll(model, shards, T, tokens=None, batch=8, chunk=2048):
+    """Per-document summed NLL and scored targets (doc_id, sum_nll,
+    n_tokens) on the first `tokens` tokens of shards (all if None), in
+    windows of T tokens with document masks; the model in its own dtype
+    under bf16 autocast on a GPU."""
+    n_win = (shards.n_tokens - 1) // T
+    if tokens is not None:  # tokens // T windows: full batches, one compile
+        n_win = min(n_win, max(1, tokens // T))
+    eos = shards.eos_id
+    toks = shards.read(0, n_win * T + 1).astype(np.int64)
+    doc = np.concatenate([[0], np.cumsum(toks == eos)[:-1]])
+    dev = next(model.parameters()).device
+    nll, cnt = np.zeros(doc[-1] + 1), np.zeros(doc[-1] + 1)
+    was_training = model.training
+    model.eval()
+    for i in range(0, n_win, batch):
+        rows = np.arange(i, min(i + batch, n_win))
+        Wn = torch.from_numpy(np.stack([toks[j * T:(j + 1) * T + 1]
+                                        for j in rows])).to(dev)
+        X, Y = Wn[:, :-1], Wn[:, 1:].clone()
+        Y[X == eos] = -100
+        ctx = d2l.PackCtx(*d2l.doc_ids_from_eos(X.int(), eos))
+        with torch.autocast(dev.type, torch.bfloat16,
+                            enabled=dev.type == 'cuda'):
+            H, Wt = model(X, ctx, return_hidden=True)
+        loss = _token_nll(H, Wt, Y, chunk).cpu().numpy()
+        valid = (Y != -100).cpu().numpy()
+        d = doc[np.add.outer(rows * T, np.arange(1, T + 1))][valid]
+        nll += np.bincount(d, weights=loss[valid], minlength=len(nll))
+        cnt += np.bincount(d, minlength=len(cnt))
+    model.train(was_training)
+    keep = cnt > 0
+    return pd.DataFrame(dict(doc_id=np.flatnonzero(keep), sum_nll=nll[keep],
+                             n_tokens=cnt[keep].astype(np.int64)))
+
+def _cpt_docs(model, shards, T, tokens):
+    """Per-document rows (set, doc_id, sum_nll, n_tokens) of the three
+    evaluation sets."""
+    return pd.concat([_doc_nll(model, shards[k], T, tokens).assign(set=s)
+                      for s, k in _CPT_SETS.items()], ignore_index=True)[
+        ['set', 'doc_id', 'sum_nll', 'n_tokens']]
+
+def _set_losses(docs):
+    """{'<set>_loss': token-weighted loss} of per-document rows."""
+    g = docs.groupby('set')[['sum_nll', 'n_tokens']].sum()
+    return {f'{s}_loss': float(g.loc[s, 'sum_nll'] / g.loc[s, 'n_tokens'])
+            for s in _CPT_SETS if s in g.index}
+
+def suite_mean(items, by=('arm', 'step')):
+    """The suite's mean accuracy (the mean over tasks of each task's mean
+    score) per group of items."""
+    by = list(by)
+    per_task = items.groupby(by + ['task'])['score'].mean()
+    return per_task.groupby(level=by).mean()
+
+def _cpt_suite(tasks, n_max=None, n_task=None, name='cpt', batch_size=16):
+    """An EvalSuite of tasks with at most n_max items each (all if None);
+    n_task {task: n} sets single tasks; subsets seeded with 0."""
+    out = []
+    for t in tasks:
+        task = d2l.EVAL_TASKS[t]
+        n = (n_task or {}).get(t, n_max)
+        if n is not None:
+            with d2l._quiet():
+                total = len(d2l._eval_load_rows(d2l._eval_canonical(task)))
+            task = task._replace(n=min(n, total), subset_seed=0)
+        out.append(task)
+    with d2l._quiet():
+        return d2l.EvalSuite(out, name=name, batch_size=batch_size)
+
+def _suite_items(suite, model, tokenizer):
+    """Per-item scores (task, item_id, score) of model on suite, under bf16
+    autocast on a GPU (the model may hold fp32 master weights)."""
+    dev = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    with d2l._quiet(), torch.autocast(dev.type, torch.bfloat16,
+                                      enabled=dev.type == 'cuda'):
+        res = suite.run(model, tokenizer)
+    model.train(was_training)
+    return res.per_item[['task', 'item_id', 'score']].reset_index(drop=True)
+
+_CPT_GSM8K = dict(n=500, seed=0, budget=dict(completion=256, chat=16384),
+                  force=32,  # force: tokens after the forced-answer cue
+                  decoding=dict(chat=dict(  # Qwen3's thinking-mode settings
+                      strategy='sample', temperature=0.6, p=0.95, k=20)))
+
+_GSM8K_BATCH = dict(completion=32, chat=8, force=2)  # per batch
+
+def _gsm8k_seed(item_id):
+    """An item's sampling seed: a function of its id alone, so a re-run
+    with the same batches reproduces the reply, and in another order or
+    subset the item draws the same random numbers (its reply can still
+    change: batched bf16 logits depend on the batch). The base and every
+    arm draw the same numbers per item.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    import zlib
+    return zlib.crc32(f'gsm8k:{item_id}'.encode())
+
+_GSM8K_CUE = 'The final answer is $\\boxed{'  # budget forcing (s1)
+
+_CHAT_MARKS = ('<|im_start|>', '<|im_end|>', '<think>', '</think>')
+
+_GSM8K_SCORER = dict(  # per format: raise when its answer or stop rules change
+    completion=3,  # 3: stops at the chat marks (run 4)
+    chat=2)  # gsm8k_chat_answer, the box, forcing
+
+_GSM8K_FORMATS = ('completion', 'chat')
+
+_GSM8K_TEXT = ['text', 'pred', 'forced_pred', 'forced_text']  # local only
+
+def gsm8k_items(n=500, seed=0):
+    """n GSM8K test items (the seeded subset of chapter 18's tasks): dicts
+    with id, question, reference and the 8-shot completion prompt of the
+    gsm8k_cot task.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    with d2l._quiet():
+        suite = d2l.EvalSuite(['gsm8k_cot'], n=n, seed=seed)
+    return suite.items('gsm8k_cot')
+
+def gsm8k_chat_prompt(question):
+    """One ChatML user turn and the assistant's generation prompt."""
+    return (chatml([dict(role='user', content=question)])
+            + '<|im_start|>assistant\n')
+
+def _think_state(text):
+    """(opened, closed): whether a reply opened a <think> block, and
+    whether its last one is closed."""
+    if '<think>' not in text:
+        return False, '</think>' in text
+    return True, '</think>' in text.split('<think>')[-1]
+
+def gsm8k_chat_answer(text, finish_reason):
+    """The answer of a chat reply, or None: a reply cut at the budget, or
+    one that opened a think block and never closed it, has none; else,
+    after the last </think> (in the whole reply when it did not think),
+    the number in the last \\boxed{} if one holds a number, otherwise the
+    number d2l.extract_answer finds there."""
+    opened, closed = _think_state(text)
+    if finish_reason == 'length' or (opened and not closed):
+        return None
+    tail = text.split('</think>')[-1]
+    boxed = d2l.extract_answer(tail, 'boxed')
+    return (boxed and d2l.extract_answer(boxed, 'gsm8k')) or \
+        d2l.extract_answer(tail, 'gsm8k')
+
+def gsm8k_force_prompt(prompt, text):
+    """Budget forcing: the prompt, the reply so far, a closing </think>
+    if a think block is open, and the answer cue."""
+    opened, closed = _think_state(text)
+    close = '\n</think>' if opened and not closed else ''
+    return prompt + text + close + '\n\n' + _GSM8K_CUE
+
+def _math500_seed(item_id):
+    """A MATH-500 item's sampling seed, as _gsm8k_seed's but in its own
+    namespace ('math500:'), so no MATH-500 id draws a GSM8K item's
+    numbers."""
+    import zlib
+    return zlib.crc32(f'math500:{item_id}'.encode())
+
+def _answer_rules(kind):
+    """How score_gsm8k reads and compares answers of kind 'gsm8k' (the
+    chain-of-thought format, stop at 'Q:', numbers compared as
+    extract_answer writes them, seeds _gsm8k_seed) or 'math' (MATH-500's
+    numeric subset: the Minerva format, stop at 'Problem:', values
+    compared as fractions, seeds _math500_seed)."""
+    if kind == 'gsm8k':
+        num = lambda t: d2l.extract_answer(t, 'gsm8k')
+        return dict(stop='Q:', completion=num, chat=gsm8k_chat_answer,
+                    force_stop='}', forced=num, seed=_gsm8k_seed)
+    if kind == 'math':
+        return dict(stop='Problem:', completion=math_completion_answer,
+                    chat=math_chat_answer, force_stop='}$',
+                    forced=lambda t: math_prediction_value(
+                        d2l.extract_answer('\\boxed{' + t + '}', 'boxed')),
+                    seed=_math500_seed)
+    raise ValueError(f"kind is 'gsm8k' or 'math', not {kind!r}")
+
+def _ended_at_mark(tokenizer, g):
+    """Whether the completion reply g (a Generation) ended at a chat
+    marker. generate cuts the text before the stop string that ended a
+    reply ('stop'), so the decoded tokens, whose text g.text begins,
+    show which one it was; a marker inside the text also counts."""
+    if any(m in g.text for m in _CHAT_MARKS):  # guard: generate cut it
+        return True
+    return g.finish_reason == 'stop' and tokenizer.decode(
+        g.token_ids)[len(g.text):].startswith(_CHAT_MARKS)
+
+def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
+                budget=None, batch_size=None, chat_prompt=None, force=None,
+                end_token='<|endoftext|>', decoding=None, kind='gsm8k'):
+    """GSM8K replies of model per item and format ('completion':
+    the 8-shot prompt; 'chat': chat_prompt(question), by default
+    gsm8k_chat_prompt): a DataFrame with format, item_id, score (exact
+    match), forced (the score with budget forcing: a chat reply without an
+    answer of its own is continued from gsm8k_force_prompt for at most
+    `force` tokens, default _CPT_GSM8K['force'], 0 = off; else the score),
+    cut (stopped at the budget), thinks and closed (opened and closed a
+    think block), chat_tokens (a chat reply wrote a ChatML or think
+    marker; a completion ended at one), new_tokens, and the columns of
+    _GSM8K_TEXT: the reply's text (a completion's without the string
+    that stopped it), its answer (pred), the forced answer and the forced
+    continuation's text (None when not forced). budget is {format: n},
+    batch_size {format or 'force': n}; end_token is the tokenizer's
+    document end (Qwen3's <|endoftext|>, SmolLM3's <|end_of_text|>),
+    which ends a completion (as do 'Q:' and the strings of _CHAT_MARKS,
+    stop strings, so the same for every tokenizer), and with <|im_end|>
+    a chat reply. decoding is {format: generate's
+    strategy and its settings}; a format without one, and the forced
+    continuation, decode greedily; a sampled format draws one reply per
+    item from the item's own seed (_gsm8k_seed) unless its entry gives
+    generate's seed. kind 'math' scores MATH-500 items (_answer_rules:
+    the stop 'Problem:' in place of 'Q:', MATH answers, _math500_seed)
+    in the same two formats."""
+    budget = {**_CPT_GSM8K['budget'], **(budget or {})}
+    batch = {**_GSM8K_BATCH, **(batch_size or {})}
+    force = _CPT_GSM8K['force'] if force is None else force
+    chat_prompt = chat_prompt or gsm8k_chat_prompt
+    rules = _answer_rules(kind)
+    ids = {m: tokenizer.convert_tokens_to_ids(m) for m in
+           (end_token, '<|im_end|>')}
+    rows = []
+    for fmt in formats:
+        if fmt == 'completion':  # a chat marker ends the reply, as 'Q:'
+            prompts, stop, eos = ([it['prompt'] for it in items],
+                                  [rules['stop'], *_CHAT_MARKS],
+                                  [ids[end_token]])
+        elif fmt == 'chat':
+            prompts, stop, eos = ([chat_prompt(it['question'])
+                                   for it in items], None, list(ids.values()))
+        else:
+            raise ValueError(f"format is 'completion' or 'chat', not {fmt!r}")
+        how = dict((decoding or {}).get(fmt) or {})
+        if how.get('strategy', 'greedy') != 'greedy':
+            how.setdefault('seed', [rules['seed'](it['id'])
+                                    for it in items])
+        gens = d2l.generate(model, tokenizer, prompts, budget[fmt],
+                            eos_token_ids=eos, stop=stop,
+                            batch_size=batch[fmt], **how)
+        if fmt == 'chat':  # forced below (gsm8k_force)
+            preds = [rules['chat'](g.text, g.finish_reason) for g in gens]
+            forced, more_text = list(preds), [None] * len(gens)
+            marked = [any(m in g.text for m in _CHAT_MARKS) for g in gens]
+        else:  # the reply has ended at its first chat marker
+            # guard: generate already stops at the markers and cuts them
+            preds = [rules['completion'](g.text[:min(
+                [g.text.find(m) for m in _CHAT_MARKS if m in g.text],
+                default=None)]) for g in gens]
+            forced, more_text = preds, [None] * len(gens)
+            marked = [_ended_at_mark(tokenizer, g) for g in gens]
+        right = lambda p, it: float(p is not None and p == it['reference'])
+        for it, g, pred, fp, mt, mk in zip(items, gens, preds, forced,
+                                           more_text, marked):
+            opened, closed = _think_state(g.text)
+            rows.append(dict(format=fmt, item_id=it['id'],
+                             score=right(pred, it), forced=right(fp, it),
+                             cut=g.finish_reason == 'length', thinks=opened,
+                             closed=closed, chat_tokens=mk,
+                             new_tokens=len(g.token_ids), text=g.text,
+                             pred=pred, forced_pred=fp, forced_text=mt))
+    res = pd.DataFrame(rows, columns=[c for c in _CPT_COLUMNS['gsm8k']
+                                      if c != 'arm'] + _GSM8K_TEXT)
+    return gsm8k_force(model, tokenizer, items, res, force, batch['force'],
+                       chat_prompt, end_token, kind) if force else res
+
+def gsm8k_force(model, tokenizer, items, res, force=None, batch_size=None,
+                chat_prompt=None, end_token='<|endoftext|>', kind='gsm8k'):
+    """Budget forcing (see score_gsm8k) of res's chat rows without an
+    answer of their own (cut at the budget, or a think block never
+    closed), in res's row order and batch_size (default
+    _GSM8K_BATCH['force']) at a time, greedily for at most `force` tokens
+    up to the box's closing brace; returns a copy of res with forced,
+    forced_pred and forced_text set for those rows. res is score_gsm8k's
+    frame computed with force=0, or the frames of item shards concatenated
+    in item order, which gives the forced rows the batches of one run.
+    kind 'math': MATH-500's forced answers (_answer_rules: the box closed
+    by '}$', the value compared as a fraction)."""
+    force = _CPT_GSM8K['force'] if force is None else force
+    batch_size = batch_size or _GSM8K_BATCH['force']
+    chat_prompt = chat_prompt or gsm8k_chat_prompt
+    rules = _answer_rules(kind)
+    eos = [tokenizer.convert_tokens_to_ids(m)
+           for m in (end_token, '<|im_end|>')]
+    item = {it['id']: it for it in items}
+    if len(item) != len(items):
+        raise ValueError('item ids are not unique')
+    res = res.copy()
+    todo = [r for r in res.index if force and res.at[r, 'format'] == 'chat'
+            and (res.at[r, 'cut'] or (res.at[r, 'thinks']
+                                      and not res.at[r, 'closed']))]
+    if todo:
+        more = d2l.generate(
+            model, tokenizer, [gsm8k_force_prompt(
+                chat_prompt(item[res.at[r, 'item_id']]['question']),
+                res.at[r, 'text']) for r in todo], force,
+            eos_token_ids=eos, stop=[rules['force_stop']],
+            batch_size=batch_size)
+        for r, m in zip(todo, more):
+            fp = rules['forced'](m.text)
+            ref = item[res.at[r, 'item_id']]['reference']
+            res.at[r, 'forced'] = float(fp is not None and fp == ref)
+            res.at[r, 'forced_pred'] = fp
+            res.at[r, 'forced_text'] = m.text
+    return res
+
+def _qwen3_hf_state(state, cfg):
+    """A Transformers Qwen3 state dict from a Qwen3GPT or PackedGPT state
+    dict (map_qwen3_state_dict inverted: names back, and the RoPE rows of
+    q_proj and k_proj and the gains of q_norm and k_norm permuted back to
+    Transformers' split halves); no lm_head when the embeddings are
+    tied. A KeyError lists the tensors not consumed or not produced."""
+    kw = d2l.qwen3_gpt_kwargs(cfg)
+    d_h = kw['head_dim'] or kw['num_hiddens'] // kw['num_heads']
+    inv = torch.argsort(d2l.qwen3_rope_permutation(d_h))
+    back = lambda W: W.unflatten(0, (-1, d_h))[:, inv.to(W.device)].flatten(
+        0, 1)
+    keep = lambda W: W
+    layer = {'norm1': ('input_layernorm', keep),
+             'attention.W_q': ('self_attn.q_proj', back),
+             'attention.W_k': ('self_attn.k_proj', back),
+             'attention.W_v': ('self_attn.v_proj', keep),
+             'attention.W_o': ('self_attn.o_proj', keep),
+             'attention.q_norm': ('self_attn.q_norm', back),
+             'attention.k_norm': ('self_attn.k_norm', back),
+             'norm2': ('post_attention_layernorm', keep),
+             'ffn.W_g': ('mlp.gate_proj', keep),
+             'ffn.W_1': ('mlp.up_proj', keep),
+             'ffn.W_2': ('mlp.down_proj', keep)}
+    names = {'token_emb': ('model.embed_tokens', keep),
+             'norm': ('model.norm', keep)}
+    for i in range(kw['num_blks']):
+        names.update({f'blks.{i}.{ours}': (f'model.layers.{i}.{hf}', f)
+                      for ours, (hf, f) in layer.items()})
+    if not kw['tie_embeddings']:
+        names['lm_head'] = ('lm_head', keep)
+    left, out = dict(state), {}
+    missing = [n for n in names if n + '.weight' not in left]
+    for ours, (hf, f) in names.items():
+        if ours + '.weight' in left:
+            out[hf + '.weight'] = f(left.pop(ours + '.weight'))
+    if left or missing:
+        raise KeyError(f'not consumed: {sorted(left)}; missing: {missing}')
+    return out
+
+def _load_into_hf(hf, path):
+    """Load the weights of a PackedGPT bf16 file (an arm's final
+    checkpoint) into the Transformers Qwen3 model hf of the same shape."""
+    from safetensors.torch import load_file
+    state = load_file(path, device=str(hf.device))
+    hf_state = _qwen3_hf_state(state, hf.config)
+    missing, unexpected = hf.load_state_dict(hf_state, strict=False)
+    tied = {'lm_head.weight'} if hf.config.tie_word_embeddings else set()
+    if unexpected or set(missing) - tied:
+        raise KeyError(f'{path}: missing {missing}, unexpected {unexpected}')
+
+def _cpt_hf_qwen(name='Qwen/Qwen3-0.6B-Base'):
+    """(Transformers model, tokenizer) of the pinned base, bf16, quietly."""
+    with d2l._quiet():
+        return d2l.load_hf(name, revision=d2l.HF_REVISIONS[name],
+                           dtype=torch.bfloat16)
+
+def gsm8k_shard_bounds(n, shards, align=32):
+    """(start, stop) of each of shards contiguous item ranges of n items,
+    the align-item blocks spread evenly, every start a multiple of align (a multiple of every batch size of
+    _GSM8K_BATCH but 'force', which gsm8k_force runs over all shards), so
+    each shard's batches are the batches of one run over all n items."""
+    if any(align % b for f, b in _GSM8K_BATCH.items() if f != 'force'):
+        raise ValueError(f'align {align} is not a multiple of {_GSM8K_BATCH}')
+    blocks = -(-n // align)  # align-item blocks, spread evenly
+    if not 1 <= shards <= blocks:
+        raise ValueError(f'{n} items do not make {shards} shards of '
+                         f'{align}-item blocks')
+    ends = [align * (blocks * (i + 1) // shards) for i in range(shards)]
+    return [(a, min(b, n)) for a, b in zip([0] + ends[:-1], ends)]
+
+def _cpt_gsm8k_one(folder, ident, model_fn, items, shard=None):
+    """score_gsm8k of the model model_fn() returns, one file per format
+    (folder/gsm8k-<format>.json.gz) under ident, the model's identity,
+    with that format's settings (_cpt_gsm8k_settings(format)): a file is
+    read back when its identity matches and refused otherwise, and only
+    the formats without a file are scored, so a change to one format's
+    settings leaves the other format's file valid. shard=(i, k) scores
+    only the i-th of k item shards (gsm8k_shard_bounds) without forcing,
+    kept in folder/gsm8k-<format>-shard{i}of{k}.json.gz, and returns
+    None (also when those shards or the formats' files are there); once
+    all k shard files of a format are there, the call without shard
+    merges them in item order (the item ids checked against items),
+    forces the chat replies of all shards in one pass (gsm8k_force) and
+    writes the format's file, which then equals one run's (the same
+    batches, so the same rounding; differences can come only from
+    nondeterministic GPU kernels). A shard whose file is there is
+    checked and kept, not scored again. A file of the old layout (both
+    formats in gsm8k.json.gz or gsm8k-shard*) is refused, not ignored.
+    Returns the completion rows, then the chat rows."""
+    path = lambda f: os.path.join(folder, f'gsm8k-{f}.json.gz')
+    part = lambda f, i, k: os.path.join(folder,
+                                        f'gsm8k-{f}-shard{i}of{k}.json.gz')
+    want = lambda f, **kw: dict(ident, settings=_cpt_gsm8k_settings(f),
+                                **kw)
+    write = lambda p, res, config: d2l._write_result(
+        p, 'json-table', res.reset_index(drop=True), dict(config=config,
+                                                         label=''))
+    old = [x for x in (os.listdir(folder) if os.path.isdir(folder) else [])
+           if x == 'gsm8k.json.gz' or (x.startswith('gsm8k-shard')
+                                       and x.endswith('.json.gz'))]
+    if old:  # the layout before run 4: both formats in one file
+        raise ValueError(f'{folder}: {sorted(old)} hold both formats under '
+                         'one identity (the old layout): migrate the chat '
+                         'rows to gsm8k-chat.json.gz or move them aside')
+    done = {}
+    for f in _GSM8K_FORMATS:
+        if os.path.exists(path(f)):
+            done[f] = d2l._read_result(path(f), 'json-table')
+            d2l._check_config(done[f], want(f), path(f))
+    todo = [f for f in _GSM8K_FORMATS if f not in done]
+    if shard is not None:
+        i, k = shard
+        a, b = gsm8k_shard_bounds(len(items), k)[i]
+        rest = []
+        for f in todo:
+            if os.path.exists(part(f, i, k)):  # done before: checked, kept
+                d2l._check_config(d2l._read_result(part(f, i, k),
+                                                   'json-table'),
+                                  want(f, shard=[i, k, a, b]), part(f, i, k))
+            else:
+                rest.append(f)
+        if rest:
+            model, tok = model_fn()
+            res = score_gsm8k(model, tok, items[a:b], formats=rest, force=0,
+                              decoding=_CPT_GSM8K['decoding'])
+            os.makedirs(folder, exist_ok=True)
+            for f in rest:
+                write(part(f, i, k), res[res['format'] == f],
+                      want(f, shard=[i, k, a, b]))
+        return None
+    found = {}
+    for f in todo:
+        pre = f'gsm8k-{f}-shard'
+        found[f] = sorted(x for x in (os.listdir(folder) if os.path.isdir(
+            folder) else []) if x.startswith(pre) and x.endswith('.json.gz'))
+    for f in [f for f in todo if found[f]]:  # merge a format's shards
+        k = int(found[f][0].split('of')[1].split('.')[0])
+        names = sorted(os.path.basename(part(f, i, k)) for i in range(k))
+        if found[f] != names:
+            raise FileNotFoundError(f'{folder}: shard files {found[f]}, '
+                                    f'need {names}')
+        parts = []
+        for i, (a, b) in enumerate(gsm8k_shard_bounds(len(items), k)):
+            r = d2l._read_result(part(f, i, k), 'json-table')
+            d2l._check_config(r, want(f, shard=[i, k, a, b]), part(f, i, k))
+            parts.append(r[r['format'] == f])
+        res = pd.concat(parts, ignore_index=True)
+        if res['item_id'].tolist() != [it['id'] for it in items]:
+            raise ValueError(f"{folder}: the shards' {f} items are not the "
+                             'items in order')
+        if f == 'chat':
+            model, tok = model_fn()
+            res = gsm8k_force(model, tok, items, res)
+        os.makedirs(folder, exist_ok=True)
+        write(path(f), res, want(f))
+        for x in found[f]:
+            os.remove(os.path.join(folder, x))
+        done[f] = res
+    rest = [f for f in todo if f not in done]
+    if rest:
+        model, tok = model_fn()
+        res = score_gsm8k(model, tok, items, formats=rest,
+                          decoding=_CPT_GSM8K['decoding'])
+        os.makedirs(folder, exist_ok=True)
+        for f in rest:
+            done[f] = res[res['format'] == f].reset_index(drop=True)
+            write(path(f), done[f], want(f))
+    return pd.concat([done[f] for f in _GSM8K_FORMATS], ignore_index=True)
+
+def _cpt_gsm8k_settings(fmt=None):
+    """The GSM8K settings of format fmt ('completion' or 'chat'), which
+    every cached file of that format records: the items (n, seed), its
+    budget, decoding (None: greedy) and batch size, its scorer version
+    (_GSM8K_SCORER) and, for chat, the forced answers' tokens and batch.
+    fmt None gives both formats' ({format: settings}), the T2 result's
+    configuration."""
+    if fmt is None:
+        return {f: _cpt_gsm8k_settings(f) for f in _GSM8K_FORMATS}
+    s = dict(n=_CPT_GSM8K['n'], seed=_CPT_GSM8K['seed'],
+             budget=_CPT_GSM8K['budget'][fmt],
+             decoding=_CPT_GSM8K['decoding'].get(fmt),
+             batch=_GSM8K_BATCH[fmt], scorer=_GSM8K_SCORER[fmt])
+    if fmt == 'chat':
+        s.update(force=_CPT_GSM8K['force'], force_batch=_GSM8K_BATCH['force'])
+    return d2l._jsonable(s)
+
+def _cpt_gsm8k_all(cfgs, arms=None, base=True, shard=None):
+    """GSM8K in both formats for the base and the final weights of every
+    arm in arms (default: all of cfgs; T2), one Transformers model whose
+    weights are swapped per arm; each model keeps one file per format
+    (_cpt_gsm8k_one), whose settings include the batch sizes (batched
+    decoding in bf16 is not batch-invariant) and the format's scorer
+    version. Processes on separate
+    cards fill the same per-model files with arms=() (the base only) and
+    arms=[arm], which the merge then reads back; base=False leaves the
+    base out (an arm's process then needs no base file: a sampled reply
+    depends on its item's seed, not on what ran before); the result keeps
+    only the columns of _CPT_COLUMNS['gsm8k'] (no reply text).
+    shard=(i, k) scores the i-th of k item shards of every model asked for
+    (see _cpt_gsm8k_one) and returns None; a call without shard merges a
+    model's complete shards."""
+    cfg0 = next(iter(cfgs.values()))
+    arms = list(cfgs) if arms is None else list(arms)
+    if set(arms) - set(cfgs):
+        raise ValueError(f'no configuration for arms {set(arms) - set(cfgs)}')
+    items = gsm8k_items(_CPT_GSM8K['n'], _CPT_GSM8K['seed'])
+    hf = {}
+
+    def model(path=None):  # loaded once, on first need
+        if not hf:
+            hf['m'], hf['tok'] = _cpt_hf_qwen(cfg0['base'])
+            hf['path'] = None
+        if path != hf['path']:
+            if path is None:
+                raise RuntimeError('the base must be scored before an arm')
+            _load_into_hf(hf['m'], path)
+            hf['path'] = path
+        return hf['m'], hf['tok']
+    out = [_cpt_gsm8k_one(
+        os.path.join(d2l._job_root(), 'cpt', 't2-base'), dict(
+            base=_cpt_base_id(cfg0)), model, items, shard)] if base else []
+    for arm in arms:
+        cfg = cfgs[arm]
+        path = os.path.join(_cpt_job(cfg), 'ckpt',
+                            f's{cfg["steps"]}.safetensors')
+        out.append(_cpt_gsm8k_one(_cpt_job(cfg), dict(
+            weights=_file_id(path)), lambda p=path: model(p), items, shard))
+    hf.clear()
+    d2l.lm_free()
+    if shard is not None:
+        return None
+    names = (['base'] if base else []) + arms
+    return pd.concat([r.assign(arm=a) for r, a in zip(out, names)],
+                     ignore_index=True)[_CPT_COLUMNS['gsm8k']]
+
+def gsm8k_tables(gsm):
+    """The page's three GSM8K tables from runs.gsm8k, or None when it is
+    empty (the T1 stand-in): per model the 8-shot, chat and forced-answer
+    accuracies, the share of chat replies cut at the budget, the share
+    that never close </think>, and the share of 8-shot replies ending at
+    a chat marker; per arm the change against the base in points with the
+    95% interval of the paired item bootstrap; and per arm the 8-shot
+    change apart on the items where its reply ended at a chat marker
+    (leaked, their number) and on the others (_gsm8k_leak_table), so the two
+    can be compared."""
+    if not len(gsm):
+        return None
+    gsm = gsm.assign(open=gsm['thinks'] & ~gsm['closed'])
+    by = gsm.groupby(['arm', 'format'], sort=False)[[
+        'score', 'forced', 'cut', 'open', 'chat_tokens']].mean().unstack(
+        'format')
+    pct = lambda v, d=1: f'{100 * v:.{d}f}%'
+    rates = pd.DataFrame({
+        'model': by.index,
+        '8-shot': by['score', 'completion'].map(pct),
+        'chat': by['score', 'chat'].map(pct),
+        'forced': by['forced', 'chat'].map(pct),
+        'cut': by['cut', 'chat'].map(lambda v: pct(v, 0)),
+        'no </think>': by['open', 'chat'].map(lambda v: pct(v, 0)),
+        '8-shot chat tokens': by['chat_tokens', 'completion'].map(
+            lambda v: pct(v, 0))})
+    rows = []
+    for arm in [a for a in by.index if a != 'base']:
+        row = dict(arm=arm)
+        for name, fmt, key in (('8-shot', 'completion', 'score'),
+                               ('chat', 'chat', 'score'),
+                               ('forced', 'chat', 'forced')):
+            wide = gsm[gsm['format'] == fmt].pivot_table(
+                index='item_id', columns='arm', values=key)
+            r = d2l.paired_bootstrap(wide[arm], wide['base'])
+            row[name] = (f'{100 * r.mean:+.1f} [{100 * r.ci[0]:+.1f}, '
+                         f'{100 * r.ci[1]:+.1f}]')
+        rows.append(row)
+    return rates, pd.DataFrame(rows, columns=['arm', '8-shot', 'chat',
+                                              'forced']), _gsm8k_leak_table(gsm)
+
+def _gsm8k_leak_table(gsm, min_items=10):
+    """Per arm of gsm (not the base): leaked, the number of items whose
+    8-shot reply ended at a chat marker, and the arm's 8-shot change
+    against the base in whole points with the paired bootstrap's 95%
+    interval on those items and on the others ('–' under min_items)."""
+    import warnings
+    comp = gsm[gsm['format'] == 'completion']
+    wide = comp.pivot_table(index='item_id', columns='arm', values='score')
+    pts = lambda v: '0' if round(v) == 0 else f'{round(v):+d}'
+    rows = []
+    for arm in [a for a in dict.fromkeys(comp['arm']) if a != 'base']:
+        mine = comp[comp['arm'] == arm]
+        leaked = set(mine.loc[mine['chat_tokens'].astype(bool), 'item_id'])
+        pair = wide[[arm, 'base']].dropna()
+        row = dict(arm=arm, leaked=len(leaked))
+        for name, keep in (('8-shot Δ leaked', pair.index.isin(leaked)),
+                           ('8-shot Δ not leaked',
+                            ~pair.index.isin(leaked))):
+            sub, row[name] = pair[keep], '–'
+            if len(sub) >= min_items:
+                with warnings.catch_warnings():  # often under 100 items
+                    warnings.simplefilter('ignore')
+                    r = d2l.paired_bootstrap(sub[arm], sub['base'])
+                row[name] = (f'{pts(100 * r.mean)} [{pts(100 * r.ci[0])}, '
+                             f'{pts(100 * r.ci[1])}]')
+        rows.append(row)
+    return pd.DataFrame(rows, columns=['arm', 'leaked', '8-shot Δ leaked',
+                                       '8-shot Δ not leaked'])
+
+CptRuns = collections.namedtuple(
+    'CptRuns', ['table', 'logs', 'base_docs', 'docs', 'equal', 'items',
+                'gsm8k', 'label'])
+
+_CPT_COLUMNS = {
+    'table': ['arm', 'peak_lr', 'replay', 'steps', 'domain_tokens',
+              'domain_loss', 'general_loss', 'book_loss', 'suite',
+              'gsm8k_completion', 'gsm8k_chat', 'gsm8k_forced', 'tok_s',
+              'gib'],
+    'logs': ['arm', 'step', 'tokens', 'domain_tokens', 'lr', 'loss',
+             'grad_norm', 'domain_loss', 'general_loss', 'book_loss'],
+    'base_docs': ['set', 'doc_id', 'sum_nll', 'n_tokens'],
+    'docs': ['arm', 'set', 'doc_id', 'sum_nll', 'n_tokens'],
+    'equal': ['arm', 'step', 'domain_tokens', 'domain_loss',
+              'general_loss', 'book_loss'],
+    'items': ['arm', 'step', 'task', 'item_id', 'score'],
+    'gsm8k': ['arm', 'format', 'item_id', 'score', 'forced', 'cut',
+              'thinks', 'closed', 'chat_tokens', 'new_tokens']}
+
+_CPT_MICRO = {'t1': 16, 't2': 1}  # sequences per micro-batch (D2 probe:
+# Qwen3-0.6B with fp32 master weights runs out of 24 GB at 2 x 2,048)
+
+_CPT_SUITE_STEP = 15  # arm A's early look at the suite
+
+_CPT_MIN_FREE_GB = {'t1': 10, 't2': 40}  # free disk before an arm starts
+
+def _arm_slug(arm):
+    return {'A′': 'A2', 'A″': 'A3'}.get(arm, arm)
+
+def _cpt_eval_steps(steps, tier, early=30):
+    """Interim evaluation steps: every 3 up to `early` (T1 also steps 1
+    and 2, where the cold arms' first updates act), then every 15 (T2) or
+    5 (T1), and the last.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    every, first = (15, set()) if tier == 't2' else (5, {1, 2})
+    return sorted({s for s in first if s <= steps} | set(range(
+        3, min(early, steps) + 1, 3)) | set(range(
+            every, steps + 1, every)) | {steps})
+
+def _cpt_configs(arms, base, tokens, seq_len, batch_tokens, warmup,
+                 final_frac):
+    """One JSON-able configuration per arm (defaults filled in)."""
+    tier = 't2' if base.startswith('Qwen/') else 't1'
+    steps, B = tokens // batch_tokens, batch_tokens // seq_len
+    replay = {a.get('peak_lr'): a['replay'] for a in arms.values()
+              if a.get('replay', 0) > 0}
+    out = {}
+    for name, a in arms.items():
+        a = dict(dict(peak_lr=None, replay=0.0, data_seed=0, warmup=warmup,
+                      start='final', schedule='cosine'), **a)
+        a.setdefault('moments', 'restored' if a['start'] == 'plateau'
+                     else 'fresh')
+        if a['moments'] not in ('fresh', 'restored') or (
+                a['moments'] == 'restored' and a['start'] != 'plateau'):
+            raise ValueError(f'arm {name}: moments {a["moments"]!r}; only '
+                             "the plateau state has moments to restore")
+        r = replay.get(a['peak_lr']) if a['replay'] == 0 else None
+        out[name] = dict(
+            tier=tier, arm=name, base=base, steps=steps, seq_len=seq_len,
+            global_batch=B, micro_batch=_CPT_MICRO[tier],
+            final_frac=final_frac, z_loss=0.0 if tier == 't2' else 1e-4,
+            equal_step=(round(steps * (1 - r)) if r and a['start'] ==
+                        'final' else None),
+            suite_step=_CPT_SUITE_STEP if name == 'A' else None, **a)
+    return out
+
+def _cpt_lr(step, cfg, peak):
+    """The arm's learning rate at step (0-based)."""
+    total, warmup = cfg['steps'], cfg['warmup']
+    if step < warmup:
+        return peak * (step + 1) / warmup
+    if cfg['schedule'] == 'linear':  # the plateau branch: decay to zero
+        return peak * (total - step) / (total - warmup)
+    final = cfg['final_frac'] * peak
+    t = (step - warmup) / max(1, total - warmup)
+    return final + (peak - final) * 0.5 * (1 + math.cos(math.pi * t))
+
+def _cpt_step(model, optimizer, micro_batches, cfg, n_valid, chunk=2048):
+    """pretrain_step on one GPU with the loss chunk of a large vocabulary;
+    it clips from the first step, so cfg.clip_from must be None."""
+    if cfg.clip_from is not None:
+        raise ValueError('_cpt_step clips from the first step; clip_from '
+                         f'must be None, not {cfg.clip_from}')
+    nll = 0.0
+    for mb in micro_batches:
+        ctx = d2l.PackCtx(mb['doc_ids'], mb['pos_ids'])
+        with torch.autocast(mb['input_ids'].device.type, torch.bfloat16,
+                            enabled=cfg.dtype == 'bf16'):
+            H, W = model(mb['input_ids'], ctx, return_hidden=True)
+            loss, _, part = d2l.chunked_lm_loss_and_nll(
+                H, W, mb['labels'], chunk=chunk, z_loss=cfg.z_loss)
+        (loss / n_valid).backward()
+        nll = nll + part.detach()
+    params = [p for g in optimizer.param_groups for p in g['params']]
+    norm = torch.nn.utils.clip_grad_norm_(params, cfg.clip or math.inf)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    return dict(loss=nll / n_valid, grad_norm=norm,
+                clipped=norm > (cfg.clip or math.inf))
+
+def _arch_of(model, T):
+    """The Arch of a PackedGPT at sequence length T."""
+    c = model.config()
+    return d2l.Arch(c['num_blks'], c['num_hiddens'], c['num_heads'],
+                    c['num_kv_heads'], c['head_dim'], c['ffn_hidden'],
+                    c['vocab_size'], T, c['rope_theta'], c['qk_norm'],
+                    c['tie_embeddings'])
+
+def _cpt_r2_files():
+    """(preset, final bf16 checkpoint, plateau state) of the T1 base: the
+    reference run's (committed, else its job folder), else the t1 run's."""
+    for preset, key, last, plateau in (
+            ('r2', 'lm-r2-s6000-v1', 6000, 5100),
+            ('t1', 'lm-r2t1-s1526-v1', 1526, 1297)):
+        state_key = key.replace(f's{last}', f's{plateau}-state')
+        job = os.path.join(d2l._job_root(), f'{preset}-s0')
+        with d2l._quiet():
+            ckpt = (d2l.download_keyed(key) if key in d2l.DATA_HUB else
+                    os.path.join(job, 'ckpt', f's{last}.safetensors'))
+            state = (d2l.download_keyed(state_key) if state_key in
+                     d2l.DATA_HUB else d2l._state_path(job, plateau))
+        if os.path.isdir(state):
+            state = next(os.path.join(state, f) for f in sorted(
+                os.listdir(state)) if f.endswith('.pt'))
+        if os.path.exists(ckpt) and os.path.exists(state):
+            return preset, ckpt, state
+    raise FileNotFoundError('the T1 arms start from the reference run (or '
+                            "the t1 run): neither one's final checkpoint "
+                            'and plateau state are available')
+
+def _cpt_base(cfg, dtype=torch.float32, device='cpu'):
+    """(model, AdamW state or None, the base run's peak rate, label) of an
+    arm's starting point: Qwen3-0.6B-Base, or the reference model's final
+    checkpoint (fresh moments) or its plateau state (its weights, with its
+    moments restored unless cfg['moments'] is 'fresh')."""
+    if cfg['tier'] == 't2':
+        with d2l._quiet():
+            q = d2l.load_qwen3(cfg['base'], dtype=dtype, device=device)
+        return d2l.PackedGPT.adopt(q), None, None, ''
+    preset, ckpt, state_path = _cpt_r2_files()
+    label = '' if preset == 'r2' else 't1 preset'
+    if cfg.get('start') == 'plateau':
+        state = torch.load(state_path, map_location='cpu',
+                           weights_only=False)
+        model = d2l.PackedGPT.from_arch(d2l.Arch(**state['cfg']['arch']))
+        model.load_state_dict(state['model'])
+        optim = (None if cfg.get('moments', 'restored') == 'fresh'
+                 else state['optim'])
+        return (model.to(device, dtype), optim, state['cfg']['peak_lr'],
+                label)
+    model = d2l._load_bf16(ckpt, dtype, device)
+    return model, None, d2l.r2_config(preset).peak_lr, label
+
+def _cpt_job(cfg):
+    return os.path.join(d2l._job_root(), 'cpt',
+                        f'{cfg["tier"]}-{_arm_slug(cfg["arm"])}')
+
+def _file_id(path):
+    """sha1 of a file's size and its first and last MiB: quick, and enough
+    to tell two trainings of one architecture apart."""
+    import hashlib
+    size = os.path.getsize(path)
+    h = hashlib.sha1(str(size).encode())
+    with open(path, 'rb') as f:
+        h.update(f.read(2 ** 20))
+        f.seek(max(0, size - 2 ** 20))
+        h.update(f.read(2 ** 20))
+    return h.hexdigest()
+
+def _cpt_base_id(cfg):
+    """What an arm starts from: Qwen's pinned revision, or the T1 preset
+    and the identity of its final checkpoint or plateau state."""
+    if cfg['tier'] == 't2':
+        return [cfg['base'], d2l.HF_REVISIONS[cfg['base']]]
+    preset, ckpt, state = _cpt_r2_files()
+    return [preset, _file_id(state if cfg.get('start') == 'plateau'
+                             else ckpt)]
+
+def _cpt_identity(cfg):
+    """The record of an arm in its job folder: configuration, base and
+    data (_cpt_data_id), so a folder trained on another corpus is
+    refused."""
+    return dict(config=d2l._jsonable(cfg), base=_cpt_base_id(cfg),
+                data=_cpt_data_id(cfg['tier']))
+
+def _cpt_check_job(job, ident, name='DONE'):
+    """Whether job holds file name; raise if that file records another
+    arm (configuration or starting point) than ident."""
+    path = os.path.join(job, name)
+    if not os.path.exists(path):
+        return False
+    with open(path) as f:
+        stored = json.load(f)
+    d = d2l._config_diff(ident, {k: stored.get(k) for k in ident})
+    if d:
+        raise ValueError(f'{job} holds another arm ({d[0]}: {d[2]!r}, this '
+                         f'arm has {d[1]!r}); move the folder away to '
+                         'retrain it')
+    return True
+
+def _cpt_check_disk(cfg):
+    """Refuse to start an arm with less than _CPT_MIN_FREE_GB free."""
+    path = os.path.abspath(d2l._job_root())
+    while not os.path.exists(path):
+        path = os.path.dirname(path)
+    free = shutil.disk_usage(path).free / 2 ** 30
+    need = _CPT_MIN_FREE_GB[cfg['tier']]
+    if free < need:
+        raise OSError(f'{free:.0f} GiB free under {path}; a {cfg["tier"]} '
+                      f'arm starts with at least {need} GiB')
+
+def _cpt_train(model, mix, sets, cfg, job, optim_state=None, peak=None,
+               tokenizer=None, suite=None, stop=None):
+    """Train one arm (resumable in job; at most `stop` steps): the log
+    rows, with the interim losses on the evaluation grid (unless
+    cfg['evaluate'] is False); arm A's suite at its suite step and the
+    equal-token per-document losses go to files in job."""
+    dev = next(model.parameters()).device
+    T = cfg['seq_len']
+    pc = d2l.PretrainConfig(
+        f'cpt-{_arm_slug(cfg["arm"])}', _arch_of(model, T), cfg['steps'],
+        cfg['global_batch'], cfg['micro_batch'], peak, cfg['warmup'], 0,
+        z_loss=cfg['z_loss'], compile=dev.type == 'cuda', probe_every=0,
+        stats_every=0, val_every=0, ckpt_steps=(cfg['steps'],),
+        state_every=50, seed=cfg['data_seed'], out_dir=job)
+    run = d2l._PretrainRun(model, mix, pc, None, 'auto')
+    if run.start == 0 and optim_state is not None:  # the plateau's moments
+        run.optimizer.load_state_dict(optim_state)
+    grid = (set(_cpt_eval_steps(cfg['steps'], cfg['tier']))
+            if cfg.get('evaluate', True) else set())
+    step0 = os.path.join(job, 'step0.json')
+    if grid and run.start == 0:  # the arm's own start: the bump's baseline
+        losses = _set_losses(_cpt_docs(run.raw, sets, T, _CPT_EVAL_TOKENS))
+        with open(step0 + '.tmp', 'w') as f:
+            json.dump(losses, f)
+        os.replace(step0 + '.tmp', step0)
+    for seg in run.segments():
+        for step in range(seg.start, min(seg.total, stop or seg.total)):
+            lr = _cpt_lr(step, cfg, peak)
+            for group in run.optimizer.param_groups:
+                group['lr'] = lr
+            t0 = time.perf_counter()
+            batch, micro, n_valid = run.batch(step)
+            t1 = time.perf_counter()
+            out = _cpt_step(run.model, run.optimizer, micro, pc, n_valid)
+            done = step + 1
+            row = dict(step=done, tokens=done * run.step_tokens, lr=lr,
+                       domain_tokens=_mix_tokens(mix, done, (0,)), **out)
+            if done in grid:
+                row.update(_set_losses(_cpt_docs(run.raw, sets, T,
+                                                 _CPT_EVAL_TOKENS)))
+            if done == cfg.get('equal_step'):
+                d2l._write_result(os.path.join(job, 'equal.json.gz'),
+                                  'json-table', _cpt_docs(
+                                      run.raw, sets, T, _CPT_FULL_TOKENS),
+                                  dict(config=None, label=''))
+            if done == cfg.get('suite_step'):
+                d2l._write_result(os.path.join(job, 'suite.json.gz'),
+                                  'json-table', _suite_items(
+                                      suite, run.raw, tokenizer),
+                                  dict(config=None, label=''))
+            run.record(seg, row, batch, None, t1 - t0, t0)
+            if run.stopped(row):
+                raise FloatingPointError(f'{job}: non-finite loss at '
+                                         f'step {done}')
+    return run.finish()
+
+def _cpt_mix(shards, cfg):
+    """The arm's MixStream: reasoning-trace and replay windows in the
+    shares (1 - r, r), the data seed for streams and mixture (the book is
+    never trained). An arm sees each window at most once: a stream that
+    the arm's cfg['steps'] would wrap is refused."""
+    T, B, seed, r = (cfg['seq_len'], cfg['global_batch'], cfg['data_seed'],
+                     cfg['replay'])
+    keys = ('traces', 'replay')
+    streams = [d2l.PackedStream(shards[k], T, B, seed=seed) for k in keys]
+    mix = d2l.mix_streams(streams, (1 - r, r), B, seed=seed)
+    for key, s, n in zip(keys, streams, mix.cursors(cfg['steps'])):
+        if n > s.n_seq:
+            raise ValueError(f'{key}: {cfg["steps"]} steps take {n} windows '
+                             f'of {T} tokens, the stream has {s.n_seq}; an '
+                             'arm sees its data once')
+    return mix
+
+def _cpt_suite_n(tier):
+    return None if tier == 't2' else 2000  # T1: 2,000 items per task
+
+def _cpt_arm_run(cfg):
+    """Train one arm (or read its finished job folder): {log, equal,
+    suite, peak_lr, gib, tok_s, label}."""
+    job, ident = _cpt_job(cfg), _cpt_identity(cfg)
+    done = os.path.join(job, 'DONE')
+    if not _cpt_check_job(job, ident):
+        _cpt_check_job(job, ident, 'arm.json')  # resume only the same arm
+        _cpt_check_disk(cfg)
+        os.makedirs(job, exist_ok=True)
+        with open(os.path.join(job, 'arm.json'), 'w') as f:
+            json.dump(ident, f)
+        dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        torch._dynamo.reset()  # one process trains several arms: compile
+        model, optim, old_peak, label = _cpt_base(cfg, device=dev)  # anew
+        model.train()
+        peak = cfg['peak_lr'] if cfg['peak_lr'] is not None else old_peak
+        shards = cpt_data(cfg['tier']).shards
+        tok = suite = None
+        if cfg['suite_step']:
+            tok, suite = _cpt_tokenizer(cfg['tier']), _cpt_suite(
+                d2l.CPT_TASKS, n_max=_cpt_suite_n(cfg['tier']))
+        if dev.type == 'cuda':
+            torch.cuda.reset_peak_memory_stats(dev)
+        with d2l._quiet():
+            _cpt_train(model, _cpt_mix(shards, cfg), shards, cfg, job,
+                       optim, peak, tok, suite)
+        gib = (torch.cuda.max_memory_allocated(dev) / 2 ** 30
+               if dev.type == 'cuda' else float('nan'))
+        with open(done, 'w') as f:
+            json.dump(dict(ident, peak_lr=peak, gib=gib, label=label), f)
+        shutil.rmtree(os.path.join(job, 'state'), ignore_errors=True)
+        del model
+        d2l.lm_free()
+    with open(done) as f:
+        info = json.load(f)
+    log = d2l._read_job_logs(job)
+    step0 = os.path.join(job, 'step0.json')
+    if os.path.exists(step0):  # the evaluation before the first update
+        with open(step0) as f:
+            log = pd.concat([pd.DataFrame([dict(
+                step=0, tokens=0, domain_tokens=0, **json.load(f))]), log],
+                            ignore_index=True)
+    read = lambda name: (d2l._read_result(os.path.join(job, name),
+                                          'json-table')
+                         if os.path.exists(os.path.join(job, name))
+                         else pd.DataFrame())
+    steady = log.loc[log['step'] > 20, 'tok_s']
+    return dict(log=log, equal=read('equal.json.gz'),
+                suite=read('suite.json.gz'), peak_lr=info['peak_lr'],
+                gib=info['gib'], tok_s=float(steady.median()),
+                label=info['label'])
+
+def _part(p):
+    """A part as a dict, whether computed or read back from its file."""
+    return p._asdict() if hasattr(p, '_asdict') else dict(p)
+
+def _cpt_merge(parts, cfgs):
+    """CptRuns from the arms' parts {arm: part}: the base and each arm's
+    final weights on the full evaluation sets and the suite, and at T2 on
+    GSM8K in two formats."""
+    cfg0 = next(iter(cfgs.values()))
+    tier, T = cfg0['tier'], cfg0['seq_len']
+    dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    shards, tok = cpt_data(tier).shards, _cpt_tokenizer(tier)
+    suite = _cpt_suite(d2l.CPT_TASKS, n_max=_cpt_suite_n(tier))
+    torch._dynamo.reset()
+    base, _, _, label = _cpt_base(dict(cfg0, start='final'),
+                                  torch.bfloat16, dev)
+    base_docs = _cpt_docs(base, shards, T, _CPT_FULL_TOKENS)
+    interim = _set_losses(_cpt_docs(base, shards, T, _CPT_EVAL_TOKENS))
+    logs = [pd.DataFrame([dict(arm='base', step=0, tokens=0,
+                               domain_tokens=0, **interim)])]
+    items = [_suite_items(suite, base, tok).assign(arm='base', step=0)]
+    del base
+    d2l.lm_free()
+    rows = [dict(arm='base', steps=0, domain_tokens=0,
+                 **_set_losses(base_docs))]
+    docs, equal = [], []
+    for arm, cfg in cfgs.items():
+        p = _part(parts[arm])
+        if not _cpt_check_job(_cpt_job(cfg), _cpt_identity(cfg)):
+            raise FileNotFoundError(f'{_cpt_job(cfg)}: arm {arm} not done')
+        path = os.path.join(_cpt_job(cfg), 'ckpt',
+                            f's{cfg["steps"]}.safetensors')
+        model = d2l._load_bf16(path, device=dev)
+        d = _cpt_docs(model, shards, T, _CPT_FULL_TOKENS)
+        docs.append(d.assign(arm=arm))
+        items.append(_suite_items(suite, model, tok).assign(
+            arm=arm, step=cfg['steps']))
+        del model
+        d2l.lm_free()
+        log = p['log']
+        rows.append(dict(arm=arm, peak_lr=p['peak_lr'], replay=cfg['replay'],
+                         steps=cfg['steps'], domain_tokens=int(
+                             log['domain_tokens'].iloc[-1]),
+                         tok_s=p['tok_s'], gib=p['gib'], **_set_losses(d)))
+        logs.append(log.assign(arm=arm))
+        if len(p['equal']):
+            s = cfg['equal_step']
+            equal.append(dict(arm=arm, step=s, domain_tokens=int(log.loc[
+                log['step'] == s, 'domain_tokens'].iloc[0]),
+                **_set_losses(p['equal'])))
+        if len(p['suite']):
+            items.append(p['suite'].assign(arm=arm, step=cfg['suite_step']))
+    items = pd.concat(items, ignore_index=True)
+    final = items[items['step'].isin([0, cfg0['steps']])]
+    table = pd.DataFrame(rows)
+    table['suite'] = table['arm'].map(suite_mean(final, by=('arm',)))
+    C = _CPT_COLUMNS
+    gsm = (_cpt_gsm8k_all(cfgs) if tier == 't2'
+           else pd.DataFrame(columns=C['gsm8k']))
+    for col, fmt, key in (('gsm8k_completion', 'completion', 'score'),
+                          ('gsm8k_chat', 'chat', 'score'),
+                          ('gsm8k_forced', 'chat', 'forced')):
+        acc = gsm[gsm['format'] == fmt].groupby('arm')[key].mean()
+        table[col] = table['arm'].map(acc)
+    return CptRuns(table.reindex(columns=C['table']),
+                   pd.concat(logs, ignore_index=True).reindex(
+                       columns=C['logs']),
+                   base_docs, pd.concat(docs, ignore_index=True)[C['docs']],
+                   pd.DataFrame(equal, columns=C['equal']),
+                   items[C['items']], gsm, label)
+
+def _cpt_config(arms, base, tokens, seq_len, batch_tokens, warmup=10,
+                final_frac=0.1):
+    """The configuration stored with a cpt_arms result (data included;
+    T2 also the GSM8K settings, which only T2 scores)."""
+    tier = 't2' if base.startswith('Qwen/') else 't1'
+    out = dict(arms=arms, base=base, tokens=tokens, seq_len=seq_len,
+               batch_tokens=batch_tokens, warmup=warmup,
+               final_frac=final_frac, data=_cpt_data_id(tier))
+    return dict(out, gsm8k=_cpt_gsm8k_settings()) if tier == 't2' else out
+
+def cpt_arms(arms, base, tokens, seq_len, batch_tokens, warmup=10,
+             final_frac=0.1):
+    """Continue base on reasoning traces with a replay share of
+    FineWeb-Edu (the book is evaluated, never trained), one run per arm,
+    and evaluate it: CptRuns(table, logs, base_docs, docs, equal, items,
+    gsm8k, label). arms = {name: dict(peak_lr, replay, data_seed[, warmup,
+    start, schedule, moments])}; peak_lr None is the base run's own peak;
+    start 'plateau' starts from the reference run's plateau state instead
+    of its final checkpoint, with its AdamW moments restored unless
+    moments is 'fresh'; schedule 'cosine' (to final_frac of the peak) or
+    'linear' (to zero). base 'Qwen/Qwen3-0.6B-Base' (T2: one regeneration
+    per arm, cpt-qwen-A, -B, -C, -A2, merged with GSM8K by cpt-qwen-evals)
+    or 'r2' (T1: the regeneration cpt-t1). Otherwise the committed result,
+    whose stored configuration, data included, must match; while the Qwen
+    arms are pending, the T1 arms under a printed label."""
+    config = _cpt_config(arms, base, tokens, seq_len, batch_tokens,
+                         warmup, final_frac)
+    data = config['data']
+    cfgs = _cpt_configs(arms, base, tokens, seq_len, batch_tokens, warmup,
+                        final_frac)
+    if not base.startswith('Qwen/'):
+        res = d2l._pretrain_result('cpt-t1', lambda: _cpt_merge(
+            {a: _cpt_arm_run(c) for a, c in cfgs.items()}, cfgs), config)
+    else:
+        missing = set(arms) - set(_CPT_QWEN_NAMES)
+        if missing:
+            raise ValueError(f'no regeneration name for arms {missing}')
+        parts = {_CPT_QWEN_NAMES[a]: (lambda c=c: _cpt_arm_run(c),
+                                      dict(c, data=data))
+                 for a, c in cfgs.items()}
+        names = {_CPT_QWEN_NAMES[a]: a for a in cfgs}
+        res = d2l._pretrain_merged(
+            'cpt-qwen-evals', parts, lambda r: _cpt_merge(
+                {names[k]: v for k, v in r.items()}, cfgs), config,
+            fallback=('cpt-t1', _cpt_config(**_cpt_t1_call())))
+    return d2l._show_label(d2l._as_tuple(CptRuns, res, _CPT_COLUMNS))
+
+def cpt_probe(micro_batches=(1, 2), steps=15, warmup=3):
+    """The D2 probe of a T2 arm (arm A's configuration) on one GPU, per
+    micro-batch size: peak GiB reserved, median seconds per step after
+    compilation, tokens/s and the projected hours of a 305-step arm (no
+    evaluations), as a DataFrame."""
+    import tempfile
+    rows = []
+    dev = torch.device('cuda')
+    for m in micro_batches:
+        cfg = dict(_cpt_configs(**_cpt_qwen_call())['A'], micro_batch=m,
+                   evaluate=False, equal_step=None, suite_step=None)
+        torch._dynamo.reset()
+        model = _cpt_base(cfg, device=dev)[0].train()
+        shards = _cpt_qwen_shards()
+        torch.cuda.reset_peak_memory_stats(dev)
+        os.makedirs(d2l._job_root(), exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(dir=d2l._job_root()) as job, \
+                    d2l._quiet():
+                log = _cpt_train(model, _cpt_mix(shards, cfg), shards, cfg,
+                                 job, peak=cfg['peak_lr'],
+                                 stop=steps + warmup)
+            t = float(log['step_s'].iloc[warmup:].median())
+        except torch.OutOfMemoryError:
+            t = math.nan  # the row says so: gib is the card's limit
+        B, T = cfg['global_batch'], cfg['seq_len']
+        rows.append(dict(micro_batch=m, gib=torch.cuda.max_memory_reserved(
+            dev) / 2 ** 30, step_s=t, tok_s=B * T / t,
+                         arm_hours=cfg['steps'] * t / 3600))
+        del model
+        torch._dynamo.reset()
+        d2l.lm_free()
+    return pd.DataFrame(rows)
+
+def plot_cpt_curves(runs, thin=('A′', 'A″')):
+    """Held-out trace, general and held-out book loss against tokens, one
+    panel each, per arm (the arms in `thin` as thin lines), with the base's
+    loss as a dashed line.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    fig, axes = d2l.plt.subplots(1, 3, figsize=(8, 2.6))
+    logs = runs.logs.dropna(subset=['domain_loss'])
+    base = logs[logs['arm'] == 'base']
+    arms = [a for a in dict.fromkeys(logs['arm']) if a != 'base']
+    for ax, s in zip(axes, ('domain', 'general', 'book')):
+        for i, arm in enumerate(arms):
+            g = logs[logs['arm'] == arm]
+            ax.plot(g['tokens'] / 1e6, g[f'{s}_loss'], color=f'C{i}',
+                    lw=0.8 if arm in thin else 1.6, label=arm)
+        if len(base):
+            ax.axhline(base[f'{s}_loss'].iloc[0], color='black', ls='--',
+                       lw=1)
+        ax.set_xlabel('tokens (millions)')
+        ax.set_title(dict(domain='held-out traces', general='FineWeb-Edu',
+                          book='held-out book')[s], fontsize=10)
+    axes[0].set_ylabel('nats per token')
+    if axes[0].get_legend_handles_labels()[0]:  # none while pending
+        axes[0].legend(fontsize=8)
+    fig.tight_layout()
+
+Estimate = collections.namedtuple('Estimate', ['value', 'lo', 'hi', 'note',
+                                               'ref'], defaults=('',))
+
+def _estimate(x, note='', ref=''):
+    """Estimate from replicates whose last entry is the point estimate.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    if note:
+        return Estimate(math.nan, math.nan, math.nan, note, ref)
+    lo, hi = np.percentile(x[:-1], [2.5, 97.5])
+    return Estimate(float(x[-1]), float(lo), float(hi), '', ref)
+
+def frontier_excess(fg, arm='B', chord=('C', 'A')):
+    """arm's domain gain minus the no-replay reference at arm's
+    forgetting, in nats per token: an Estimate (value, lo, hi, note, ref)
+    with the 95% interval from the document resamples of forgetting_gain
+    (fg.attrs['draws']); ref names the reference. chord = (low, high) are
+    two no-replay arms, low forgetting less. A no-replay frontier through
+    the base (no gain, no forgetting) is concave, so between low's and
+    high's forgetting the chord from low to high lies on or under it, and
+    below low's forgetting so does the segment from the base to low: arm
+    is measured against the chord, or against the segment if it forgets
+    less than low (point estimates decide). Above high's forgetting
+    nothing measured bounds the frontier, and at no forgetting (arm's
+    point estimate <= 0) the segment's extension bounds it from above, not
+    below: there the note says there is no verdict. A note also when an arm is missing, high does not forget more
+    than low, or the reference's span of forgetting is not resolved from
+    0 (its replicates would divide by about 0)."""
+    low, high = chord
+    draws = fg.attrs.get('draws', {})
+    if not {arm, low, high} <= set(draws):
+        missing = sorted({arm, low, high} - set(draws))
+        return _estimate(None, f'needs arm {", ".join(missing)}: not in '
+                         'this result')
+    g, f = (lambda a: draws[a]['gain']), (lambda a: draws[a]['forget'])
+    resolved = lambda x: np.percentile(x[:-1], 2.5) > 0
+    if f(high)[-1] <= f(low)[-1]:
+        return _estimate(None, f'{high} forgets no more than {low}: no '
+                         'chord')
+    if f(arm)[-1] <= 0:  # the segment's extension bounds from above there
+        return _estimate(None, f'{arm} does not forget (outside the '
+                         'measured no-replay range): no verdict')
+    if f(arm)[-1] > f(high)[-1]:
+        return _estimate(None, f"{arm}'s forgetting is outside the measured "
+                         f"no-replay range (above {high}'s): no verdict")
+    if f(arm)[-1] >= f(low)[-1]:
+        span = f(high) - f(low)
+        if not resolved(span):
+            return _estimate(None, f'{high} minus {low} forgetting is not '
+                             'resolved from 0: the chord is undefined')
+        ref = g(low) + (g(high) - g(low)) * (f(arm) - f(low)) / span
+        return _estimate(g(arm) - ref, ref=f'{low} → {high} chord')
+    if not resolved(f(low)):
+        return _estimate(None, f"{low}'s forgetting is not resolved from 0: "
+                         'the segment is undefined')
+    return _estimate(g(arm) - g(low) * f(arm) / f(low),
+                     ref=f'base → {low} segment')
+
+def replay_fractions(fg, arm='B', of='A'):
+    """arm's domain gain and forgetting as fractions of arm `of`'s: two
+    Estimates (kept, forgot) from the same document resamples (a paired
+    ratio), or with a note when an arm is missing."""
+    draws = fg.attrs.get('draws', {})
+    if not {arm, of} <= set(draws):
+        missing = sorted({arm, of} - set(draws))
+        note = f'{arm} against {of}: needs arm {", ".join(missing)}'
+        return _estimate(None, note), _estimate(None, note)
+    return tuple(_estimate(draws[arm][k] / draws[of][k])
+                 for k in ('gain', 'forget'))
+
+def plot_tradeoff(fg, chord=('C', 'A')):
+    """Domain gain against forgetting with 95% intervals per arm, the base
+    at the origin, and the no-replay lower bound through the chord's arms
+    (the segment from the base to the low arm, then the chord to the high
+    arm), as a dashed line when both arms are there."""
+    fig, ax = d2l.plt.subplots(figsize=(4.2, 3.2))
+    ax.plot([0], [0], 'ks')
+    ax.annotate('base', (0, 0), xytext=(6, -10), textcoords='offset points',
+                fontsize=9)
+    for i, r in enumerate(fg.itertuples()):
+        ax.errorbar(r.forget, r.gain, xerr=[[r.forget - r.forget_lo],
+                                            [r.forget_hi - r.forget]],
+                    yerr=[[r.gain - r.gain_lo], [r.gain_hi - r.gain]],
+                    fmt='o', color=f'C{i}', capsize=2, label=r.arm)
+    ends = fg.set_index('arm').reindex(list(chord))
+    if ends[['gain', 'forget']].notna().all().all():
+        ax.plot([0, *ends['forget']], [0, *ends['gain']], color='black',
+                ls='--', lw=1)
+    ax.axhline(0, color='black', lw=0.6)
+    ax.axvline(0, color='black', lw=0.6)
+    ax.set_xlabel('forgetting (nats/token)')
+    ax.set_ylabel('trace gain (nats/token)')
+    if ax.get_legend_handles_labels()[0]:  # none while pending
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+
+def early_gaps(runs, pairs, seeds, within=40):
+    """General-loss gaps over steps 1 to `within` (nats per token), at
+    the evaluation steps the arms share: per pair (a, b) the largest
+    a - b and its step; for `seeds` (one configuration, other data orders)
+    the largest difference between any two of them and its step, the
+    yardstick. Defined whether or not an arm has a transient (claims 8b
+    and 8c, F21 review finding 3: rewarm_bump is NaN for a loss still
+    rising at the window's end). A DataFrame comparison / gap / step; a
+    comparison with an arm missing is left out."""
+    logs = runs.logs.dropna(subset=['general_loss'])
+    logs = logs[(logs['step'] > 0) & (logs['step'] <= within)]
+    loss = logs.pivot_table(index='step', columns='arm',
+                            values='general_loss')
+    rows = []
+    for a, b in pairs:
+        d = (loss[a] - loss[b]).dropna() if {a, b} <= set(loss) else ()
+        if len(d):
+            rows.append(dict(comparison=f'{a} − {b}', gap=d.max(),
+                             step=int(d.idxmax())))
+    L = loss[[a for a in seeds if a in loss]].dropna()
+    if L.shape[1] >= 2 and len(L):
+        spread = L.max(axis=1) - L.min(axis=1)
+        rows.append(dict(comparison=f"between {seeds[0]}'s seeds",
+                         gap=spread.max(), step=int(spread.idxmax())))
+    return pd.DataFrame(rows, columns=['comparison', 'gap', 'step'])
+
+SmolTrajectory = collections.namedtuple(
+    'SmolTrajectory', ['table', 'bpb', 'items', 'docs', 'answers', 'label'])
+
+SMOLLM3_TASKS = ('hellaswag', 'arc_easy', 'arc_challenge', 'piqa',
+                 'winogrande', 'mmlu')
+
+_SMOLLM3 = {  # name: (row label, tokens seen in billions)
+    'stage1': ('stage 1 end', 3_440_000 * 2_359_296 / 1e9),
+    'stage2': ('stage 2 end', 4_200_000 * 2_359_296 / 1e9),
+    'stage3': ('stage 3 end', 4_720_000 * 2_359_296 / 1e9),
+    'lc32k': ('LC 32K', 4_740_000 * 2_359_296 / 1e9),
+    'lc64k': ('LC 64K', 4_760_000 * 2_359_296 / 1e9),
+    'mid': ('mid-training', 4_760_000 * 2_359_296 / 1e9 + 140)}
+
+_SMOLLM3_DOMAINS = ('web', 'science', 'book', 'traces')
+
+_SMOLLM3_TEMPS = (0.8, 1.0, 1.25, 1.5, 2.0)  # the calibration grid
+
+_SMOLLM3_CTX = 2048  # window of the bits per byte; a trace's one window
+
+_SMOLLM3_ANSWERS = {  # task: its items and what score_gsm8k is given
+    # decoding: the Qwen arms' (chat sampled with a seed per item, 8-shot
+    # greedy; author ruling 2026-12-09)
+    'gsm8k': dict(n=500, seed=0, budget=dict(completion=256, chat=4096),
+                  force=32, batch=dict(completion=32, chat=32, force=8),
+                  decoding=_CPT_GSM8K['decoding'],
+                  ids='e5e6d8e76651b2a68b27a087609cf599f911f941'),
+    'gsm-symbolic': dict(instances=5, budget=dict(completion=256,
+                                                  chat=4096),
+                         force=32, batch=dict(completion=32, chat=32,
+                                              force=8),
+                         decoding=_CPT_GSM8K['decoding']),
+    'math500': dict(budget=dict(completion=1024, chat=8192), force=32,
+                    batch=dict(completion=16, chat=16, force=8),
+                    decoding=_CPT_GSM8K['decoding'],
+                    sample_seed='crc32(math500:{id})',  # _math500_seed
+                    source='6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be',
+                    shots='e502abc0c18a67c2025882abd60918552e37fd51',
+                    ids='6f7c68ad46438322803ded5d83d43a21082926e7')}
+
+_SMOLLM3_RUNGS = {  # conditional regeneration: (task, checkpoints)
+    'smollm3-math-2': ('math500', ('stage3',)),
+    'smollm3-math-4': ('math500', ('lc64k',)),
+    'smollm3-math-5': ('math500', ('mid',)),
+    'smollm3-symbolic': ('gsm-symbolic', ('lc64k', 'mid'))}
+
+_MATH_SCORER = dict(  # per format: raise when math_value or its rules change
+    completion=4,  # 3: stops at the chat marks (run 4), as GSM8K's;
+    # 4: lenient answer forms (math_prediction_value, _math_box)
+    chat=3)  # math_chat_answer, the box, forcing; 3: lenient answer forms
+
+_BPB_SCORER = 1  # raise when _scored_doc, _doc_stats or _logit_stats change
+
+_SMOLLM3_CLOZE = dict(tasks=list(SMOLLM3_TASKS), n_task=dict(mmlu=2000),
+                      subset_seed=0)  # the cloze suite (_cpt_suite's seed)
+
+_SMOLLM3_V1_PINS = {  # the revisions lm-smollm3-trajectory-v1 scored
+    'stage1': 'd07a5a83dd011f3f084e9d2f1b47f51e524ca8d4',
+    'stage2': 'eebe6fccea5aa05cf48b0e630d10eeee97f92fc5',
+    'stage3': '20e7817e636d6b1f63cffbee0f384721b1f4bb67',
+    'lc32k': '24cc7e71eb21218315ef02c257b192cdd263b302',
+    'lc64k': 'd4d10f417b85b7e385c163118183748bd67a34f6',
+    'mid': '0485ec16b618f88f6dbb27b23dbdecca1d6a1cdd'}
+
+_MINERVA_DEMOS = [  # the 4-shot MATH prompt after Lewkowycz et al. (2022)
+    ('Find the domain of the expression  $\\frac{\\sqrt{x-2}}'
+     '{\\sqrt{5-x}}$.',
+     'The expressions inside each square root must be non-negative. '
+     'Therefore, $x-2 \\ge 0$, so $x\\ge2$, and $5 - x \\ge 0$, so '
+     '$x \\le 5$. Also, the denominator cannot be equal to zero, so '
+     '$5-x>0$, which gives $x<5$. Therefore, the domain of the expression '
+     'is $\\boxed{[2,5)}$.\nFinal Answer: The final answer is $[2,5)$. I '
+     'hope it is correct.'),
+    ('If $\\det \\mathbf{A} = 2$ and $\\det \\mathbf{B} = 12,$ then find '
+     '$\\det (\\mathbf{A} \\mathbf{B}).$',
+     'We have that $\\det (\\mathbf{A} \\mathbf{B}) = (\\det \\mathbf{A})'
+     '(\\det \\mathbf{B}) = (2)(12) = \\boxed{24}.$\nFinal Answer: The '
+     'final answer is $24$. I hope it is correct.'),
+    ('Terrell usually lifts two 20-pound weights 12 times. If he uses two '
+     '15-pound weights instead, how many times must Terrell lift them in '
+     'order to lift the same total weight?',
+     'If Terrell lifts two 20-pound weights 12 times, he lifts a total of '
+     '$2\\cdot 12\\cdot20=480$ pounds of weight.  If he lifts two 15-pound '
+     'weights instead for $n$ times, he will lift a total of '
+     '$2\\cdot15\\cdot n=30n$ pounds of weight.  Equating this to 480 '
+     'pounds, we can solve for $n$:\n\\begin{align*}\n30n&=480\\\\\n'
+     '\\Rightarrow\\qquad n&=480/30=\\boxed{16}\n\\end{align*}\nFinal '
+     'Answer: The final answer is $16$. I hope it is correct.'),
+    ('If the system of equations\n\n\\begin{align*}\n6x-4y&=a,\\\\\n'
+     '6y-9x &=b.\n\\end{align*}has a solution $(x, y)$ where $x$ and $y$ '
+     'are both nonzero, find $\\frac{a}{b},$ assuming $b$ is nonzero.',
+     'If we multiply the first equation by $-\\frac{3}{2}$, we obtain\n\n'
+     '$$6y-9x=-\\frac{3}{2}a.$$Since we also know that $6y-9x=b$, we have'
+     '\n\n$$-\\frac{3}{2}a=b\\Rightarrow\\frac{a}{b}=\\boxed{-\\frac{2}'
+     '{3}}.$$\nFinal Answer: The final answer is $-\\frac{2}{3}$. I hope '
+     'it is correct.')]
+
+def _smollm3_call():
+    return dict(names=('stage1', 'stage2', 'stage3', 'lc32k', 'lc64k',
+                       'mid'))
+
+def _bpb_texts(n=500):
+    """{domain: texts}: the first n FineWeb-Edu validation documents, the
+    first n of peS2o's validation file 0, every held-out book section,
+    and the held-out reasoning-trace conversations rendered with chatml
+    (traces).
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    import gzip
+    from huggingface_hub import hf_hub_download
+    root = d2l.reference_shards('val').root
+    with gzip.open(os.path.join(root, 'val.jsonl.gz'), 'rt') as f:
+        web = [json.loads(line)['text'] for _, line in zip(range(n), f)]
+    _, repo, rev, _ = d2l.PRETRAIN_SOURCES['pes2o']
+    with d2l._quiet():
+        path = hf_hub_download(repo, 'data/v2/validation-00000-of-00002.'
+                               'json.gz', repo_type='dataset', revision=rev)
+    with gzip.open(path, 'rt') as f:
+        science = [json.loads(line)['text'] for _, line in zip(range(n), f)]
+    traces = [chatml(m) for m in trace_conversations()['messages']]
+    return dict(web=web, science=science,
+                book=[t for _, t in book_split()[1]], traces=traces)
+
+def _smollm3_tokenizer(name):
+    """The pinned tokenizer of checkpoint name ('lc64k' or 'mid'), with
+    the config's clean_up_tokenization_spaces=True turned off (a BPE
+    tokenizer ignores it, and warns on every decode that does not say so)."""
+    import transformers
+    _, repo, rev, _ = d2l.PRETRAIN_SOURCES[f'smollm3-{name}']
+    with d2l._quiet():
+        return transformers.AutoTokenizer.from_pretrained(
+            repo, revision=rev, clean_up_tokenization_spaces=False)
+
+def _smollm3_load(name):
+    """Checkpoint name in bf16 on the GPU, quietly (no progress bars)."""
+    from transformers.utils import logging as hf_logging
+    _, repo, rev, _ = d2l.PRETRAIN_SOURCES[f'smollm3-{name}']
+    bars = hf_logging.is_progress_bar_enabled()
+    hf_logging.disable_progress_bar()  # a notebook shows them as widgets
+    try:
+        with d2l._quiet():
+            model, _ = d2l.load_hf(repo, revision=rev)
+    finally:
+        if bars:
+            hf_logging.enable_progress_bar()
+    return model
+
+def _scored_doc(tokenizer, text, limit=None):
+    """(ids, first, n_bytes) of a document read with no prefix token: its
+    token ids (no special tokens added; at most the first `limit`, fewer
+    when the limit falls inside a character), how many of them go
+    unscored at the start (the first token, which has no context, and the
+    next ones up to the end of the character it starts, as
+    _lm_unscored_head), and the UTF-8 bytes of the text the scored tokens
+    spell."""
+    dec = lambda x: tokenizer.decode(x, clean_up_tokenization_spaces=False)
+    ids = tokenizer(text, add_special_tokens=False)['input_ids']
+    spelled = text
+    if limit is not None and len(ids) > limit:
+        ids = ids[:limit]
+        while ids and not text.startswith(dec(ids)):  # a cut character
+            ids = ids[:-1]
+        spelled = dec(ids)
+    first = 1
+    while first < len(ids):
+        head = dec(ids[:first])
+        if text.startswith(head) or '\ufffd' not in head:
+            break
+        first += 1
+    head = dec(ids[:first]) if ids else ''
+    return ids, first, len(spelled.encode('utf-8')) - len(
+        head.encode('utf-8'))
+
+def _logit_stats(z, y, temps=_SMOLLM3_TEMPS):
+    """Per position of fp32 logits z (n, V) with targets y (n,): the NLL of
+    y at each temperature in temps (the logits divided by T before the
+    softmax), the entropy of the T = 1 distribution, and 1 where y is its
+    top-1 token: an (n, len(temps) + 2) tensor."""
+    logp = F.log_softmax(z, -1)
+    nll = [F.cross_entropy(z / t, y, reduction='none') for t in temps]
+    return torch.stack(nll + [-(logp.exp() * logp).sum(-1),
+                              (z.argmax(-1) == y).float()], 1)
+
+@torch.no_grad()
+def _doc_stats(model, docs, ctx_len=_SMOLLM3_CTX, stride=None,
+               batch_size=4, temps=_SMOLLM3_TEMPS):
+    """Per document (ids, first) of docs, summed over its scored targets
+    ids[first:]: the NLL at each temperature, the entropy and the top-1
+    count of _logit_stats, and the number of targets, as an array (n_docs,
+    len(temps) + 3). A Transformers model with a plain linear output layer
+    reads windows of ctx_len tokens advancing by stride (default
+    ctx_len // 2), every target scored once, as bits_per_byte does with no
+    boundary token; the scored positions are projected in fp32, 1,024 at
+    a time."""
+    stride = ctx_len // 2 if stride is None else stride
+    windows = []
+    for d, (seq, first) in enumerate(docs):
+        seq, done = list(seq), first - 1  # targets seq[first:done + 1] done
+        while done < len(seq) - 1:
+            end = min(max(ctx_len, done + 1) if done == first - 1
+                      else done + stride, len(seq) - 1)
+            start = max(end - ctx_len, 0)
+            windows.append((d, seq[start:end], seq[done + 1:end + 1]))
+            done = end
+    head = d2l._label_output_layer(model)
+    if head is None:
+        raise ValueError('needs a Transformers model with a linear head')
+    W = head.weight.float()
+    bias = None if head.bias is None else head.bias.float()
+    dev = next(model.parameters()).device
+    decoder = d2l._lm_unwrap(model).get_decoder()
+    out = np.zeros((len(docs), len(temps) + 3))
+    for s in range(0, len(windows), batch_size):
+        w = windows[s:s + batch_size]
+        T = max(len(x) for _, x, _ in w)
+        X = torch.tensor([x + [0] * (T - len(x)) for _, x, _ in w],
+                         device=dev)
+        mask = (torch.arange(T, device=dev) < torch.tensor(
+            [len(x) for _, x, _ in w], device=dev)[:, None]).long()
+        H = decoder(input_ids=X, attention_mask=mask,
+                    use_cache=False).last_hidden_state
+        H = torch.cat([H[k, len(x) - len(ys):len(x)]
+                       for k, (_, x, ys) in enumerate(w)])
+        y = torch.tensor([t for _, _, ys in w for t in ys], device=dev)
+        stats = torch.cat([_logit_stats(F.linear(
+            H[i:i + 1024].float(), W, bias), y[i:i + 1024], temps)
+            for i in range(0, len(y), 1024)]).cpu().numpy()
+        doc = np.concatenate([[d] * len(ys) for d, _, ys in w])
+        np.add.at(out, doc, np.concatenate(
+            [stats, np.ones((len(doc), 1))], 1))
+    return out
+
+def _stat_columns(temps=_SMOLLM3_TEMPS):
+    return [f'nll_t{t:g}' for t in temps] + ['entropy', 'top1', 'tokens']
+
+def _smollm3_docs(model, tokenizer, texts):
+    """Per document of texts {domain: texts} (each in NFC form): domain,
+    doc, bytes, the sums of _doc_stats and bpb (the T = 1 NLL in bits per
+    scored byte); a trace is its first _SMOLLM3_CTX tokens."""
+    import unicodedata
+    rows, docs = [], []
+    for dom, ts in texts.items():
+        for i, t in enumerate(ts):
+            ids, first, n_bytes = _scored_doc(
+                tokenizer, unicodedata.normalize('NFC', t),
+                _SMOLLM3_CTX if dom == 'traces' else None)
+            if len(ids) > first:
+                rows.append(dict(domain=dom, doc=i, bytes=n_bytes))
+                docs.append((ids, first))
+    out = pd.DataFrame(rows).join(pd.DataFrame(_doc_stats(model, docs),
+                                               columns=_stat_columns()))
+    out['tokens'] = out['tokens'].astype(np.int64)
+    out['bpb'] = out['nll_t1'] / (math.log(2) * out['bytes'])
+    return out
+
+def math_value(s):
+    """An answer that is a number, as a canonical string ('-5', '2/3',
+    '5/4' for 1.25): an integer, a decimal or a simple fraction (a/b,
+    \\frac{a}{b}, \\dfrac, \\tfrac, \\frac34; a sign before any of them),
+    after removing $ signs, LaTeX spacing (\\!, \\,, \\;) and thousands
+    separators (1,000 or 1{,}000); None for anything else (a unit, a
+    variable, a list, a root, pi)."""
+    from fractions import Fraction
+    if s is None:
+        return None
+    t = str(s).strip()
+    for junk in ('$', '\\!', '\\,', '\\;', '{,}'):
+        t = t.replace(junk, '' if junk != '{,}' else ',')
+    t = t.replace(' ', '').replace('\u2212', '-')
+    m = (re.fullmatch(r'(-?)\\[dt]?frac\{(-?\d+)\}\{(-?\d+)\}', t)
+         or re.fullmatch(r'(-?)\\[dt]?frac(\d)(\d)', t)
+         or re.fullmatch(r'(-?)(\d+)/(\d+)', t))
+    if m:
+        if int(m.group(3)) == 0:
+            return None
+        v = Fraction(int(m.group(2)), int(m.group(3)))
+        v = -v if m.group(1) else v
+    elif re.fullmatch(r'-?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?|-?\.\d+', t):
+        v = Fraction(t.replace(',', ''))
+    else:
+        return None
+    return str(v.numerator) if v.denominator == 1 else \
+        f'{v.numerator}/{v.denominator}'
+
+def math_prediction_value(s):
+    """math_value of a model's answer after removing what may follow or
+    precede a number in it: \\$ and \\%, a degree sign (^\\circ), a
+    trailing unit in \\text{}, \\mbox{} or \\mathrm{}, also squared or
+    cubed ('5\\text{ cm}' and '5 \\text{cm}^2' are 5), a word unit after
+    the closing $ ('$5$ cm'), a trailing period, one variable and '='
+    before the value ('x = 5') and a leading '+'. A mixed number, a list or
+    a second '=' stays None. References stay strict (math500_items keeps
+    only bare numbers)."""
+    if s is None:
+        return None
+    t = str(s).strip()
+    m = re.fullmatch(r'\$([^$]*)\$\s*[A-Za-z][A-Za-z ]*\.?', t)
+    t = m.group(1) if m else t  # '$5$ cm': the math before a word unit
+    for junk in ('\\$', '\\%', '%', '^\\circ', '^{\\circ}', '\\circ'):
+        t = t.replace(junk, '')
+    t = re.sub(r'(?<=[\d}.])\s*\\(?:text|textrm|mbox|mathrm)\s*\{[^{}]*\}'
+               r'(?:\^\{?[23]\}?)?\s*\$?\s*$', '', t.strip())
+    t = t.strip().rstrip('.').strip()
+    t = re.sub(r'^[A-Za-z]\s*=\s*', '', t)  # one variable: 'x = 5'
+    t = re.sub(r'^\+\s*(?=[\d.\\])', '', t)
+    return math_value(t)
+
+def _math_box(text):
+    """The content of the last \\boxed{} of text ('\\boxed {5}' too), or
+    None."""
+    return d2l.extract_answer(re.sub(r'\\boxed\s+\{', r'\\boxed{', text),
+                              'boxed')
+
+def math_completion_answer(text):
+    """The answer of a Minerva-format completion: the math_prediction_value
+    of what follows its last 'final answer is' (up to '. I hope' or the
+    line's end), else of its last \\boxed{}."""
+    m = list(re.finditer(r'final answer is\s*(.*?)(?:\.\s*I hope|\n|$)',
+                         text, re.I))
+    v = math_prediction_value(m[-1].group(1).strip().rstrip('.')) \
+        if m else None
+    return v if v is not None else math_prediction_value(_math_box(text))
+
+def math_chat_answer(text, finish_reason):
+    """The answer of a chat reply to a MATH problem, or None: none for a
+    reply cut at the budget or with a think block never closed (as
+    gsm8k_chat_answer); else, after the last </think>, the
+    math_prediction_value of the last \\boxed{}, else
+    math_completion_answer's."""
+    opened, closed = _think_state(text)
+    if finish_reason == 'length' or (opened and not closed):
+        return None
+    tail = text.split('</think>')[-1]
+    v = math_prediction_value(_math_box(tail))
+    return v if v is not None else math_completion_answer(tail)
+
+def _minerva_shots():
+    """The 4-shot Minerva prefix of every MATH-500 completion prompt."""
+    return ''.join(f'Problem:\n{q}\n\nSolution: {a}\n\n'
+                   for q, a in _MINERVA_DEMOS)
+
+def math500_items():
+    """The MATH-500 problems whose reference answer is a number
+    (math_value is not None), as gsm8k_items: dicts with id (the unique
+    id), question, reference (canonical) and the 4-shot Minerva prompt
+    ('Problem:' / 'Solution:')."""
+    from huggingface_hub import hf_hub_download
+    _, repo, rev, _ = d2l.PRETRAIN_SOURCES['math500']
+    with d2l._quiet():
+        path = hf_hub_download(repo, d2l.PRETRAIN_SOURCE_FILES['math500'][0],
+                               repo_type='dataset', revision=rev)
+    with open(path, encoding='utf-8') as f:
+        rows = [json.loads(line) for line in f]
+    shots = _minerva_shots()
+    return [dict(id=r['unique_id'], question=r['problem'],
+                 reference=math_value(r['answer']),
+                 prompt=f'{shots}Problem:\n{r["problem"]}\n\nSolution:')
+            for r in rows if math_value(r['answer']) is not None]
+
+def gsm_symbolic_items(instances=5):
+    """GSM-Symbolic (apple/GSM-Symbolic, chapter 18's gsm-symbolic-test,
+    CC BY-NC-ND 4.0: read at run time, never stored): instances 0 to
+    instances - 1 of each of its 100 templates, as gsm8k_items (id
+    'template-instance', question, reference, the 8-shot prompt of
+    gsm8k_cot)."""
+    with d2l._quiet():
+        path = d2l.download_keyed('gsm-symbolic-test')
+    with open(path, encoding='utf-8') as f:
+        rows = sorted((json.loads(line) for line in f),
+                      key=lambda r: (r['id'], r['instance']))
+    return [dict(id=f'{r["id"]}-{r["instance"]}', question=r['question'],
+                 reference=d2l.extract_answer(r['answer'], 'gsm8k',
+                                              strict=True),
+                 prompt=d2l.fewshot_prompt(d2l.GSM8K_COT_DEMOS,
+                                           r['question'], 'qa'))
+            for r in rows if r['instance'] < instances]
+
+def _ids_sha1(items):
+    """SHA-1 of the items' ids in order."""
+    return hashlib.sha1('\n'.join(it['id'] for it in items).encode()
+                        ).hexdigest()
+
+def _smollm3_items(task):
+    """The items of a reasoning task of _SMOLLM3_ANSWERS. GSM8K's and
+    MATH-500's are checked against the SHA-1 of the ids in order that the
+    settings record (in every cached and merged identity), MATH-500's
+    also against the source revision and the SHA-1 of the Minerva shots,
+    so that a changed subset, order, source or prompt is refused, not
+    scored or paired with the committed replies of other items."""
+    cfg = _SMOLLM3_ANSWERS[task]
+    if task == 'gsm-symbolic':
+        return gsm_symbolic_items(cfg['instances'])
+    if task == 'math500':  # the source pin and the Minerva shots as well
+        got = dict(source=d2l.PRETRAIN_SOURCES['math500'][2],
+                   shots=hashlib.sha1(_minerva_shots().encode()).hexdigest())
+        for k, v in got.items():
+            if v != cfg[k]:
+                raise ValueError(f'the MATH-500 {k} changed ({v}, the '
+                                 f"settings record {cfg[k]}): regenerate "
+                                 'the SmolLM3 MATH-500 answers')
+        items = math500_items()
+    else:
+        items = gsm8k_items(cfg['n'], cfg['seed'])
+    if _ids_sha1(items) != cfg['ids']:
+        name = 'MATH-500' if task == 'math500' else 'GSM8K'
+        raise ValueError(f'the {name} items changed (ids SHA-1 '
+                         f'{_ids_sha1(items)}, the settings record '
+                         f"{cfg['ids']}): regenerate the SmolLM3 answers")
+    return items
+
+def _smollm3_cached(name, what, ident, compute):
+    """compute(), kept in ../data/lm/rerun/ch21/smollm3/<name>/<what>
+    .json.gz under ident (read back when ident matches; a file of another
+    setting is refused), so an interrupted regeneration resumes."""
+    path = os.path.join(d2l._job_root(), 'smollm3', name,
+                        f'{what}.json.gz')
+    if os.path.exists(path):
+        res = d2l._read_result(path, 'json-table')
+        d2l._check_config(res, ident, path)
+        return res
+    res = compute()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    d2l._write_result(path, 'json-table', res, dict(config=ident, label=''))
+    return res
+
+def _smollm3_settings(task):
+    """The settings a cached or merged answer file of task records
+    (decoding and both formats' scorer versions included)."""
+    scorer = _MATH_SCORER if task == 'math500' else _GSM8K_SCORER
+    return d2l._jsonable(dict(_SMOLLM3_ANSWERS[task], scorer=scorer,
+                              tokenizer=d2l.PRETRAIN_SOURCES[
+                                  'smollm3-mid'][2]))
+
+def _smollm3_answers(model, name, task, tokenizer):
+    """score_gsm8k of checkpoint name on task (its settings in
+    _SMOLLM3_ANSWERS), cached per checkpoint, with task and checkpoint
+    columns. The replies (score_gsm8k with force=0) are cached first
+    (<task>-replies.json.gz, removed once the forced file is written), so
+    a failure in the forced pass (gsm8k_force) keeps hours of replies and
+    a resumed run forces them without generating them again."""
+    cfg = _SMOLLM3_ANSWERS[task]
+    ident = dict(pin=d2l.PRETRAIN_SOURCES[f'smollm3-{name}'][2],
+                 settings=_smollm3_settings(task))
+    kind, end = ('math' if task == 'math500' else 'gsm8k'), '<|end_of_text|>'
+    held = {}
+
+    def items():
+        if 'i' not in held:
+            held['i'] = _smollm3_items(task)
+        return held['i']
+
+    def answers():
+        raw = _smollm3_cached(name, f'{task}-replies', dict(
+            ident, forced=False), lambda: score_gsm8k(
+                model(), tokenizer, items(), budget=cfg['budget'],
+                batch_size=cfg['batch'], force=0, decoding=cfg['decoding'],
+                end_token=end, kind=kind))
+        raw = raw.astype({c: object for c in ('forced_pred', 'forced_text')
+                          if c in raw})  # read back: NaN columns
+        return gsm8k_force(model(), tokenizer, items(), raw, cfg['force'],
+                           cfg['batch']['force'], None, end, kind)
+    res = _smollm3_cached(name, task, ident, answers)
+    replies = os.path.join(d2l._job_root(), 'smollm3', name,
+                           f'{task}-replies.json.gz')
+    if os.path.exists(replies):
+        os.remove(replies)
+    return res.assign(task=task, checkpoint=_SMOLLM3[name][0])
+
+def _smollm3_cloze(name):
+    """Checkpoint name's per-item cloze scores from
+    lm-smollm3-trajectory-v1, or None (score the suite afresh) when that
+    artifact is not registered, when the checkpoint's pin is no longer the
+    one version 1 scored (_SMOLLM3_V1_PINS), when the suite's tasks are
+    not _SMOLLM3_CLOZE's, or when a subset task does not have
+    _SMOLLM3_CLOZE's item count (MMLU's seeded 2,000)."""
+    key = 'lm-smollm3-trajectory-v1'
+    if key not in d2l.DATA_HUB or d2l.PRETRAIN_SOURCES[
+            f'smollm3-{name}'][2] != _SMOLLM3_V1_PINS[name]:
+        return None
+    with d2l._quiet():
+        items = d2l._read_result(d2l.download_keyed(key), 'json-table').items
+    got = items[items['checkpoint'] == _SMOLLM3[name][0]]
+    counts = got['task'].value_counts()
+    if set(got['task']) != set(_SMOLLM3_CLOZE['tasks']) or any(
+            counts.get(t, 0) != n
+            for t, n in _SMOLLM3_CLOZE['n_task'].items()):
+        return None
+    return got[['task', 'item_id', 'score', 'checkpoint']].reset_index(
+        drop=True)
+
+def _bpb_texts_id(texts):
+    """{domain: {n, sha1}} of texts {domain: texts}: their number and the
+    SHA-1 of their NFC forms, so that a cached or merged reading of other
+    texts is refused."""
+    import unicodedata
+    out = {}
+    for dom, ts in texts.items():
+        h = hashlib.sha1()
+        for t in ts:
+            h.update(unicodedata.normalize('NFC', t).encode('utf-8'))
+            h.update(b'\0')
+        out[dom] = dict(n=len(ts), sha1=h.hexdigest())
+    return out
+
+def _smollm3_point(name, texts):
+    """One checkpoint (regeneration smollm3-k): per-item cloze scores,
+    per-document bits per byte and calibration sums (docs), GSM8K in both
+    formats with the replies' text (answers), its context length and the
+    identity of the texts read (_bpb_texts_id)."""
+    tok, chat_tok = _smollm3_tokenizer('lc64k'), _smollm3_tokenizer('mid')
+    held = {}
+
+    def model():  # loaded on first need: cached parts need no weights
+        if 'm' not in held:
+            held['m'] = _smollm3_load(name)
+        return held['m']
+    pin = d2l.PRETRAIN_SOURCES[f'smollm3-{name}'][2]
+    items = _smollm3_cloze(name)
+    if items is None:  # no committed scores to copy: score the suite
+        suite = _cpt_suite(_SMOLLM3_CLOZE['tasks'],
+                           n_task=_SMOLLM3_CLOZE['n_task'], name='smollm3',
+                           batch_size=8)
+        with d2l._quiet():
+            res = suite.run(model(), tok)
+        items = res.per_item[['task', 'item_id', 'score']].assign(
+            checkpoint=_SMOLLM3[name][0])
+    text_id = _bpb_texts_id(texts)
+    docs = _smollm3_cached(name, 'docs', dict(
+        pin=pin, ctx=_SMOLLM3_CTX, temps=_SMOLLM3_TEMPS, scorer=_BPB_SCORER,
+        tokenizer=d2l.PRETRAIN_SOURCES['smollm3-lc64k'][2], texts=text_id),
+        lambda: _smollm3_docs(model(), tok, texts)).assign(
+            checkpoint=_SMOLLM3[name][0])
+    answers = _smollm3_answers(model, name, 'gsm8k', chat_tok)
+    import transformers
+    _, repo, rev, _ = d2l.PRETRAIN_SOURCES[f'smollm3-{name}']
+    with d2l._quiet():
+        ctx = transformers.AutoConfig.from_pretrained(
+            repo, revision=rev).max_position_embeddings
+    held.clear()
+    d2l.lm_free()
+    return dict(items=items, docs=docs, answers=answers, ctx=int(ctx),
+                texts=text_id)
+
+def _smollm3_rung(task, names):
+    """A conditional rung: task of _SMOLLM3_ANSWERS ('math500' or
+    'gsm-symbolic') for checkpoints names, in both formats."""
+    chat_tok, out = _smollm3_tokenizer('mid'), []
+    for name in names:
+        held = {}
+
+        def model(name=name):  # loaded on first need
+            if 'm' not in held:
+                held['m'] = _smollm3_load(name)
+            return held['m']
+        out.append(_smollm3_answers(model, name, task, chat_tok))
+        held.clear()
+        d2l.lm_free()
+    return dict(answers=pd.concat(out, ignore_index=True))
+
+def _smollm3_answer_columns():
+    return ['checkpoint', 'task'] + _CPT_COLUMNS['gsm8k'][1:]
+
+def _smollm3_merge(results, names, texts=None):
+    """SmolTrajectory from {part: result} of smollm3_trajectory (no reply
+    text): table per checkpoint (tokens seen, context length, cloze mean,
+    GSM8K 8-shot and chat accuracy, chat accuracy with forced answers,
+    the share of chat replies cut at the budget, bits per byte per
+    domain), bpb per domain, the per-item cloze
+    scores, per-document rows and every answer row. The parts must have
+    read the same texts (their _bpb_texts_id), and those must be texts
+    when it is given (the texts a regeneration reads now)."""
+    order = list(_smollm3_call()['names'])
+    pts = {n: _part(results[f'smollm3-{order.index(n)}']) for n in names}
+    ids = {n: pts[n]['texts'] for n in names if pts[n].get('texts')}
+    want = texts if texts is not None else next(iter(ids.values()), None)
+    for n, got in ids.items():
+        d = d2l._config_diff(d2l._jsonable(want), d2l._jsonable(got))
+        if d:
+            raise ValueError(f'part smollm3-{order.index(n)} read other '
+                             f'texts: {d[0]} {d[2]!r} != {d[1]!r}')
+    label = [_SMOLLM3[n][0] for n in names]
+    items = pd.concat([pts[n]['items'] for n in names], ignore_index=True)
+    answers = pd.concat([pts[n]['answers'] for n in names] + [
+        _part(r)['answers'] for p, r in results.items()
+        if p in _SMOLLM3_RUNGS], ignore_index=True)[_smollm3_answer_columns()]
+    docs = pd.concat([pts[n]['docs'] for n in names], ignore_index=True)
+    g = docs.assign(bits=docs['bpb'] * docs['bytes']).groupby(
+        ['checkpoint', 'domain'], sort=False)[['bits', 'bytes']].sum()
+    bpb = (g['bits'] / g['bytes']).unstack('domain').reindex(
+        index=label, columns=list(_SMOLLM3_DOMAINS)).rename_axis(
+        'checkpoint').reset_index().rename_axis(columns=None)
+    gsm = answers[answers['task'] == 'gsm8k'].groupby(
+        ['checkpoint', 'format'])[['score', 'forced', 'cut']].mean().unstack(
+        'format')
+    acc = lambda col, fmt: gsm[col, fmt].reindex(label).to_numpy() if (
+        col, fmt) in gsm else np.full(len(label), np.nan)
+    table = pd.DataFrame({
+        'checkpoint': label,
+        'tokens': [f'{_SMOLLM3[n][1] / 1e3:.1f}T' for n in names],
+        'ctx': [f'{pts[n]["ctx"] // 1024}K' for n in names],
+        'cloze': suite_mean(items, by=('checkpoint',)).reindex(
+            label).to_numpy(),
+        '8-shot': acc('score', 'completion'), 'chat': acc('score', 'chat'),
+        'forced': acc('forced', 'chat'), 'cut': acc('cut', 'chat')})
+    table = table.merge(bpb, on='checkpoint', how='left')
+    return SmolTrajectory(table, bpb, items, docs, answers, '')
+
+def smollm3_trajectory(names):
+    """SmolLM3-3B's checkpoints `names` (of 'stage1', 'stage2', 'stage3',
+    'lc32k', 'lc64k', 'mid'): SmolTrajectory(table, bpb, items, docs,
+    answers, label). table: checkpoint, tokens seen, context length, cloze
+    mean, GSM8K accuracy in the 8-shot and chat formats, chat accuracy
+    with forced answers (a cut reply's answer forced, as score_gsm8k's
+    forced), the share of chat replies cut at the budget (a cut reply
+    scores 0 in chat, so chat / (1 - cut) is the accuracy of the replies
+    not cut) and bits per byte (no prefix token) on
+    web, science, book and traces (seen); bpb: those four columns; items:
+    per-item cloze scores; docs: per document its bytes, scored tokens,
+    summed NLL at each temperature of _SMOLLM3_TEMPS, entropy and top-1
+    count; answers: per item and format GSM8K (and the conditional rungs'
+    MATH-500 or GSM-Symbolic) scores. The committed full-set result
+    (regenerations smollm3-0 to smollm3-5, one checkpoint each, and the
+    rungs ruled in: smollm3-math-2, -4 and -5)."""
+    names = list(names)
+    order = list(_smollm3_call()['names'])
+    held = {}
+
+    def texts():  # read once per process, and only by a regeneration
+        if 't' not in held:
+            held['t'] = _bpb_texts()
+        return held['t']
+    bpb = dict(ctx=_SMOLLM3_CTX, temps=_SMOLLM3_TEMPS, scorer=_BPB_SCORER)
+    parts = {f'smollm3-{order.index(k)}': (
+        lambda k=k: _smollm3_point(k, texts()), dict(
+            name=k, pin=d2l.PRETRAIN_SOURCES[f'smollm3-{k}'][2], **bpb,
+            cloze=_SMOLLM3_CLOZE, gsm8k=_smollm3_settings('gsm8k')))
+        for k in names}
+    for rung, (task, ckpts) in _SMOLLM3_RUNGS.items():
+        if rung in d2l.PRETRAIN_RERUN_NAMES:  # ruled in by the gate (F26)
+            parts[rung] = (lambda task=task, ckpts=ckpts: _smollm3_rung(
+                task, ckpts), dict(task=task, checkpoints=list(ckpts),
+                                   pins={c: d2l.PRETRAIN_SOURCES[
+                                       f'smollm3-{c}'][2] for c in ckpts},
+                                   settings=_smollm3_settings(task)))
+    config = dict(names=names, **bpb, cloze=_SMOLLM3_CLOZE,
+                  gsm8k=_smollm3_settings('gsm8k'),
+                  rungs={r: _smollm3_settings(_SMOLLM3_RUNGS[r][0])
+                         for r in parts if r in _SMOLLM3_RUNGS})
+    res = d2l._pretrain_merged(None, parts, lambda r: _smollm3_merge(
+        r, names, _bpb_texts_id(texts())), config)
+    cols = ['checkpoint', *_SMOLLM3_DOMAINS]
+    return d2l._show_label(d2l._as_tuple(SmolTrajectory, res, dict(
+        table=['checkpoint', 'tokens', 'ctx', 'cloze', '8-shot', 'chat',
+               'forced', 'cut', *_SMOLLM3_DOMAINS],
+        bpb=cols, items=['task', 'item_id', 'score', 'checkpoint'],
+        docs=['domain', 'doc', 'bytes', *_stat_columns(), 'bpb',
+              'checkpoint'],
+        answers=_smollm3_answer_columns())))
+
+def smollm3_gsm8k(names, n=32):
+    """GSM8K scored live for SmolLM3 checkpoints names on the first n of
+    the 500 committed items, in both formats, with the committed settings
+    (decoding: chat sampled with each item's seed, 8-shot greedy; budgets
+    and batch sizes; no forced answers), one checkpoint loaded at a time:
+    a DataFrame checkpoint, format, item_id, score, cut and the other
+    flags of score_gsm8k (no text). A chat reply's random numbers depend
+    on its item alone (_gsm8k_seed), but its logits in bf16 depend on
+    which replies share a batch, and over thousands of tokens one flipped
+    near-tie changes the rest of the reply, so n = 32, the committed
+    batch, gives the committed replies of the first batch on the same GPU
+    type (measured with greedy decoding on an RTX 4090: 32 of 32 equal;
+    25 items in a batch of 25 changed every reply and 7 of the 25 chat
+    scores, 16 correct to 11). The items are _smollm3_items('gsm8k'),
+    checked against the ids the committed result was scored on."""
+    cfg = _SMOLLM3_ANSWERS['gsm8k']
+    items = _smollm3_items('gsm8k')[:n]
+    tok, out = _smollm3_tokenizer('mid'), []
+    for name in names:
+        model = _smollm3_load(name)
+        res = score_gsm8k(model, tok, items, budget=cfg['budget'],
+                          batch_size=cfg['batch'], force=0,
+                          decoding=cfg['decoding'],
+                          end_token='<|end_of_text|>')
+        out.append(res.drop(columns=_GSM8K_TEXT).assign(
+            checkpoint=_SMOLLM3[name][0]))
+        del model
+        d2l.lm_free()
+    res = pd.concat(out, ignore_index=True)
+    return res[['checkpoint'] + [c for c in res.columns if c != 'checkpoint']]
+
+def _paired_points(wide, a, b, n_boot, seed):
+    """Mean and 95% interval of b - a in points over the rows of wide
+    where both are present (paired items)."""
+    import warnings
+    keep = wide[[a, b]].notna().all(axis=1)
+    if not keep.any():
+        return math.nan, math.nan, math.nan
+    with warnings.catch_warnings():  # a smoke run has under 100 items
+        warnings.simplefilter('ignore')
+        r = d2l.paired_bootstrap(wide[b][keep], wide[a][keep], n_boot,
+                                 seed=seed)
+    return 100 * r.mean, 100 * r.ci[0], 100 * r.ci[1]
+
+_SMOLLM3_SHORT = {'stage 1 end': 'S1', 'stage 2 end': 'S2',
+                  'stage 3 end': 'S3', 'LC 32K': 'LC32K', 'LC 64K': 'LC64K',
+                  'mid-training': 'mid'}
+
+def _transition(a, b):
+    return f'{_SMOLLM3_SHORT.get(a, a)} → {_SMOLLM3_SHORT.get(b, b)}'
+
+def _answer_wide(traj, task, fmt, value='score'):
+    """Column value (score or forced) of task in format fmt: items x
+    checkpoints.
+
+    Defined in :numref:`sec_lm_continued_pretraining`"""
+    a = traj.answers[(traj.answers['task'] == task)
+                     & (traj.answers['format'] == fmt)]
+    return a.pivot_table(index='item_id', columns='checkpoint',
+                         values=value)
+
+def answer_table(traj, task):
+    """Per checkpoint of traj that has task's answers (in the table's
+    order): n (items), 8-shot and chat accuracy, chat accuracy with forced
+    answers, and cut, the share of chat replies stopped at the budget (the
+    trajectory table's columns for GSM8K)."""
+    a = traj.answers[traj.answers['task'] == task]
+    cols = ['checkpoint', 'n', '8-shot', 'chat', 'forced', 'cut']
+    if not len(a):
+        return pd.DataFrame(columns=cols)
+    g = a.groupby(['checkpoint', 'format'])[['score', 'forced', 'cut']
+                                            ].mean().unstack('format')
+    label = [c for c in traj.table['checkpoint'] if c in g.index]
+    get = lambda col, fmt: g[col, fmt].reindex(label).to_numpy() if (
+        col, fmt) in g else np.full(len(label), np.nan)
+    n = a.groupby('checkpoint')['item_id'].nunique().reindex(label)
+    return pd.DataFrame({'checkpoint': label, 'n': n.to_numpy(),
+                         '8-shot': get('score', 'completion'),
+                         'chat': get('score', 'chat'),
+                         'forced': get('forced', 'chat'),
+                         'cut': get('cut', 'chat')}, columns=cols)
+
+def answer_deltas(traj, task, pairs=None, n_boot=2000, seed=0):
+    """Paired changes (points, items paired, 95% bootstrap interval) of
+    task's 8-shot and chat accuracy and its chat accuracy with forced
+    answers between checkpoint pairs (a, b), by default each checkpoint
+    holding task against the next one that does (for the MATH-500 rung:
+    S3 → LC64K, which spans the two long-context stages, and LC64K →
+    mid): columns transition, completion, chat, forced, each with _lo
+    and _hi."""
+    cols = ['transition'] + [f'{k}{q}' for k in ('completion', 'chat',
+                                                 'forced')
+                             for q in ('', '_lo', '_hi')]
+    wide = {fmt: _answer_wide(traj, task, fmt)
+            for fmt in ('completion', 'chat')}
+    wide['forced'] = _answer_wide(traj, task, 'chat', 'forced')
+    if pairs is None:
+        held = set().union(*(w.columns for w in wide.values()))
+        have = [c for c in traj.table['checkpoint'] if c in held]
+        pairs = list(zip(have, have[1:]))
+    rows = []
+    for a, b in pairs:
+        row = dict(transition=_transition(a, b))
+        for fmt, t in wide.items():
+            row[fmt], row[f'{fmt}_lo'], row[f'{fmt}_hi'] = (
+                _paired_points(t, a, b, n_boot, seed)
+                if {a, b} <= set(t.columns) else (math.nan,) * 3)
+        rows.append(row)
+    return pd.DataFrame(rows, columns=cols)
+
+def symbolic_check(traj, n_boot=2000, seed=0):
+    """The contamination check of the GSM-Symbolic rung: mid-training's
+    chat gain over LC 64K (points, items paired, 95% interval) on GSM8K
+    and on GSM-Symbolic, and the ratio of the second to the first (NaN
+    while a task is missing); a ratio under 0.5 is the plan's sign that
+    part of the GSM8K gain is memorized test items."""
+    rows = []
+    for task in ('gsm8k', 'gsm-symbolic'):
+        r = answer_deltas(traj, task, [('LC 64K', 'mid-training')], n_boot,
+                          seed).iloc[0]
+        rows.append(dict(task=task, gain=r['chat'], lo=r['chat_lo'],
+                         hi=r['chat_hi']))
+    out = pd.DataFrame(rows)
+    out['ratio'] = [math.nan, out['gain'][1] / out['gain'][0]
+                    if out['gain'][0] else math.nan]
+    return out
+
+def cloze_task_deltas(traj, n_boot=2000, seed=0):
+    """Per adjacent transition of traj and cloze task: the paired change
+    of the task's accuracy in points (items paired) with its 95%
+    bootstrap interval; columns transition, task, delta, lo, hi."""
+    wide = traj.items.pivot_table(index=['task', 'item_id'],
+                                  columns='checkpoint', values='score')
+    names, rows = list(traj.table['checkpoint']), []
+    for a, b in zip(names, names[1:]):
+        for task in SMOLLM3_TASKS:
+            if task not in wide.index.get_level_values('task'):
+                continue
+            d = _paired_points(wide.loc[task], a, b, n_boot, seed) if {
+                a, b} <= set(wide.columns) else (math.nan,) * 3
+            rows.append(dict(transition=_transition(a, b), task=task,
+                             delta=d[0], lo=d[1], hi=d[2]))
+    return pd.DataFrame(rows, columns=['transition', 'task', 'delta', 'lo',
+                                       'hi'])
+
+def stage_deltas(traj, n_boot=2000, seed=0):
+    """Changes between adjacent checkpoints of traj, each with a 95%
+    bootstrap interval: the cloze mean in points (every task weighs the
+    same; items paired), GSM8K's 8-shot and chat accuracy and its chat
+    accuracy with forced answers in points (items paired), and each
+    domain's byte-weighted bits per byte in percent (documents paired).
+    Columns transition, then cloze, gsm8k_completion, gsm8k_chat,
+    gsm8k_forced, web, science, book and traces, each with _lo and
+    _hi."""
+    names = list(traj.table['checkpoint'])
+    wide = traj.items.pivot_table(index=['task', 'item_id'],
+                                  columns='checkpoint', values='score')
+    tasks = wide.index.get_level_values('task')
+    w = pd.Series(1 / tasks.map(tasks.value_counts()).to_numpy(),
+                  index=wide.index)
+    w = w / w.mean()  # every task weighs the same in the cloze mean
+    answer = {f'gsm8k_{fmt}': _answer_wide(traj, 'gsm8k', fmt)
+              for fmt in ('completion', 'chat')}
+    answer['gsm8k_forced'] = _answer_wide(traj, 'gsm8k', 'chat', 'forced')
+    docs = traj.docs.assign(bits=traj.docs['bpb'] * traj.docs['bytes'])
+    keys = ['cloze', *answer, *_SMOLLM3_DOMAINS]
+    rows = []
+    for a, b in zip(names, names[1:]):
+        row = dict(transition=_transition(a, b))
+        row['cloze'], row['cloze_lo'], row['cloze_hi'] = _paired_points(
+            wide.mul(w, axis=0), a, b, n_boot, seed)
+        for k, t in answer.items():
+            row[k], row[f'{k}_lo'], row[f'{k}_hi'] = (
+                _paired_points(t, a, b, n_boot, seed)
+                if {a, b} <= set(t.columns) else (math.nan,) * 3)
+        for dom in _SMOLLM3_DOMAINS:
+            d = docs[docs['domain'] == dom].pivot_table(
+                index='doc', columns='checkpoint', values=['bits', 'bytes'])
+            if not len(d) or not {a, b} <= set(d['bits'].columns):
+                row.update(dict.fromkeys([dom, f'{dom}_lo', f'{dom}_hi'],
+                                         math.nan))
+                continue
+            bits, n = d['bits'][[a, b]].to_numpy(), d['bytes'][a].to_numpy()
+            idx = np.stack([*d2l.cluster_resample(np.arange(len(n)), n_boot,
+                                                  seed), np.arange(len(n))])
+            bpb = [bits[idx, k].sum(1) / n[idx].sum(1) for k in (0, 1)]
+            est = _estimate(100 * (bpb[1] / bpb[0] - 1))
+            row.update({dom: est.value, f'{dom}_lo': est.lo,
+                        f'{dom}_hi': est.hi})
+        rows.append(row)
+    return pd.DataFrame(rows, columns=['transition'] + [
+        f'{k}{q}' for k in keys for q in ('', '_lo', '_hi')])
+
+def smollm3_calibration(traj):
+    """Per checkpoint and domain of traj, token-weighted over the
+    documents: loss (nats per token at T = 1), entropy, top-1 (accuracy),
+    best T (the temperature of _SMOLLM3_TEMPS with the lowest loss), loss
+    at best T, and recovered: the share of the loss's rise over the
+    previous checkpoint that the best temperature takes back (NaN when
+    the loss did not rise or the best temperature is 1)."""
+    cols = ['checkpoint', 'domain', 'loss', 'entropy', 'top-1', 'best T',
+            'loss at best T', 'recovered']
+    if not len(traj.docs):
+        return pd.DataFrame(columns=cols)
+    stat = _stat_columns()
+    g = traj.docs.groupby(['checkpoint', 'domain'], sort=False)[stat].sum()
+    order = [(c, d) for c in traj.table['checkpoint']
+             for d in _SMOLLM3_DOMAINS if (c, d) in g.index]
+    g = g.loc[order]
+    per = g[stat[:len(_SMOLLM3_TEMPS)]].div(g['tokens'], axis=0)
+    best = per.to_numpy().argmin(1)
+    out = pd.DataFrame(dict(
+        checkpoint=[c for c, _ in order], domain=[d for _, d in order],
+        loss=per['nll_t1'].to_numpy(),
+        entropy=(g['entropy'] / g['tokens']).to_numpy(),
+        top1=(g['top1'] / g['tokens']).to_numpy(),
+        best=np.asarray(_SMOLLM3_TEMPS)[best],
+        at_best=per.to_numpy()[np.arange(len(per)), best]))
+    prev = dict(zip(traj.table['checkpoint'][1:], traj.table['checkpoint']))
+    loss = out.set_index(['checkpoint', 'domain'])['loss']
+    rise = np.array([loss[c, d] - loss.get((prev.get(c), d), math.nan)
+                     for c, d in order])
+    ok = (rise > 0) & (out['best'] != 1.0).to_numpy()
+    out['recovered'] = math.nan
+    out.loc[ok, 'recovered'] = (out['loss'] - out['at_best'])[ok] / rise[ok]
+    out.columns = cols
+    return out
+
+def plot_smollm3(traj):
+    """Across the checkpoints: accuracy (left; the cloze mean with its 95%
+    interval over items, every task weighing the same, the six cloze
+    tasks as thin lines, GSM8K 8-shot and chat, and MATH-500's where the
+    rung scored it) and bits per byte per domain (right)."""
+    import warnings
+    fig, (ax1, ax2) = d2l.plt.subplots(1, 2, figsize=(8, 3.2))
+    t = traj.table
+    x = np.arange(len(t))
+    ys, legend = [t['cloze'], t['8-shot'], t['chat']], [
+        'cloze mean', 'GSM8K 8-shot', 'GSM8K chat']
+    m = answer_table(traj, 'math500').set_index('checkpoint').reindex(
+        t['checkpoint'])
+    if m['chat'].notna().any():  # points only where the rung ran
+        ys += [m['8-shot'].to_numpy(float), m['chat'].to_numpy(float)]
+        legend += ['MATH-500 4-shot', 'MATH-500 chat']
+    d2l.plot(x, ys, None, 'accuracy', legend=legend,
+             fmts=('o-', 's--', '^-.', 'x:', '+:'), axes=ax1,
+             figsize=(8, 3.2))
+    per = traj.items.groupby(['checkpoint', 'task'])['score'].mean()
+    for task in SMOLLM3_TASKS:
+        ys = [per.get((c, task), math.nan) for c in t['checkpoint']]
+        ax1.plot(x, ys, '-', color='C0', linewidth=0.6, alpha=0.35)
+    lo, hi = [], []
+    for c in t['checkpoint']:
+        g = traj.items[traj.items['checkpoint'] == c]
+        if not len(g):
+            lo.append(math.nan), hi.append(math.nan)
+            continue
+        wt = 1 / g.groupby('task')['score'].transform('size')
+        with warnings.catch_warnings():  # a smoke run has under 100 items
+            warnings.simplefilter('ignore')
+            r = d2l.bootstrap_ci(g['score'] * wt / wt.mean(), 2000)
+        lo.append(r.ci[0]), hi.append(r.ci[1])
+    ax1.errorbar(x, t['cloze'], yerr=np.abs(np.stack([
+        t['cloze'] - lo, np.asarray(hi) - t['cloze']])), fmt='none',
+        color='C0', capsize=3)
+    d2l.plot(x, [traj.bpb[d] for d in _SMOLLM3_DOMAINS], None,
+             'bits per byte',
+             legend=['web', 'science', 'book', 'traces (seen)'],
+             fmts=('o-', 's-', '^-', 'D--'), axes=ax2, figsize=(8, 3.2))
+    for ax in (ax1, ax2):
+        ax.set_xticks(x)
+        ax.set_xticklabels(t['checkpoint'], rotation=30, ha='right',
+                           fontsize=8)
+        for text in (ax.get_legend().get_texts()
+                     if ax.get_legend() is not None else ()):
+            text.set_fontsize(7)
+    fig.tight_layout()
+
+def plot_smollm3_calibration(calib):
+    """Entropy against loss (nats per token), one point per checkpoint
+    and domain of smollm3_calibration's table, with the diagonal (a
+    calibrated model's entropy equals its loss); the mid-training points
+    are labelled."""
+    if not len(calib):
+        return
+    doms = [d for d in _SMOLLM3_DOMAINS if d in set(calib['domain'])]
+    sub = [calib[calib['domain'] == d] for d in doms]
+    top = float(max(calib['loss'].max(), calib['entropy'].max())) * 1.05
+    d2l.plot([s['loss'] for s in sub] + [[0, top]],
+             [s['entropy'] for s in sub] + [[0, top]],
+             'loss (nats per token)', 'entropy (nats per token)',
+             legend=[*doms, 'entropy = loss'],
+             fmts=[('o', 's', '^', 'D')[i] for i in range(len(doms))]
+             + ['k:'], figsize=(4.2, 3.4))
+    ax = d2l.plt.gca()
+    for s in sub:
+        for _, r in s[s['checkpoint'] == 'mid-training'].iterrows():
+            ax.annotate('mid', (r['loss'], r['entropy']), fontsize=7,
+                        xytext=(4, -8), textcoords='offset points')
+
+d2l.DATA_HUB['lm-lc-long-60m-v1'] = (
+    d2l.LM_DATA_URL + 'lm-lc-long-60m-v1.tar',
+    '24ddc3182a630192b02dfaf9e8fb474f4554cd9f')
+d2l.DATA_HUB['lm-pg19-test-v1'] = (
+    d2l.LM_DATA_URL + 'lm-pg19-test-v1.tar',
+    'a92784936e0d0da6a0623c0b9bd22d335b3a39df')
+d2l.DATA_HUB['lm-pg19-test-v2'] = (
+    d2l.LM_DATA_URL + 'lm-pg19-test-v2.tar',
+    '974337dadd192fe4b08a97be65a89b6272e1249c')
+d2l.DATA_HUB['lm-lc-t1-v1'] = (
+    d2l.LM_DATA_URL + 'lm-lc-t1-v1.json.gz',
+    '05a0b45828fbfe613d5b63e0eaa3e275b618f0c2')
+d2l.DATA_HUB['lm-lc-evals-v1'] = (
+    d2l.LM_DATA_URL + 'lm-lc-evals-v1.json.gz',
+    '68aa67ec366d4b4618a79524d4909d1717ccb7f2')
+d2l.DATA_HUB['lm-r2-16k-pi-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-16k-pi-v1.safetensors',
+    '1cec7e5dcb3d7ff9f42d25835831eb556ac967c2')
+d2l.DATA_HUB['lm-r2-16k-yarn-v1'] = (
+    d2l.LM_DATA_URL + 'lm-r2-16k-yarn-v1.safetensors',
+    'aa606cf42aca9bfea1169b40f99fa2148e0b9792')
+d2l.DATA_HUB['lm-lc-probe-v1'] = (
+    d2l.LM_DATA_URL + 'lm-lc-probe-v1.json.gz',
+    '2e13d7a2648ef148ffb9cb419544242b923a9c01')
+d2l.DATA_HUB['lm-lc-t1-v2'] = (
+    d2l.LM_DATA_URL + 'lm-lc-t1-v2.json.gz',
+    'e56dc9b09d730d85109a19e01f111c579fbee42d')
+d2l.DATA_HUB['lm-lc-evals-v2'] = (
+    d2l.LM_DATA_URL + 'lm-lc-evals-v2.json.gz',
+    '0dc428298d068e69742e4a753b2e762155ff5849')
+d2l.DATA_HUB['lm-lc-evals-v3'] = (
+    d2l.LM_DATA_URL + 'lm-lc-evals-v3.json.gz',
+    '97a8619d220d10dd0ecdcf54823f5f1beb35178f')
+d2l.DATA_HUB['lm-r2-16k-pi-v2'] = (
+    d2l.LM_DATA_URL + 'lm-r2-16k-pi-v2.safetensors',
+    'eacf9db8618087d6f0c457dbc48392d627fe82ea')
+d2l.DATA_HUB['lm-r2-16k-yarn-v2'] = (
+    d2l.LM_DATA_URL + 'lm-r2-16k-yarn-v2.safetensors',
+    '3fe54a910ddbf4326dda3132096862bdeacff51a')
+
+d2l.PRETRAIN_ARTIFACTS['lc-zeroshot'] = (  # the zero-shot part
+    'lm-lc-evals-v3', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['lc-reference'] = (  # the reference part
+    'lm-lc-evals-v3', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['lc-t1'] = (
+    'lm-lc-t1-v2', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['lc-evals'] = (
+    'lm-lc-evals-v3', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['lc-probe'] = (
+    'lm-lc-probe-v1', 'json-table')
+d2l.PRETRAIN_ARTIFACTS['lc-long'] = (
+    'lm-lc-long-60m-v1', 'shards')
+d2l.PRETRAIN_ARTIFACTS['pg19-test'] = (
+    'lm-pg19-test-v2', 'shards')
+
+d2l.PRETRAIN_JOBS['lc-t1'] = ('lc_arms', lambda: d2l._lc_t1_call())
+d2l.PRETRAIN_JOBS['lc-zeroshot'] = ('lc_zeroshot',
+                                    lambda: d2l._lc_zeroshot_call())
+d2l.PRETRAIN_JOBS['lc-reference'] = ('lc_reference',
+                                     lambda: d2l._lc_reference_call())
+d2l.PRETRAIN_JOBS['lc-probe'] = ('lc_probe_runs',
+                                 lambda: d2l._lc_probe_call())
+d2l.PRETRAIN_JOBS['lc-t2-pi'] = ('lc_arms', lambda: d2l._lc_t2_call())
+d2l.PRETRAIN_JOBS['lc-t2-yarn'] = ('lc_arms', lambda: d2l._lc_t2_call())
+d2l.PRETRAIN_JOBS['lc-t2-prog'] = ('lc_arms', lambda: d2l._lc_t2_call())
+d2l.PRETRAIN_JOBS['lc-t2-pi-s1'] = ('lc_arms', lambda: d2l._lc_t2_call())
+d2l.PRETRAIN_JOBS['lc-t2-pi-s2'] = ('lc_arms', lambda: d2l._lc_t2_call())
+d2l.PRETRAIN_JOBS['lc-t2-yarn-s1'] = ('lc_arms', lambda: d2l._lc_t2_call())
+d2l.PRETRAIN_JOBS['lc-t2-yarn-s2'] = ('lc_arms', lambda: d2l._lc_t2_call())
+d2l.PRETRAIN_JOBS['lc-t2-evals'] = ('lc_arms', lambda: d2l._lc_t2_call())
+
+LC_TASKS = ('hellaswag', 'arc_easy', 'piqa', 'sciq', 'winogrande')
+
+_LC_SCHEMES = {'none': dict(scheme='none', s=4),
+               'PI': dict(scheme='pi', s=4),
+               'NTK': dict(scheme='ntk', s=4),
+               'YaRN': dict(scheme='yarn', s=4),
+               'YaRN, mscale 1': dict(scheme='yarn', s=4, mscale=1.0)}
+
+_LC_ARMS = {
+    'PI': dict(scheme='pi', stages=((16_384, 4, 1.0),), seeds=(0, 1, 2)),
+    'YaRN': dict(scheme='yarn', stages=((16_384, 4, 1.0),), seeds=(0, 1, 2)),
+    'YaRN-prog': dict(scheme='yarn', stages=((8_192, 2, 0.4),
+                                             (16_384, 4, 0.6)), seeds=(0,))}
+
+_LC_ARMS_T1 = {
+    'PI': dict(scheme='pi', stages=((4096, 4, 1.0),), seeds=(0, 1, 2, 3, 4)),
+    'YaRN': dict(scheme='yarn', stages=((4096, 4, 1.0),),
+                 seeds=(0, 1, 2, 3, 4)),
+    'YaRN-prog': dict(scheme='yarn', stages=((2048, 2, 0.4),
+                                             (4096, 4, 0.6)), seeds=(0,))}
+
+_LC_T2_NAMES = {('PI', 0): 'lc-t2-pi', ('YaRN', 0): 'lc-t2-yarn',
+                ('YaRN-prog', 0): 'lc-t2-prog', ('PI', 1): 'lc-t2-pi-s1',
+                ('PI', 2): 'lc-t2-pi-s2', ('YaRN', 1): 'lc-t2-yarn-s1',
+                ('YaRN', 2): 'lc-t2-yarn-s2'}
+
+_LC_TIERS = {
+    't2': dict(trained=4096, length=16_384, needles=500, zs_needles=250,
+               loss_windows=64, contexts=(256, 1024, 4096), eval_needles=50,
+               eval_windows=16),
+    't1': dict(trained=1024, length=4096, needles=1000, zs_needles=250,
+               loss_windows=64, contexts=(256, 1024), eval_needles=50,
+               eval_windows=16)}
+
+_LC_NEAR = (32, 512)  # the near gaps of every table
+
+_LC_GROWTH = (256, 1024)  # the gaps of reach growth during pretraining
+
+_LC_GROWTH_STEPS = (1000, 6000)  # r2's reach growth: from step to step
+
+_LC_SHORT = 256  # the sliding context of the gain, the first context
+
+_LC_REFERENCE = 'Qwen/Qwen3-0.6B-Base'  # ruling (d) of 2026-11-25
+
+_LC_PROBE = dict(length=1024, items=200, depth=0.5, windows=500)
+
+_LC_SUITE_N = 2000  # suite items per task (fewer where a task has fewer)
+
+_LC_VAL_TOKENS = 2 ** 21  # the val loss at the trained length
+
+_LC_MICRO = {'t1': 8, 't2': 1}  # sequences per micro-batch (D2 probe)
+
+_LC_EVAL_EVERY = 64  # steps between the periodic evaluations
+
+_LC_MIN_FREE_GB = {'t1': 5, 't2': 20}  # free disk before an arm starts
+
+def _lc_zeroshot_call():
+    """lc_zeroshot's arguments in the page's zero-shot cell.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    return dict(base='r2', schemes=_LC_SCHEMES, lengths=(4096, 16384))
+
+def _lc_reference_call():
+    """lc_reference's arguments (the merge folds the result in)."""
+    return dict(model_id=_LC_REFERENCE, lengths=(4096, 16384))
+
+def _lc_probe_call():
+    """lc_probe_runs' arguments in the page's format cell."""
+    return dict(t1_steps=(509, 1017, 1526),
+                r2_steps=(500, 1000, 2000, 3000, 4000, 6000))
+
+def _lc_t2_call():
+    """lc_arms' arguments in the page's T2 cell."""
+    return dict(arms=_LC_ARMS, base='r2', tokens=100_000_000,
+                seq_len=16_384, batch_tokens=262_144, peak_lr=1e-4,
+                warmup=20, decay_frac=0.15, long_share=0.5)
+
+def _lc_t1_call():
+    """lc_arms' arguments in the page's T1 cell."""
+    return dict(arms=_LC_ARMS_T1, base='t1', tokens=16_000_000,
+                seq_len=4096, batch_tokens=65_536)
+
+LcData = collections.namedtuple('LcData', ['table', 'shards', 'label'])
+
+_LC_LOCAL = {'lc-long': os.path.join('..', 'data', 'lm', 'lc-long-v1'),
+             'pg19-test': os.path.join('..', 'data', 'lm', 'pg19-test-v2')}
+
+_LC_BOOKS = {}  # tokenizer id: the test books in its tokens
+
+def _lc_shards(name, max_tokens=None):
+    """A shard set of this section: the hosted one, or the builder's local
+    output before its upload; max_tokens keeps a prefix of shards.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    key = d2l.PRETRAIN_ARTIFACTS[name][0]
+    if key in d2l.DATA_HUB:
+        root = d2l.load_artifact(name).root
+    elif os.path.exists(os.path.join(_LC_LOCAL[name], 'manifest.json')):
+        root = _LC_LOCAL[name]
+    else:
+        raise KeyError(f'{name} is not committed yet; build it with '
+                       f'tools/build_pretraining_data.py --stage {name}')
+    return d2l.TokenShards(root, 'train', max_tokens=max_tokens)
+
+def _shard_subset(shards, keep):
+    """A TokenShards over the shards with indices keep only."""
+    import copy
+    s = copy.copy(shards)
+    s.shards = [shards.shards[k] for k in keep]
+    s._docs = np.cumsum([0] + [x['n_docs'] for x in s.shards])
+    s._toks = np.cumsum([0] + [x['n_tokens'] for x in s.shards])
+    s.n_docs, s.n_tokens = int(s._docs[-1]), int(s._toks[-1])
+    s.n_shards, s._mm, s._idx = len(s.shards), {}, {}
+    return s
+
+def _lc_replay(tier):
+    """The short replay: 4B shard train-00032 (T2) or the T1 replay."""
+    if tier == 't1':
+        if 'lm-fwedu-replay-12m-v1' in d2l.DATA_HUB:
+            return d2l.load_artifact('cpt-fwedu-replay-12m')
+        return d2l.TokenShards(os.path.join(d2l._CPT_DIRS['t1'], 'replay'),
+                               'train')
+    with d2l._quiet():
+        s = d2l.fwedu_shards('4b')
+    k = next(i for i, x in enumerate(s.shards)
+             if x['file'].endswith('train-00032'))
+    return _shard_subset(s, [k])
+
+def _lc_parts_table(shards):
+    """part, documents, tokens, median length, source of each stream."""
+    rows = []
+    meta = pd.concat([shards['long'].meta(k)
+                      for k in range(shards['long'].n_shards)])
+    for part, name, src in (('pg19', 'PG-19 train books', 'PG-19 (PD)'),
+                            ('pes2o', 'long peS2o papers',
+                             'peS2o v2 (ODC-By)')):
+        m = meta[meta['part'] == part]
+        if len(m):
+            rows.append((name, len(m), int(m['n_tokens'].sum()),
+                         int(m['n_tokens'].median()), src))
+    for key, name, src in (('short', 'short replay', 'FineWeb-Edu (ODC-By)'),
+                           ('test', 'PG-19 test books', 'PG-19 (PD)')):
+        s = shards[key]
+        n = pd.concat([s.meta(k) for k in range(s.n_shards)])['n_tokens']
+        rows.append((name, s.n_docs, s.n_tokens, int(n.median()), src))
+    return pd.DataFrame(rows, columns=['part', 'documents', 'tokens',
+                                       'median length', 'source'])
+
+def long_data(tier='t2'):
+    """The arms' data: LcData(table, shards, label). shards: 'long' (the
+    long half; T1: its first shard), 'short' (the replay) and 'test' (the
+    100 test books); table: per part documents, tokens, median length in
+    tokens and source."""
+    if tier not in ('t1', 't2'):
+        raise ValueError(f"tier is 't1' or 't2', not {tier!r}")
+    long = _lc_shards('lc-long', 8_000_000 if tier == 't1' else None)
+    shards = dict(long=long, short=_lc_replay(tier),
+                  test=_lc_shards('pg19-test'))
+    return LcData(_lc_parts_table(shards), shards, '')
+
+def _tok_id(tokenizer):
+    """A short id of a tokenizer's vocabulary, cached on the object."""
+    if '_d2l_tok_id' not in tokenizer.__dict__:
+        import hashlib
+        vocab = sorted(tokenizer.get_vocab().items(), key=lambda x: x[1])
+        tokenizer.__dict__['_d2l_tok_id'] = hashlib.sha1(
+            json.dumps(vocab).encode()).hexdigest()[:12]
+    return tokenizer.__dict__['_d2l_tok_id']
+
+def _encode(tokenizer, text):
+    """Token ids of text (no special tokens), quietly (a book is longer
+    than any tokenizer's nominal length)."""
+    with d2l._quiet():
+        return tokenizer(text, add_special_tokens=False)['input_ids']
+
+def _test_book_tokens(tokenizer=None):
+    """The test books (without their EOS) as int64 arrays in the tokens of
+    tokenizer (default and the reference tokenizer: the stored R2 tokens;
+    any other: the decoded text encoded with it), cached."""
+    r2 = lc_tokenizer()
+    key = _tok_id(tokenizer or r2)
+    if key not in _LC_BOOKS:
+        s = _lc_shards('pg19-test')
+        books = [s.doc(i)[:-1].astype(np.int64) for i in range(s.n_docs)]
+        if key != _tok_id(r2):
+            books = [np.asarray(_encode(tokenizer, r2.decode(b.tolist())),
+                                dtype=np.int64) for b in books]
+        _LC_BOOKS[key] = books
+    return _LC_BOOKS[key]
+
+def test_books(n, T, seed=0, tokenizer=None):
+    """n windows of T + 1 tokens of the PG-19 test books as a LongTensor
+    (n, T + 1): window i from book i (cycling over the books longer than
+    T + 1 tokens) at an offset seeded by (seed, T, i), in the tokens of
+    tokenizer (default the reference tokenizer's)."""
+    books = [b for b in _test_book_tokens(tokenizer) if len(b) > T + 1]
+    out = []
+    for i in range(n):
+        b = books[i % len(books)]
+        a = int(np.random.default_rng([seed, T, i]).integers(len(b) - T))
+        out.append(b[a:a + T + 1])
+    return torch.from_numpy(np.stack(out).astype(np.int64))
+
+def _val_windows(T, tokens=None):
+    """Windows (n, T + 1) of the FineWeb-Edu validation shard, the first
+    tokens (default _LC_VAL_TOKENS) tokens, and its EOS id."""
+    with d2l._quiet():
+        s = d2l.fwedu_shards('val')
+    n = (tokens or _LC_VAL_TOKENS) // T
+    W = np.stack([s.read(i * T, T + 1) for i in range(n)]).astype(np.int64)
+    return torch.from_numpy(W), s.eos_id
+
+Needles = collections.namedtuple('Needles', ['prefix', 'keys', 'values',
+                                             'gaps', 'nl'])
+
+_LC_QUERY_COLUMNS = ['window', 'needle', 'gap', 'correct']
+
+def lc_tokenizer(max_len=65_536):
+    """The reference tokenizer with its nominal length (4,096) raised to
+    max_len tokens.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    tok = d2l.r2_tokenizer()
+    tok.model_max_length = max_len
+    return tok
+
+def _needle_words(lo=200, hi=8000, tokens=2 ** 24):
+    """Lowercase words of 4-9 letters that are one reference token with a
+    leading space, in the order of their counts among the first tokens of
+    the 100M shard, ranks lo to hi (cached)."""
+    key = (lo, hi, tokens)
+    if getattr(_needle_words, 'key', None) != key:
+        with d2l._quiet():
+            s = d2l.fwedu_shards('100m')
+            tok = d2l.r2_tokenizer()
+        counts = np.bincount(s.read(0, min(tokens, s.n_tokens)).astype(
+            np.int64), minlength=len(tok))
+        order = np.argsort(-counts, kind='stable')[lo:hi]
+        word = re.compile(r' [a-z]{4,9}')
+        texts = tok.batch_decode([[int(i)] for i in order])
+        _needle_words.words = [t[1:] for t in texts if word.fullmatch(t)]
+        _needle_words.key = key
+    return _needle_words.words
+
+def needle_pools(tokenizer, words=None):
+    """(keys, values): disjoint lists of (word, token id) for the needles
+    of tokenizer. Keys are the even-ranked words of words (default
+    _needle_words()) that are one token on their own, values the odd-ranked
+    ones that are one token with a leading space."""
+    words = list(_needle_words() if words is None else words)
+    cache = tokenizer.__dict__.setdefault('_d2l_needle_pools', {})
+    if tuple(words) not in cache:
+        forms = [w if i % 2 == 0 else ' ' + w for i, w in enumerate(words)]
+        with d2l._quiet():
+            ids = tokenizer(forms, add_special_tokens=False)['input_ids']
+        pools = ([], [])
+        for i, (w, x) in enumerate(zip(words, ids)):
+            if len(x) == 1:
+                pools[i % 2].append((w, int(x[0])))
+        cache[tuple(words)] = pools
+    return cache[tuple(words)]
+
+def _line_ends(tokenizer):
+    """A bool tensor over the vocabulary: the tokens whose text ends with a
+    line break (cached on the tokenizer)."""
+    if '_d2l_line_ends' not in tokenizer.__dict__:
+        texts = tokenizer.batch_decode([[i] for i in range(len(tokenizer))])
+        tokenizer.__dict__['_d2l_line_ends'] = torch.tensor(
+            [t.endswith('\n') for t in texts])
+    return tokenizer.__dict__['_d2l_line_ends']
+
+def _text_words(tokenizer, ids):
+    """The lowercase words of the text of ids."""
+    text = tokenizer.decode([int(i) for i in ids]).lower()
+    return set(re.findall(r'[a-z]+', text))
+
+def _needle_pick(pool, words, text, k, generator):
+    """k entries of pool drawn with generator, none whose word is in words
+    or whose token occurs in text."""
+    present = set(text.tolist())
+    ok = [p for p in pool if p[0] not in words and p[1] not in present]
+    if len(ok) < k:
+        raise ValueError(f'{len(ok)} pool words left for {k} needles')
+    return [ok[i] for i in torch.randperm(len(ok), generator=generator)[
+        :k].tolist()]
+
+def _needle_slots(ends, L, k, generator, sep=16, tries=10_000):
+    """(gaps, at) of k needles in a window of L tokens whose text (the
+    filler) has line ends ends (bool, one per text token): at[j] is the text
+    token after which needle j goes (increasing, at least sep apart), and
+    gaps[j] = L - 1 - v_j its gap, with v_j = at[j] + 3 j + 2 the position
+    of its value; the gaps are log-uniform in (32, L - 64] before each
+    needle is snapped to the nearest line end, and every snapped gap stays
+    in that range."""
+    where = torch.nonzero(ends).flatten()
+    if not len(where):
+        raise ValueError('the window has no line break')
+    j = torch.arange(k)
+    for _ in range(tries):
+        gap = torch.empty(k, dtype=torch.float64).uniform_(
+            math.log(33), math.log(L - 64), generator=generator).exp()
+        target = (L - 1) - gap.sort(descending=True).values - 3 * j - 2
+        hi = torch.searchsorted(where.double(), target).clamp(
+            max=len(where) - 1)
+        lo = (hi - 1).clamp(min=0)
+        closer = (target - where[lo]).abs() <= (where[hi] - target).abs()
+        at = torch.where(closer, where[lo], where[hi])
+        gaps = (L - 1) - (at + 3 * j + 2)
+        if ((at[1:] - at[:-1]) >= sep).all() and (gaps > 32).all() and (
+                gaps <= L - 64).all():
+            return gaps, at
+    raise ValueError(f'no layout of {k} needles in {tries} draws')
+
+def _needle_logits(model, needles, i, chunk=2048):
+    """Logits (n_needles, vocabulary) at the query of each needle of window
+    i: one prefill of the prefix into the KV cache (chunk tokens at a
+    time), then each query '\\n<key>' on the cached prefix, always in the
+    same two cache slots, so no query sees another."""
+    dev = _device_of(model)
+    P = needles.prefix[i].to(dev)
+    T = len(P)
+    ks, vs = model.init_cache(1, T + 2)
+    for t in range(0, T, chunk):
+        model.forward_cached(P[None, t:t + chunk], ks, vs, t)
+    out = []
+    for k in needles.keys[i].tolist():
+        Q = torch.tensor([[needles.nl, k]], device=dev)
+        out.append(model.forward_cached(Q, ks, vs, T)[0][0])
+    return torch.stack(out)
+
+def needle_recall(model, needles, chunk=2048):
+    """Per query of needles: DataFrame(window, needle, gap, correct). The
+    prediction is the value with the largest logit among the window's
+    values at the query (_needle_logits; chance 1 / n_needles). bf16
+    autocast on a GPU."""
+    dev, rows = _device_of(model), []
+    was_training = model.training
+    model.eval()
+    auto = torch.autocast(dev.type, torch.bfloat16,
+                          enabled=dev.type == 'cuda')
+    with torch.inference_mode(), auto:
+        for i in range(len(needles.prefix)):
+            logits = _needle_logits(model, needles, i, chunk)
+            pick = logits[:, needles.values[i].to(dev)].argmax(-1).cpu()
+            rows += [(i, j, int(needles.gaps[i, j]), int(p) == j)
+                     for j, p in enumerate(pick)]
+    model.train(was_training)
+    return pd.DataFrame(rows, columns=_LC_QUERY_COLUMNS)
+
+def needle_oracle(needles):
+    """needle_recall's rows for the oracle copier: it predicts the token
+    after the last earlier occurrence of the queried key."""
+    rows = []
+    for i, P in enumerate(needles.prefix):
+        for j, k in enumerate(needles.keys[i].tolist()):
+            at = (P[:-1] == k).nonzero().flatten()
+            pred = int(P[at[-1] + 1]) if len(at) else -1
+            rows.append((i, j, int(needles.gaps[i, j]),
+                         pred == int(needles.values[i, j])))
+    return pd.DataFrame(rows, columns=_LC_QUERY_COLUMNS)
+
+def needle_diagnostics(tokenizer, needles):
+    """The pilot's checks of a miss, as bools: 'oracle' (the oracle copier
+    recalls every query of these windows), 'single' (every pool word is one
+    token in the form the windows use: a key on its own and after a line
+    break, '\\n<key>' encoding as the line break and the key; a value with
+    its leading space on its own and after a key, '\\n<key> <value>'
+    encoding as three tokens), 'absent' (no key or value of a window occurs
+    in that window's text, as a word or as a token), and 'unique' (the
+    needle tokens sit where the gaps say, each key once in its window, the
+    values of a window distinct)."""
+    keys, values = needle_pools(tokenizer)
+    nl = _encode(tokenizer, '\n')
+    k0 = keys[0] if keys else ('', None)
+    with d2l._quiet():
+        in_line = tokenizer(['\n' + w for w, _ in keys] + [
+            f'\n{k0[0]} {w}' for w, _ in values],
+            add_special_tokens=False)['input_ids']
+    single = (all(_encode(tokenizer, w) == [i] for w, i in keys)
+              and all(_encode(tokenizer, ' ' + w) == [i] for w, i in values)
+              and all(x == nl + [i] for x, (_, i) in zip(in_line, keys))
+              and all(x == nl + [k0[1], i] for x, (_, i) in zip(
+                  in_line[len(keys):], values)))
+    word = {i: w for w, i in keys + values}
+    absent = unique = True
+    for i, P in enumerate(needles.prefix):
+        v = (len(P) + 1) - needles.gaps[i]  # the values' positions
+        keep = torch.ones(len(P), dtype=torch.bool)
+        keep[torch.cat([v - 1, v, v + 1])] = False
+        text = P[keep]
+        found, ids = _text_words(tokenizer, text), set(text.tolist())
+        mine = needles.keys[i].tolist() + needles.values[i].tolist()
+        absent &= all(word.get(t) not in found and t not in ids
+                      for t in mine)
+        unique &= bool((P[v - 1] == needles.keys[i]).all()
+                       and (P[v] == needles.values[i]).all()
+                       and (P[v + 1] == needles.nl).all())
+        unique &= all(int((P == k).sum()) == 1 for k in mine[:len(v)])
+        unique &= len(set(mine[len(v):])) == len(v)
+    oracle = bool(needle_oracle(needles)['correct'].all())
+    return dict(oracle=oracle, single=single, absent=absent, unique=unique)
+
+def gap_bins(L):
+    """The octave bins of gap (32, 64], (64, 128], ..., (L / 2, L]."""
+    return [(32 * 2 ** k, 64 * 2 ** k) for k in range(int(math.log2(L //
+                                                                      32)))]
+
+def recall_by_gap(rec, L=None):
+    """Recall per octave bin of gap (gap_bins(L); L defaults to the power
+    of two above the largest gap): DataFrame(gap_lo, gap_hi, n, k, rate,
+    lo, hi) with 95% Wilson bounds. rec has rows (gap, correct); correct
+    may be a mean over seeds of the same query. The Wilson bounds treat
+    the queries as independent: they do not account for the eight queries
+    of a window sharing its text, nor for windows of one book overlapping
+    (the differences below resample whole windows)."""
+    L = L or 2 ** math.ceil(math.log2(max(64, int(rec['gap'].max()))))
+    rows = []
+    for a, b in gap_bins(L):
+        x = rec[(rec['gap'] > a) & (rec['gap'] <= b)]['correct']
+        k, n = float(x.sum()), len(x)
+        rows.append((a, b, n, k, k / n if n else math.nan,
+                     *d2l.wilson_ci(k, n)))
+    return pd.DataFrame(rows, columns=['gap_lo', 'gap_hi', 'n', 'k', 'rate',
+                                       'lo', 'hi'])
+
+def recall_between(rec, lo, hi):
+    """The share of the queries with a gap in (lo, hi] that are correct."""
+    return float(rec[(rec['gap'] > lo) & (rec['gap'] <= hi)][
+        'correct'].mean())
+
+def _per_window(rec):
+    """(correct, count) per window of query rows (window, correct)."""
+    per = rec.groupby('window')['correct'].agg(['sum', 'count'])
+    return (per['sum'].to_numpy(dtype=float),
+            per['count'].to_numpy(dtype=float))
+
+def recall_paired(a, b, on=('window', 'needle')):
+    """Recall of the queries a minus the same queries b (rows matched on
+    `on`, which starts with the window; correct may be a mean over seeds):
+    (difference, lo, hi), the 95% interval from resampling whole windows."""
+    m = a.merge(b, on=list(on), suffixes=('_a', '_b'))
+    if not len(m):
+        return (math.nan,) * 3
+    d = m.assign(correct=m['correct_a'].astype(float)
+                 - m['correct_b'].astype(float))
+    return d2l.window_ci(*_per_window(d))
+
+def recall_unpaired(a, b, n_boot=2000, seed=0):
+    """Recall of the queries a minus that of other queries b (rows window,
+    correct): (difference, lo, hi), the 95% interval from resampling the
+    windows of a and of b independently."""
+    if not len(a) or not len(b):
+        return (math.nan,) * 3
+    rng = np.random.default_rng(seed)
+    point, boots = [], []
+    for x in (a, b):
+        s, c = _per_window(x)
+        idx = rng.integers(len(s), size=(n_boot, len(s)))
+        point.append(s.sum() / c.sum())
+        boots.append(s[idx].sum(1) / c[idx].sum(1))
+    lo, hi = np.quantile(boots[0] - boots[1], [0.025, 0.975])
+    return float(point[0] - point[1]), float(lo), float(hi)
+
+_RECALL_ADJ = (
+    'amber', 'ancient', 'autumn', 'bitter', 'bold', 'brave', 'bright',
+    'broken', 'calm', 'clever', 'cold', 'copper', 'crimson', 'dark', 'dry',
+    'dusty', 'eager', 'early', 'empty', 'frozen', 'gentle', 'golden',
+    'green', 'hidden', 'hollow', 'honest', 'little', 'lonely', 'lucky',
+    'mighty', 'misty', 'narrow', 'noble', 'quiet', 'rapid', 'rough', 'round',
+    'rusty', 'sharp', 'silent', 'silver', 'simple', 'small', 'smooth',
+    'solid', 'steady', 'sweet', 'wild')
+
+_RECALL_NOUN = (
+    'anchor', 'apple', 'arrow', 'basket', 'bell', 'bridge', 'bucket',
+    'candle', 'castle', 'cloud', 'coin', 'desert', 'door', 'eagle', 'engine',
+    'feather', 'field', 'forest', 'garden', 'harbor', 'hammer', 'island',
+    'jacket', 'kettle', 'ladder', 'lake', 'lantern', 'letter', 'meadow',
+    'mirror', 'needle', 'orchard', 'pencil', 'pillow', 'planet', 'river',
+    'rocket', 'saddle', 'shadow', 'shell', 'signal', 'spoon', 'stone',
+    'temple', 'tower', 'valley', 'wagon', 'window')
+
+def _format_lines(tokenizer, fmt, n_lines, words, text, generator):
+    """(lines, query, candidates) of one format item as token lists.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    nl = _encode(tokenizer, '\n')
+    if fmt == 'template':
+        adj, noun = _RECALL_ADJ, _RECALL_NOUN
+        pick = torch.randperm(len(adj) * len(noun), generator=generator)[
+            :n_lines].tolist()
+        keys = [f'{adj[i // len(noun)]} {noun[i % len(noun)]}' for i in pick]
+        values = [str(v + 10_000) for v in torch.randperm(
+            90_000, generator=generator)[:n_lines].tolist()]
+        head = _encode(tokenizer, f'The value of {keys[0]} is')
+        conts = []
+        for v in values:
+            ids = _encode(tokenizer, f'The value of {keys[0]} is {v}')
+            assert ids[:len(head)] == head, 'the query tokenizes apart'
+            conts.append(ids[len(head):])
+        lines = [nl + _encode(tokenizer, f'The value of {k} is {v}.') + nl
+                 for k, v in zip(keys, values)]
+        return lines, nl + head, conts
+    if fmt != 'one-hop':
+        raise ValueError(f"fmt is 'template' or 'one-hop', not {fmt!r}")
+    key_pool, value_pool = needle_pools(tokenizer)
+    keys = _needle_pick(key_pool, words, text, n_lines, generator)
+    values = _needle_pick(value_pool, words, text, n_lines, generator)
+    lines = [nl + [k, v] + nl for (_, k), (_, v) in zip(keys, values)]
+    return lines, nl + [keys[0][1]], [[v] for _, v in values]
+
+def _format_items(tokenizer, fmt, L, n, seed=0, n_lines=8, depth=0.5):
+    """n items dict(ctx, query, conts, gold) of format fmt in windows of
+    about L tokens: book text with n_lines lines inserted at token
+    positions, the queried line (the first) at fraction depth of the text,
+    the others at random, then the query; the candidates in a random
+    order. The window (book, offset), the lines' relative positions in
+    its text and the candidate order come from a generator that does not
+    depend on fmt, so item i of each format is the same book window (the
+    longer template lines leave a shorter prefix of the same text); only
+    the lines themselves are drawn per format."""
+    g = torch.Generator().manual_seed(seed * 1_000_003 + L * 1009)
+    gf = torch.Generator().manual_seed(seed * 1_000_003 + L * 1009 + 1
+                                       + (fmt == 'template'))
+    books = [torch.as_tensor(b) for b in _test_book_tokens(tokenizer)
+             if len(b) > L]
+    items = []
+    for i in range(n):
+        book = books[i % len(books)]
+        a = int(torch.randint(len(book) - L, (1,), generator=g))
+        u = torch.rand(n_lines - 1, generator=g, dtype=torch.float64)
+        order = torch.randperm(n_lines, generator=g).tolist()
+        words = _text_words(tokenizer, book[a:a + L])
+        lines, query, conts = _format_lines(tokenizer, fmt, n_lines, words,
+                                            book[a:a + L], gf)
+        budget = L - sum(map(len, lines)) - len(query) - max(map(len, conts))
+        text = book[a:a + budget].tolist()
+        cuts = [round(depth * budget)] + (u * (budget + 1)).floor().long(
+            ).clamp(max=budget).tolist()
+        ids, prev = [], 0
+        for j in sorted(range(n_lines), key=lambda j: (cuts[j], j)):
+            ids += text[prev:cuts[j]] + lines[j]
+            prev = cuts[j]
+        items.append(dict(ctx=ids + text[prev:] + query, query=query,
+                          conts=[conts[j] for j in order],
+                          gold=order.index(0)))
+    return items
+
+def _format_oracle(item):
+    """The candidate that continues the last earlier occurrence of the
+    query in the context (-1 if none does)."""
+    ctx, q = item['ctx'], item['query']
+    for p in range(len(ctx) - 2 * len(q), -1, -1):
+        if ctx[p:p + len(q)] == q:
+            after = ctx[p + len(q):]
+            for j, c in enumerate(item['conts']):
+                if after[:len(c)] == c:
+                    return j
+            return -1
+    return -1
+
+def _choice_ll(model, ctx, conts, chunk=2048):
+    """Summed log-probabilities of each continuation (token lists) after
+    the context ids ctx: one cached prefill, the cache repeated for the
+    candidates, one cached forward of every candidate's tokens."""
+    dev = _device_of(model)
+    m = max(map(len, conts))
+    auto = torch.autocast(dev.type, torch.bfloat16,
+                          enabled=dev.type == 'cuda')
+    with torch.inference_mode(), auto:
+        ks, vs = model.init_cache(1, len(ctx) - 1 + m)
+        for t in range(0, len(ctx) - 1, chunk):
+            model.forward_cached(torch.tensor(
+                [ctx[t:min(t + chunk, len(ctx) - 1)]], device=dev), ks, vs, t)
+        X = torch.tensor([[ctx[-1]] + c[:-1] + [0] * (m - len(c))
+                          for c in conts], device=dev)
+        C = len(conts)
+        logits, _, _ = model.forward_cached(
+            X, ks.repeat(1, C, 1, 1, 1), vs.repeat(1, C, 1, 1, 1),
+            len(ctx) - 1, all_logits=True)
+    lp = logits.float().log_softmax(-1)
+    return [float(lp[j, torch.arange(len(c)), torch.tensor(c)].sum())
+            for j, c in enumerate(conts)]
+
+def _device_of(model):
+    import itertools
+    for t in itertools.chain(model.parameters(), model.buffers()):
+        return t.device
+    return torch.device('cpu')
+
+def window_nlls(model, windows, ctx=None, eos=None, batch=1, chunk=4096):
+    """Per-target loss (n, T) in fp32 of windows (n, T + 1) under bf16
+    autocast on a GPU: a PackedGPT through its hidden states (chunked), any
+    other model through its logits. ctx: a PackCtx of the inputs; eos: the
+    EOS id that ends documents (masks built from it, NaN after an EOS).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    W = torch.as_tensor(windows).long()
+    dev, out = _device_of(model), []
+    was_training = model.training
+    model.eval()
+    for i in range(0, len(W), batch):
+        Wb = W[i:i + batch].to(dev)
+        X, Y = Wb[:, :-1], Wb[:, 1:]
+        c = None if ctx is None else d2l.PackCtx(
+            ctx.doc_ids[i:i + batch].to(dev), ctx.pos_ids[i:i + batch].to(dev))
+        if eos is not None:
+            c = d2l.PackCtx(*d2l.doc_ids_from_eos(X.int(), eos))
+        with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16,
+                                             enabled=dev.type == 'cuda'):
+            if isinstance(model, d2l.PackedGPT):
+                H, Wt = model(X, c, return_hidden=True)
+                nll = d2l._token_nll(H, Wt, Y, chunk)
+            else:
+                nll = F.cross_entropy(model(X).float().flatten(0, 1),
+                                      Y.flatten(), reduction='none')
+        nll = nll.view(Y.shape).float()
+        if eos is not None:
+            nll = nll.masked_fill(X == eos, float('nan'))
+        out.append(nll.cpu())
+    model.train(was_training)
+    return torch.cat(out)
+
+def sliding_nlls(model, windows, short_len):
+    """Per-target loss (n, T) when every target sees only its last
+    short_len / 2 to short_len tokens: windows of short_len tokens that
+    advance by short_len / 2 (the first window scores all its targets)."""
+    W = torch.as_tensor(windows).long()
+    n, T, h = W.shape[0], W.shape[1] - 1, short_len // 2
+    if T % h or T < short_len:
+        raise ValueError(f'T = {T} is a multiple of short_len / 2 = {h}, '
+                         'at least short_len')
+    starts = list(range(0, T - short_len + 1, h))
+    segs = torch.stack([W[:, a:a + short_len + 1] for a in starts], 1)
+    nll = window_nlls(model, segs.flatten(0, 1),
+                      batch=max(1, 16_384 // short_len)).view(
+        n, len(starts), short_len)
+    out = torch.empty(n, T)
+    out[:, :short_len] = nll[:, 0]
+    for k, a in enumerate(starts[1:], 1):
+        out[:, a + h:a + short_len] = nll[:, k, h:]
+    return out
+
+def context_nlls(model, windows, c, full=None):
+    """Per-target loss (n, T / 2) of the second half of windows (n, T + 1)
+    when each target is given c / 2 to c tokens of context (sliding_nlls on
+    the c tokens before the second half and the half itself); c = T: the
+    whole window (full, if given, is window_nlls of the windows)."""
+    W = torch.as_tensor(windows).long()
+    T = W.shape[1] - 1
+    h = T // 2
+    if c >= T:
+        return (window_nlls(model, W) if full is None else full)[:, h:]
+    return sliding_nlls(model, W[:, h - c:], c)[:, c:]
+
+def repeat_gaps(windows, rare_ids):
+    """Per target (n, T): the distance back to the previous occurrence of
+    the target token in its window when that token is in rare_ids, else 0
+    (no earlier occurrence, or not rare)."""
+    W = torch.as_tensor(windows).long()
+    n, T1 = W.shape
+    pos = torch.arange(T1).expand(n, T1)
+    order = (W * T1 + pos).argsort(-1)  # by token, then by position
+    tok = W.gather(1, order)
+    same = tok[:, 1:] == tok[:, :-1]
+    prev = torch.full_like(W, -1)
+    prev.scatter_(1, order[:, 1:], torch.where(same, order[:, :-1], -1))
+    gap = torch.where(prev >= 0, pos - prev, 0)
+    rare = torch.isin(W, torch.as_tensor(rare_ids).long())
+    return (gap * rare)[:, 1:]
+
+def gain_sums(gain, gap, pairs, min_gap):
+    """Per window and gap bucket (lo, hi]: summed gain and count of the
+    targets with a gap in the bucket and at least min_gap."""
+    sums, counts = [], []
+    for lo, hi in pairs:
+        hit = (gap > lo) & (gap <= hi) & (gap >= min_gap)
+        sums.append(torch.where(hit, gain, 0.0).sum(1))
+        counts.append(hit.sum(1))
+    return torch.stack(sums, 1).double(), torch.stack(counts, 1).double()
+
+def window_ci(sums, counts, n_boot=2000, seed=0):
+    """(mean, lo, hi): the ratio sum(sums) / sum(counts) over windows and
+    its 95% percentile interval from resampling whole windows."""
+    s = np.asarray(sums, dtype=float)
+    c = np.asarray(counts, dtype=float)
+    if c.sum() == 0:
+        return float('nan'), float('nan'), float('nan')
+    idx = np.random.default_rng(seed).integers(len(s), size=(n_boot, len(s)))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        means = s[idx].sum(1) / c[idx].sum(1)
+    lo, hi = np.nanquantile(means, [0.025, 0.975])
+    return float(s.sum() / c.sum()), float(lo), float(hi)
+
+def bucket_name(lo, hi):
+    """'0-4K', '1.5-3K' or '256-512' for the positions (lo, hi]."""
+    if hi >= 1024 and lo % 512 == 0 and hi % 512 == 0:
+        return f'{lo / 1024:g}-{hi / 1024:g}K'
+    return f'{lo}-{hi}'
+
+def _length_name(L):
+    """'16K', '1.5K' or '256' for a length in tokens."""
+    return f'{L / 1024:g}K' if L >= 1024 and L % 512 == 0 else str(L)
+
+def _rare_ids(rank=2000, min_letters=3, tokens=2 ** 25):
+    """Token ids beyond rank in the unigram counts of the first tokens of
+    the 100M shard (and seen there) that decode to at least min_letters
+    letters (an optional leading space), cached."""
+    key = (rank, min_letters, tokens)
+    if getattr(_rare_ids, 'key', None) != key:
+        with d2l._quiet():
+            s = d2l.fwedu_shards('100m')
+            tok = d2l.r2_tokenizer()
+        counts = np.bincount(s.read(0, min(tokens, s.n_tokens)).astype(
+            np.int64), minlength=len(tok))
+        order = np.argsort(-counts, kind='stable')[rank:]
+        word = re.compile(rf' ?[A-Za-z]{{{min_letters},}}')
+        _rare_ids.ids = torch.tensor(sorted(
+            int(i) for i in order if counts[i] > 0
+            and word.fullmatch(tok.decode([int(i)]))))
+        _rare_ids.key = key
+    return _rare_ids.ids
+
+class CopyOracle(nn.Module):
+    """Logits that put `confidence` on the token that followed the
+    previous occurrence of the current token (uniform where there is
+    none): an induction head as a whole model.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    def __init__(self, vocab_size, confidence=30.0):
+        super().__init__()
+        self.vocab_size, self.confidence = vocab_size, confidence
+
+    def forward(self, X):
+        n, T = X.shape
+        idx = torch.arange(T, device=X.device)
+        earlier = (X[:, :, None] == X[:, None, :]) & (idx[None, :] <
+                                                     idx[:, None])
+        last = torch.where(earlier, idx, -1).amax(-1)
+        nxt = X.gather(1, last + 1)  # last + 1 <= t: no look-ahead
+        logits = torch.zeros(n, T, self.vocab_size, device=X.device)
+        hit = torch.where(last >= 0, self.confidence, 0.0)
+        return logits.scatter_(2, nxt[..., None], hit[..., None])
+
+class UnigramModel(nn.Module):
+    """Uniform logits whatever the context.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    def __init__(self, vocab_size):
+        super().__init__()
+        self.vocab_size = vocab_size
+
+    def forward(self, X):
+        return torch.zeros(*X.shape, self.vocab_size, device=X.device)
+
+def flop_counter_per_token(arch, T):
+    """Training FLOPs per token that FlopCounterMode counts in one forward
+    and backward pass of a PackedGPT of arch on one window of T tokens, on
+    the meta device (nothing is allocated or computed).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    from torch.utils.flop_counter import FlopCounterMode
+    with torch.device('meta'):
+        model = d2l.PackedGPT.from_arch(arch, max_len=T, backend='sdpa')
+        X = torch.zeros(1, T, dtype=torch.long)
+    with FlopCounterMode(display=False) as counter:
+        H, W = model(X, return_hidden=True)
+        F.linear(H, W).float().sum().backward()
+    return counter.get_total_flops() / T
+
+def transformers_yarn(d_head, base=10000.0, s=4.0, L=4096, truncate=False):
+    """(inverse frequencies, attention factor) of Transformers' YaRN
+    initialization for a head width d_head trained at L, scaled by s."""
+    import transformers
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+    cfg = transformers.LlamaConfig(
+        hidden_size=d_head, num_attention_heads=1, head_dim=d_head,
+        max_position_embeddings=round(s * L), rope_parameters=dict(
+            rope_type='yarn', rope_theta=base, factor=float(s),
+            original_max_position_embeddings=L, truncate=truncate,
+            beta_fast=32.0, beta_slow=1.0))
+    inv, factor = ROPE_INIT_FUNCTIONS['yarn'](cfg, 'cpu')
+    return inv.float(), float(factor)
+
+LcZeroShot = collections.namedtuple(
+    'LcZeroShot', ['table', 'windows', 'needles', 'label'])
+
+LcReference = collections.namedtuple(
+    'LcReference', ['windows', 'needles', 'label'])
+
+LcEval = collections.namedtuple('LcEval', ['windows', 'needles', 'items',
+                                           'label'])
+
+_LC_WINDOW_COLUMNS = ['measure', 'bucket', 'window', 'sum', 'n']
+
+def _lc_gain_bins(T):
+    """The gain's gap buckets: the octave bins of gap from 256 to T.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    return [b for b in gap_bins(T) if b[0] >= _LC_SHORT]
+
+def _lc_contexts(tier, T):
+    """The contexts of the loss-against-context curve below T, then T."""
+    return [c for c in _LC_TIERS[tier]['contexts'] if c < T] + [T]
+
+def _lc_eval(model, tokenizer, tier, T, lengths, n_probe, n_windows, *,
+             gain=True, contexts=True, val=False, suite=None):
+    """Rows of one model (n_probe needle windows per length, n_windows
+    loss windows of T + 1 tokens): windows (measure, bucket, window, sum, n) for
+    'nll' (position buckets), 'ctx' (the second half per context; 'bytes'
+    its bytes), 'gain' and 'val'; needles (length, window, needle, gap,
+    correct); items (task, item_id, score) of the suite."""
+    L0, rows = _LC_TIERS[tier]['trained'], []
+    if n_windows:
+        books = test_books(n_windows, T, tokenizer=tokenizer)
+        nll = window_nlls(model, books)
+        for lo in range(0, T, L0):
+            rows += [('nll', bucket_name(lo, lo + L0), w,
+                      float(nll[w, lo:lo + L0].sum()), L0)
+                     for w in range(len(books))]
+        short = sliding_nlls(model, books, _LC_SHORT) if gain else None
+        if contexts:
+            for c in _lc_contexts(tier, T):
+                part = (short[:, T // 2:] if c == _LC_SHORT and gain else
+                        context_nlls(model, books, c, nll))
+                name = 'full' if c == T else _length_name(c)
+                rows += [('ctx', name, w, float(part[w].sum()), T - T // 2)
+                         for w in range(len(books))]
+            rows += [('bytes', 'targets', w, float(len(tokenizer.decode(
+                books[w, T // 2 + 1:].tolist()).encode('utf-8'))), T - T // 2)
+                for w in range(len(books))]
+        if gain:
+            pairs = _lc_gain_bins(T)
+            s, c = gain_sums(short - nll, repeat_gaps(books, _rare_ids()),
+                             pairs, _LC_SHORT)
+            for k, (lo, hi) in enumerate(pairs):
+                rows += [('gain', bucket_name(lo, hi), w, float(s[w, k]),
+                          float(c[w, k])) for w in range(len(books))]
+    if val:
+        W, eos = _val_windows(L0)
+        v = window_nlls(model, W, eos=eos, batch=max(1, 8192 // L0))
+        for w in range(len(W)):
+            ok = ~torch.isnan(v[w])
+            rows.append(('val', 'val', w, float(v[w][ok].sum()),
+                         float(ok.sum())))
+    queries = [needle_recall(model, needle_windows(tokenizer, L, n_probe))
+               .assign(length=L) for L in lengths]
+    items = (pd.DataFrame(columns=['task', 'item_id', 'score'])
+             if suite is None else d2l._suite_items(suite, model, tokenizer))
+    return (pd.DataFrame(rows, columns=_LC_WINDOW_COLUMNS),
+            pd.concat(queries, ignore_index=True)[
+                ['length'] + _LC_QUERY_COLUMNS], items)
+
+def _lc_summary(windows, measure):
+    """(model, bucket, value, lo, hi, n) of one measure: per model and
+    bucket the ratio over windows (seeds pooled per window) with a
+    window-resampled 95% interval."""
+    w = windows[windows['measure'] == measure]
+    g = w.groupby(['model', 'bucket', 'window'], sort=False)[
+        ['sum', 'n']].sum().reset_index()
+    rows = []
+    for (model, bucket), x in g.groupby(['model', 'bucket'], sort=False):
+        mean, lo, hi = window_ci(x['sum'], x['n'])
+        rows.append((model, bucket, mean, lo, hi, int(x['n'].sum())))
+    return pd.DataFrame(rows, columns=['model', 'bucket', 'value', 'lo',
+                                       'hi', 'n'])
+
+def _lc_position(windows):
+    p = _lc_summary(windows, 'nll')
+    return p.rename(columns={'value': 'nll'})[['model', 'bucket', 'nll',
+                                               'lo', 'hi']]
+
+def _lc_gain(windows):
+    g = _lc_summary(windows, 'gain')
+    return g.rename(columns={'value': 'gain'})[['model', 'bucket', 'gain',
+                                                'lo', 'hi', 'n']]
+
+def _lc_ctx_delta(windows, model, a, b='full'):
+    """The loss of model's second-half targets with context b minus with
+    context a (nats per token; window-resampled 95% interval, seeds
+    averaged per window) and the same in bits per byte."""
+    w = windows[(windows['model'] == model) & (windows['measure'].isin(
+        ['ctx', 'bytes']))]
+    per = w.groupby(['measure', 'bucket', 'window'])[['sum', 'n']].mean()
+    if ('ctx', a, 0) not in per.index or ('ctx', b, 0) not in per.index:
+        return (math.nan,) * 6
+    d = (per.loc[('ctx', b)]['sum'] - per.loc[('ctx', a)]['sum']).to_numpy()
+    n = per.loc[('ctx', b)]['n'].to_numpy()
+    nb = per.loc[('bytes', 'targets')]['sum'].to_numpy() * math.log(2)
+    return (*window_ci(d, n), *window_ci(d, nb))
+
+def _lc_context(windows, models):
+    """Per model and context: the loss of the second half minus its loss
+    with the first context, nats per token and bits per byte, with
+    window-resampled 95% intervals."""
+    rows = []
+    for m in models:
+        names = list(dict.fromkeys(windows[(windows['model'] == m) & (
+            windows['measure'] == 'ctx')]['bucket']))
+        for c in names:
+            rows.append((m, c, *_lc_ctx_delta(windows, m, names[0], c)))
+    return pd.DataFrame(rows, columns=d2l._LC_COLUMNS['context'])
+
+def _lc_recall(needles):
+    """Per model, seed and length the recall by octave bin of gap; seed -1:
+    the seeds pooled (each query once, its correctness averaged over the
+    seeds, which share the windows)."""
+    out = []
+    for (m, L), x in needles.groupby(['model', 'length'], sort=False):
+        for s, y in x.groupby('seed'):
+            out.append(recall_by_gap(y, L).assign(model=m, seed=s, length=L))
+        pooled = x.groupby(['window', 'needle', 'gap'])['correct'].mean()
+        out.append(recall_by_gap(pooled.reset_index(), L).assign(
+            model=m, seed=-1, length=L))
+    if not out:
+        return pd.DataFrame(columns=d2l._LC_COLUMNS['recall'])
+    return pd.concat(out, ignore_index=True)[d2l._LC_COLUMNS['recall']]
+
+def _lc_range(needles, model, L, lo, hi):
+    """Recall of model at length L over the gaps (lo, hi], seeds averaged
+    per query, with a window-resampled 95% interval: (rate, lo, hi)."""
+    x = needles[(needles['model'] == model) & (needles['length'] == L)
+                & (needles['gap'] > lo) & (needles['gap'] <= hi)]
+    if not len(x):
+        return (math.nan,) * 3
+    q = x.groupby(['window', 'needle'])['correct'].mean().reset_index()
+    per = q.groupby('window')['correct'].agg(['sum', 'count'])
+    return window_ci(per['sum'], per['count'])
+
+def _lc_set_scheme(model, scheme, s, trained, mscale=None):
+    """Scaled RoPE on model: frequencies of scheme at scale s (base RoPE
+    for 'none'), YaRN's attention scale for 'yarn' unless mscale is
+    given; the model then accepts s times its trained length."""
+    if mscale is None:
+        mscale = d2l.yarn_mscale(s) if scheme == 'yarn' else 1.0
+    inv = None if scheme == 'none' else d2l.rope_inv_freq(
+        model.blks[0].attention.head_dim, model.rope_theta, scheme, s,
+        trained)
+    model.set_rope(inv, mscale, scheme, s)
+    return model
+
+_LC_BASES = {'r2': ('lm-r2-s6000-v1', 'r2-s0', 6000),
+             't1': ('lm-r2t1-s1526-v1', 't1-s0', 1526)}
+
+def _lc_base_path(base):
+    """The base checkpoint: committed, else the run's job folder.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    key, job, step = _LC_BASES[base]
+    if key in d2l.DATA_HUB:
+        with d2l._quiet():
+            return d2l.download_keyed(key)
+    path = os.path.join(d2l._job_root(), job, 'ckpt', f's{step}.safetensors')
+    if os.path.exists(path):
+        return path
+    raise KeyError(f'{key} is not committed yet')
+
+def _lc_device():
+    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+def _lc_tier(base):
+    if base not in _LC_BASES:
+        raise ValueError(f"base is 'r2' or 't1', not {base!r}")
+    return 't2' if base == 'r2' else 't1'
+
+def _lc_bucket_delta(windows, model, a, b):
+    """The loss of model in position bucket b minus in bucket a on the same
+    windows (nats per token; seeds averaged per window), with a 95%
+    interval from resampling whole windows: (delta, lo, hi)."""
+    w = windows[(windows['model'] == model) & (windows['measure'] == 'nll')
+                & windows['bucket'].isin([a, b])]
+    per = w.groupby(['bucket', 'window'])[['sum', 'n']].mean()
+    have = set(per.index.get_level_values(0))
+    if a not in have or b not in have:
+        return (math.nan,) * 3
+    d = per.loc[b]['sum'] - per.loc[a]['sum'].reindex(per.loc[b].index)
+    return window_ci(d.to_numpy(), per.loc[b]['n'].to_numpy())
+
+def _lc_zs_table(tier, windows, needles, names):
+    """Per scheme at the longest length, then 'none' at the trained length
+    (the control): the losses of the first and last position buckets and
+    last minus first on the same windows, recall in the gap bin (128, 256]
+    and in the top octave (L / 2, L], with intervals, and the reach."""
+    L0, T = _LC_TIERS[tier]['trained'], int(needles['length'].max())
+    pos, rec = _lc_position(windows), _lc_recall(needles)
+    first, last = bucket_name(0, L0), bucket_name(T - L0, T)
+    rows = []
+    for name, L in [(n, T) for n in names] + [('none', L0)]:
+        p = pos[pos['model'] == name].set_index('bucket')
+        b = rec[(rec['model'] == name) & (rec['seed'] == 0)
+                & (rec['length'] == L)].set_index('gap_lo')
+        cell = lambda k: tuple(p.loc[k, ['nll', 'lo', 'hi']]) if (
+            k in p.index and L == T) else (math.nan,) * 3
+        delta = (_lc_bucket_delta(windows, name, first, last) if L == T
+                 else (math.nan,) * 3)
+        rows.append((name, L, *(cell(first) if L == T else
+                                tuple(p.loc[first, ['nll', 'lo', 'hi']])),
+                     *cell(last), *delta, *b.loc[128, ['rate', 'lo', 'hi']],
+                     *b.loc[L // 2, ['rate', 'lo', 'hi']],
+                     d2l.reach(b.reset_index())))
+    return pd.DataFrame(rows, columns=d2l._LC_COLUMNS['zs_table'])
+
+def _lc_zeroshot_compute(base, schemes, lengths):
+    """LcZeroShot of base under each scheme (no training)."""
+    tier = _lc_tier(base)
+    spec, dev, tok = _LC_TIERS[tier], _lc_device(), lc_tokenizer()
+    windows, needles = [], []
+    for name, sc in schemes.items():
+        model = d2l._load_bf16(_lc_base_path(base), device=dev)
+        _lc_set_scheme(model, sc['scheme'], sc['s'], spec['trained'],
+                       sc.get('mscale'))
+        w, r, _ = _lc_eval(model, tok, tier, max(lengths), lengths,
+                           spec['zs_needles'], spec['loss_windows'])
+        windows.append(w.assign(model=name, seed=0))
+        needles.append(r.assign(model=name, seed=0))
+        del model
+        d2l.lm_free()
+    C = _LC_COLUMNS
+    windows = pd.concat(windows, ignore_index=True)[C['windows']]
+    needles = pd.concat(needles, ignore_index=True)[C['needles']]
+    return LcZeroShot(_lc_zs_table(tier, windows, needles, list(schemes)),
+                      windows, needles, '')
+
+def _lc_part_path(part):
+    """The file a part of lm-lc-evals (lc-zeroshot, lc-reference) is
+    written to by its regeneration."""
+    key = d2l.PRETRAIN_ARTIFACTS['lc-evals'][0]
+    return os.path.join(d2l._rerun_dir(), f'{d2l._next_key(key)}.{part}'
+                        '.json.gz')
+
+def _lc_zs_as_tuple(res):
+    """The zero-shot fields of a stored, pending or fallback result."""
+    if isinstance(res, pd.DataFrame):  # pending: empty tables
+        return d2l._as_tuple(LcZeroShot, res, {
+            'table': _LC_COLUMNS['zs_table'],
+            'windows': _LC_COLUMNS['windows'],
+            'needles': _LC_COLUMNS['needles']})
+    return LcZeroShot(res.zs_table, res.zs_windows, res.zs_needles,
+                      res.label)
+
+def _lc_part_config(part, call):
+    """The configuration stored with a part of lm-lc-evals and checked
+    when it is read: the call, the evaluation sizes (needle windows per
+    length, loss windows, contexts) and the weights (the base's file id;
+    the reference's pinned revision), so a part computed at other sizes or
+    from other weights is refused."""
+    if part == 'lc-reference':
+        tier = 't2'
+        weights = dict(revision=d2l.HF_REVISIONS[call['model_id']])
+    else:
+        tier = _lc_tier(call['base'])
+        weights = dict(weights=d2l._file_id(_lc_base_path(call['base'])))
+    spec = _LC_TIERS[tier]
+    return d2l._jsonable(dict(
+        call, **weights, needles=spec['zs_needles'],
+        windows=spec['loss_windows'],
+        contexts=_lc_contexts(tier, max(call['lengths']))))
+
+def _lc_part_result(part, compute, call, committed):
+    """A part of lm-lc-evals: computed and written when D2L_RERUN names
+    it; else committed(result) of the committed lm-lc-evals after the
+    configuration check (its field part's config, _lc_part_config); else
+    pending."""
+    rerun = d2l._regenerating()
+    if part in rerun:
+        res = compute()
+        meta = dict(config=_lc_part_config(part, call),
+                    label=d2l._label_of(res))
+        d2l.lm_save_rerun(os.path.basename(_lc_part_path(part)),
+                          lambda p: d2l._write_result(p, 'json-table', res,
+                                                      meta),
+                          rerun_dir=d2l._rerun_dir())
+        return res
+    key = d2l.PRETRAIN_ARTIFACTS['lc-evals'][0]
+    if key in d2l.DATA_HUB:
+        res = d2l.load_artifact('lc-evals')
+        stored = getattr(res, {'lc-zeroshot': 'zs_config',
+                               'lc-reference': 'ref_config'}[part])
+        d = d2l._config_diff(_lc_part_config(part, call),
+                             d2l._jsonable(stored))
+        if d:
+            raise ValueError(f'page configuration differs from the committed '
+                             f'run {key}: {part}.{d[0]} {d[1]!r} != {d[2]!r}')
+        return committed(res)
+    return None
+
+def lc_zeroshot(base, schemes, lengths):
+    """The base model ('r2' or 't1') under each RoPE scheme without
+    training: LcZeroShot(table, windows, needles, label). schemes =
+    {name: dict(scheme, s[, mscale])}; table: per scheme at the longest
+    length (and 'none' at the trained length) the losses of the first and
+    last position buckets on 64 test windows, recall in the gap bins
+    (128, 256] and (L / 2, L] (250 needle windows per length) and the
+    reach. Regeneration lc-zeroshot; otherwise the zero-shot part of the
+    committed lm-lc-evals; while that is pending, the T1 zero-shot
+    table, labelled so (show_lc_zeroshot prints the label)."""
+    call = dict(base=base, schemes=schemes, lengths=lengths)
+    res = _lc_part_result('lc-zeroshot', lambda: _lc_zeroshot_compute(
+        **call), call, _lc_zs_as_tuple)
+    if res is not None:
+        return res
+    if d2l._regenerating() or 'lc-zeroshot' in d2l.PRETRAIN_PENDING:
+        return _lc_zs_as_tuple(d2l._pending_result('lc-zeroshot', 'lc-t1'))
+    raise KeyError('lc-zeroshot is not committed yet')
+
+def _lc_load_reference(model_id):
+    """(PackedGPT, tokenizer) of the pinned reference model on the GPU if
+    there is one, bf16, quietly."""
+    import transformers
+    rev = d2l.HF_REVISIONS[model_id]
+    with d2l._quiet():
+        qwen = d2l.load_qwen3(model_id, rev, dtype=torch.bfloat16,
+                              device=_lc_device())
+        tok = transformers.AutoTokenizer.from_pretrained(model_id,
+                                                         revision=rev)
+    tok.model_max_length = 10 ** 7  # whole books are encoded once
+    return d2l.PackedGPT.adopt(qwen).eval(), tok
+
+def _lc_reference_compute(model_id, lengths):
+    model, tok = _lc_load_reference(model_id)
+    spec = _LC_TIERS['t2']
+    w, r, _ = _lc_eval(model, tok, 't2', max(lengths), lengths,
+                       spec['zs_needles'], spec['loss_windows'], gain=False)
+    del model
+    d2l.lm_free()
+    name = model_id.split('/')[-1]
+    return LcReference(w.assign(model=name, seed=0)[_LC_COLUMNS['windows']],
+                       r.assign(model=name, seed=0)[_LC_COLUMNS['needles']],
+                       '')
+
+def lc_reference(model_id, lengths):
+    """The reference model (Qwen3-0.6B-Base, trained to 32,768 tokens) on
+    the needle probe at each length (250 windows) and the loss
+    measurements at the longest (64 windows, its own tokenizer):
+    LcReference(windows, needles, label). Regeneration lc-reference (a part
+    of lm-lc-evals that the T2 merge folds in); otherwise the reference
+    part of the committed lm-lc-evals; pending while that is."""
+    call = dict(model_id=model_id, lengths=lengths)
+    res = _lc_part_result(
+        'lc-reference', lambda: _lc_reference_compute(**call), call,
+        lambda r: LcReference(r.ref_windows, r.ref_needles, r.label))
+    if res is not None:
+        return res
+    if d2l._regenerating() or 'lc-reference' in d2l.PRETRAIN_PENDING:
+        return d2l._as_tuple(LcReference, d2l._pending_result(
+            'lc-reference'), {'windows': _LC_COLUMNS['windows'],
+                              'needles': _LC_COLUMNS['needles']})
+    raise KeyError('lc-reference is not committed yet')
+
+def _lc_part_for_merge(part, call, compute, as_tuple):
+    """A part for the T2 merge: the file its regeneration wrote, or
+    computed here when that regeneration was not run; and its config
+    (_lc_part_config: a part of other sizes or weights is refused)."""
+    config = _lc_part_config(part, call)
+    path = _lc_part_path(part)
+    if os.path.exists(path):
+        res = d2l._read_result(path, 'json-table')
+        d2l._check_config(res, config, os.path.basename(path))
+        return as_tuple(res), config
+    return compute(**call), config
+
+LcProbe = collections.namedtuple(
+    'LcProbe', ['format', 'reach_train', 'format_items', 'reach_queries',
+                'label'])
+
+_LC_PROBE_COLUMNS = {
+    'format': ['model', 'format', 'n', 'k', 'rate', 'lo', 'hi'],
+    'reach_train': ['model', 'step', 'tokens', 'gap_lo', 'gap_hi', 'n', 'k',
+                    'rate', 'lo', 'hi'],
+    'format_items': ['model', 'format', 'item', 'correct'],
+    'reach_queries': ['model', 'step', 'tokens'] + _LC_QUERY_COLUMNS}
+
+def _lc_probe_keys(t1_steps, r2_steps):
+    """{key: sha1} of every checkpoint lc_probe_runs reads: the registered
+    keys of the t1 and r2 runs, per run the format table's final checkpoint
+    (_reference_key's default) first, then the steps; KeyError for a key
+    not registered.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    keys = [d2l._reference_key(p, s) for p, steps in (
+        ('t1', (None, *t1_steps)), ('r2', (None, *r2_steps)))
+            for s in steps]
+    missing = [k for k in keys if k not in d2l.DATA_HUB]
+    if missing:
+        raise KeyError(f'not registered: {", ".join(missing)}')
+    return {k: d2l.DATA_HUB[k][1] for k in dict.fromkeys(keys)}
+
+def _lc_probe_model(preset, step, device):
+    """The checkpoint of run preset at step (None: the final one) from its
+    registered key (downloaded and sha1-checked on first use), in bf16 on
+    device; never a
+    job folder or a local next version (load_reference_model reads those
+    during some regenerations)."""
+    key = d2l._reference_key(preset, step)
+    if key not in d2l.DATA_HUB:
+        raise KeyError(f'{key} is not registered')
+    with d2l._quiet():
+        path = d2l.download_keyed(key)
+    return d2l._load_bf16(path, torch.bfloat16, device)
+
+def _lc_probe_compute(t1_steps, r2_steps):
+    """LcProbe: the format table and reach during pretraining."""
+    f, dev, tok = _LC_PROBE, _lc_device(), lc_tokenizer()
+    _lc_probe_keys(t1_steps, r2_steps)  # every key registered, before work
+    load = lambda preset: lambda: (_lc_probe_model(preset, None, dev), tok)
+    models = [('oracle', lambda: (None, tok)), ('t1', load('t1')),
+              ('r2', load('r2')), (_LC_REFERENCE.split('/')[-1],
+                                   lambda: _lc_load_reference(_LC_REFERENCE))]
+    rows = []
+    for name, get in models:
+        model, tk = get()
+        for fmt in ('template', 'one-hop'):
+            its = _format_items(tk, fmt, f['length'], f['items'])
+            # the control, on every model's own items (Qwen3 has its own
+            # tokenizer): each item is solvable by copying
+            bad = sum(_format_oracle(it) != it['gold'] for it in its)
+            assert not bad, (f'oracle copier misses {bad} {fmt} items '
+                             f'({name})')
+            for i, it in enumerate(its):
+                pred = (_format_oracle(it) if model is None else int(
+                    np.argmax(_choice_ll(model, it['ctx'], it['conts']))))
+                rows.append((name, fmt, i, pred == it['gold']))
+        del model
+        d2l.lm_free()
+    items = pd.DataFrame(rows, columns=_LC_PROBE_COLUMNS['format_items'])
+    table = [(m, fmt, len(x), int(x.sum()), x.mean(),
+              *d2l.wilson_ci(int(x.sum()), len(x)))
+             for (m, fmt), x in items.groupby(['model', 'format'],
+                                              sort=False)['correct']]
+    queries, bins = [], []
+    for preset, steps in (('t1', t1_steps), ('r2', r2_steps)):
+        c = d2l.r2_config(preset)
+        L = c.arch.T
+        needles = needle_windows(tok, L, f['windows'])
+        for step in steps:
+            model = _lc_probe_model(preset, step, dev)
+            q = needle_recall(model, needles).assign(
+                model=preset, step=step, tokens=step * c.global_batch * L)
+            queries.append(q)
+            bins.append(recall_by_gap(q, L).assign(
+                model=preset, step=step, tokens=step * c.global_batch * L))
+            del model
+            d2l.lm_free()
+    P = _LC_PROBE_COLUMNS
+    return LcProbe(pd.DataFrame(table, columns=P['format']),
+                   pd.concat(bins, ignore_index=True)[P['reach_train']],
+                   items, pd.concat(queries, ignore_index=True)[
+                       P['reach_queries']], '')
+
+def lc_probe_runs(t1_steps, r2_steps):
+    """The format table (template against one-hop needle at 1K, 200 items,
+    for the oracle copier, t1, r2 and Qwen3-0.6B-Base) and recall by gap
+    at the trained length for the checkpoints of t1 (at 1K) and r2 (at 4K)
+    at the steps given, 500 windows each: LcProbe(format, reach_train,
+    format_items, reach_queries, label). Regeneration lc-probe (the
+    checkpoints from their registered keys only); otherwise the committed
+    lm-lc-probe-v1, whose stored configuration names the same keys and
+    sha1; pending while that is."""
+    config = dict(t1_steps=t1_steps, r2_steps=r2_steps, probe=_LC_PROBE,
+                  reference=[_LC_REFERENCE, d2l.HF_REVISIONS[_LC_REFERENCE]],
+                  checkpoints=_lc_probe_keys(t1_steps, r2_steps))
+    res = d2l._pretrain_result('lc-probe', lambda: _lc_probe_compute(
+        t1_steps, r2_steps), config)
+    return d2l._as_tuple(LcProbe, res, _LC_PROBE_COLUMNS)
+
+LcRuns = collections.namedtuple(
+    'LcRuns', ['table', 'logs', 'position', 'context', 'recall', 'gain',
+               'timeline', 'short', 'windows', 'needles', 'items',
+               'zs_table', 'zs_windows', 'zs_needles', 'zs_config',
+               'ref_windows', 'ref_needles', 'ref_config', 'tier', 'label'])
+
+_LC_COLUMNS = {
+    'table': ['arm', 'val', 'Δ val', 'NLL last', 'ctx', 'ctx lo', 'ctx hi',
+              'near', 'far', 'reach', 'detectable'],
+    'logs': ['arm', 'seed', 'step', 'tokens', 'stage', 'lr', 'loss',
+             'grad_norm', 'tok_s'],
+    'position': ['model', 'bucket', 'nll', 'lo', 'hi'],
+    'context': ['model', 'context', 'nats', 'lo', 'hi', 'bpb', 'bpb_lo',
+                'bpb_hi'],
+    'recall': ['model', 'seed', 'length', 'gap_lo', 'gap_hi', 'n', 'k',
+               'rate', 'lo', 'hi'],
+    'gain': ['model', 'bucket', 'gain', 'lo', 'hi', 'n'],
+    'timeline': ['arm', 'seed', 'step', 'tokens', 'length', 'nll_first',
+                 'nll_last', 'near_k', 'near_n', 'near_lo', 'far_k', 'far_n',
+                 'far_lo', 'gain', 'gain_lo'],
+    'short': ['arm', 'Δ val', 'val lo', 'val hi', 'Δ suite', 'suite lo',
+              'suite hi', 'Δ near', 'near lo', 'near hi'],
+    'windows': ['model', 'seed', 'measure', 'bucket', 'window', 'sum', 'n'],
+    'needles': ['model', 'seed', 'length', 'window', 'needle', 'gap',
+                'correct'],
+    'items': ['model', 'seed', 'task', 'item_id', 'score'],
+    'zs_table': ['scheme', 'length', 'first', 'first lo', 'first hi',
+                 'last', 'last lo', 'last hi', 'Δ', 'Δ lo', 'Δ hi', 'near', 'near lo', 'near hi',
+                 'far', 'far lo', 'far hi', 'reach'],
+    'zs_windows': ['model', 'seed', 'measure', 'bucket', 'window', 'sum',
+                   'n'],
+    'zs_needles': ['model', 'seed', 'length', 'window', 'needle', 'gap',
+                   'correct'],
+    'ref_windows': ['model', 'seed', 'measure', 'bucket', 'window', 'sum',
+                    'n'],
+    'ref_needles': ['model', 'seed', 'length', 'window', 'needle', 'gap',
+                    'correct']}
+
+_LC_STATE_EVERY = 50
+
+_LC_NOT_IDENTITY = ('evaluate',)  # fields that do not change training
+
+def _lc_slug(arm):
+    return arm.lower().replace(' ', '-')
+
+def _lc_configs(arms, base, tokens, seq_len, batch_tokens, peak_lr=1e-4,
+                warmup=20, decay_frac=0.15, long_share=0.5):
+    """One JSON-able configuration per (arm, seed): the stages (window T,
+    scale s, steps), the schedule and the data shares; evaluate: whether
+    the periodic needle evaluation runs (T2 only).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    tier = _lc_tier(base)
+    out = {}
+    for name, a in arms.items():
+        stages = []
+        for T, s, share in a['stages']:
+            if seq_len % T or seq_len // T > 2:
+                raise ValueError(f'stage window {T}: seq_len or half of it')
+            stages.append(dict(T=T, s=s, steps=round(share * tokens /
+                                                     batch_tokens)))
+        steps = sum(st['steps'] for st in stages)
+        for seed in a.get('seeds', (0,)):
+            out[name, seed] = dict(
+                tier=tier, arm=name, seed=seed, base=base,
+                scheme=a['scheme'], mscale=a.get('mscale'), stages=stages,
+                steps=steps, seq_len=seq_len,
+                global_batch=batch_tokens // seq_len,
+                micro_batch=_LC_MICRO[tier], peak_lr=peak_lr, warmup=warmup,
+                decay=round(decay_frac * steps), long_share=long_share,
+                trained_len=_LC_TIERS[tier]['trained'], z_loss=1e-4,
+                eval_every=_LC_EVAL_EVERY, evaluate=tier == 't2')
+    return out
+
+def _lc_stage_of(cfg, step):
+    """The index of the stage that step (0-based) belongs to."""
+    end = 0
+    for k, st in enumerate(cfg['stages']):
+        end += st['steps']
+        if step < end:
+            return k
+    return len(cfg['stages']) - 1
+
+def _lc_set_stage(model, cfg, k):
+    st = cfg['stages'][k]
+    return _lc_set_scheme(model, cfg['scheme'], st['s'], cfg['trained_len'],
+                          cfg['mscale'])
+
+class _StagedStream:
+    """A MixStream whose windows are cut into seq_len / T pieces in the
+    stages with a shorter window T (document ids and positions recomputed
+    per piece, so no piece attends to another): the same tokens per step
+    and one compiled shape."""
+    def __init__(self, mix, cfg, eos_id):
+        self.mix, self.cfg, self.eos_id = mix, cfg, eos_id
+        self.rank, self.world = mix.rank, mix.world
+
+    @property
+    def step(self):
+        return self.mix.step
+
+    @step.setter
+    def step(self, value):
+        self.mix.step = value
+
+    def batch(self, step):
+        b = self.mix.batch(step)
+        T = self.cfg['stages'][_lc_stage_of(self.cfg, step)]['T']
+        X = b['input_ids']
+        n, k = X.shape[0], X.shape[1] // T
+        if k == 1:
+            return b
+        doc, pos = d2l.doc_ids_from_eos(X.reshape(n * k, T).int(),
+                                        self.eos_id)
+        doc = doc.view(n, k, T).long()
+        first = F.pad((doc.amax(-1) + 1)[:, :-1], (1, 0)).cumsum(-1)
+        return dict(b, doc_ids=(doc + first[..., None]).view(n, -1).to(
+            b['doc_ids'].dtype), pos_ids=pos.view(n, -1).to(
+            b['pos_ids'].dtype))
+
+    def state_dict(self):
+        return self.mix.state_dict()
+
+    def load_state_dict(self, state):
+        self.mix.load_state_dict(state)
+
+def _lc_stream(shards, cfg):
+    """The arm's batches: the long half and the replay in the shares
+    (long_share, 1 - long_share), the arm's seed for streams and mixture."""
+    T, B, seed = cfg['seq_len'], cfg['global_batch'], cfg['seed']
+    streams = [d2l.PackedStream(shards[k], T, B, seed=seed)
+               for k in ('long', 'short')]
+    mix = d2l.mix_streams(streams, (cfg['long_share'],
+                                    1 - cfg['long_share']), B, seed=seed)
+    return _StagedStream(mix, cfg, shards['long'].eos_id)
+
+def _lc_job(cfg):
+    return os.path.join(d2l._job_root(), 'lc', f'{cfg["tier"]}-'
+                        f'{_lc_slug(cfg["arm"])}-s{cfg["seed"]}')
+
+def _lc_identity(cfg):
+    """The record of an arm in its job folder: configuration (without the
+    fields that do not change training) and base."""
+    keep = {k: v for k, v in cfg.items() if k not in _LC_NOT_IDENTITY}
+    return dict(config=d2l._jsonable(keep),
+                base=[cfg['base'], d2l._file_id(_lc_base_path(cfg['base']))])
+
+def _lc_check_recipe(cfg):
+    """Refuse an arm of seed > 0 whose configuration differs from its
+    seed-0 arm (the finished folder's record, else the configuration seed 0
+    would have) in anything but the seed and the evaluation flag: the new
+    T2 seeds 1-2 and T1 seeds 3-4 train with the recipe of the first
+    build's seeds."""
+    zero = dict(cfg, seed=0)
+    path = os.path.join(_lc_job(zero), 'arm.json')
+    ref = _lc_identity(zero)
+    if os.path.exists(path):
+        with open(path) as f:
+            ref = json.load(f)
+    mine = _lc_identity(cfg)
+    diff = sorted(k for k in set(mine['config']) | set(ref['config'])
+                  if mine['config'].get(k) != ref['config'].get(k))
+    if diff != ['seed'] or mine['base'] != ref['base']:
+        raise ValueError(f'{cfg["arm"]} seed {cfg["seed"]} differs from seed '
+                         f'0 in {diff or ["base"]}')
+
+def _bf16_copy(model):
+    import copy
+    return copy.deepcopy(model).to(torch.bfloat16).eval()
+
+def _lc_timeline_row(model, cfg, step, tokenizer):
+    """The periodic evaluation of a bf16 copy of model after `step` steps:
+    the losses of the first and last position buckets, near recall
+    (32, 512] and far recall (beyond the trained length) with lower Wilson
+    bounds, and the gain beyond the trained length with its lower bound,
+    all at the window of the stage the model is in (`length`: a
+    progressive arm's first stage is evaluated at its own window, with
+    the scale it is trained at, never beyond it)."""
+    spec, L0 = _LC_TIERS[cfg['tier']], cfg['trained_len']
+    T = cfg['stages'][_lc_stage_of(cfg, max(step - 1, 0))]['T']
+    ev = _bf16_copy(model)
+    w, r, _ = _lc_eval(ev, tokenizer, cfg['tier'], T, (T,),
+                       spec['eval_needles'], spec['eval_windows'],
+                       contexts=False)
+    del ev
+    d2l.lm_free()
+    ratio = lambda x: float(x['sum'].sum() / x['n'].sum())
+    nll = w[w['measure'] == 'nll']
+    far = [bucket_name(a, b) for a, b in _lc_gain_bins(T) if a >= L0]
+    g = w[(w['measure'] == 'gain') & w['bucket'].isin(far)].groupby(
+        'window')[['sum', 'n']].sum()
+    gain, gain_lo, _ = window_ci(g['sum'], g['n'])
+    out = dict(arm=cfg['arm'], seed=cfg['seed'], step=step,
+               tokens=step * cfg['global_batch'] * cfg['seq_len'], length=T,
+               nll_first=ratio(nll[nll['bucket'] == bucket_name(0, L0)]),
+               nll_last=ratio(nll[nll['bucket'] == bucket_name(T - L0, T)]))
+    for name, (a, b) in (('near', _LC_NEAR), ('far', (L0, T))):
+        x = r[(r['gap'] > a) & (r['gap'] <= b)]['correct']
+        out.update({f'{name}_k': int(x.sum()), f'{name}_n': len(x),
+                    f'{name}_lo': d2l.wilson_ci(int(x.sum()), len(x))[0]})
+    return dict(out, gain=gain, gain_lo=gain_lo, probe='needle')
+
+def _lc_read_timeline(job):
+    """The periodic needle evaluations in job (none for an arm trained
+    before them: its rows have no 'probe' field)."""
+    path = os.path.join(job, 'timeline.jsonl')
+    rows = []
+    if os.path.exists(path):
+        with open(path) as f:
+            rows = [r for r in map(json.loads, f) if r.get('probe') ==
+                    'needle']
+    if not rows:
+        return pd.DataFrame(columns=_LC_COLUMNS['timeline'])
+    return pd.DataFrame(rows).drop_duplicates('step', keep='last')[
+        _LC_COLUMNS['timeline']]
+
+def _lc_train(model, stream, cfg, job, stop=None):
+    """Train one arm (resumable in job; at most `stop` steps): the log
+    rows; the periodic evaluations (when cfg['evaluate']) go to
+    job/timeline.jsonl."""
+    dev = _device_of(model)
+    T = cfg['seq_len']
+    pc = d2l.PretrainConfig(
+        f'lc-{_lc_slug(cfg["arm"])}', d2l._arch_of(model, T), cfg['steps'],
+        cfg['global_batch'], cfg['micro_batch'], cfg['peak_lr'],
+        cfg['warmup'], cfg['decay'], z_loss=cfg['z_loss'],
+        compile=dev.type == 'cuda', probe_every=0, stats_every=0,
+        val_every=0, ckpt_steps=(cfg['steps'],),
+        state_every=_LC_STATE_EVERY, seed=cfg['seed'], out_dir=job)
+    run = d2l._PretrainRun(model, stream, pc, None, 'auto')
+    stage = _lc_stage_of(cfg, run.start)
+    _lc_set_stage(run.raw, cfg, stage)  # RoPE is not in the state
+    evaluate = cfg.get('evaluate', False)
+    tok = lc_tokenizer() if evaluate else None
+    timeline = os.path.join(job, 'timeline.jsonl')
+
+    def log_eval(step):
+        row = _lc_timeline_row(run.raw, cfg, step, tok)
+        with open(timeline, 'a') as f:
+            f.write(json.dumps(d2l._jsonable(row)) + '\n')
+
+    if evaluate and run.start == 0:
+        log_eval(0)
+    for seg in run.segments():
+        for step in range(seg.start, min(seg.total, stop or seg.total)):
+            if _lc_stage_of(cfg, step) != stage:  # the next stage's scale
+                stage = _lc_stage_of(cfg, step)
+                _lc_set_stage(run.raw, cfg, stage)
+                torch._dynamo.reset()
+                run.model = torch.compile(run.raw) if pc.compile else run.raw
+            lr = d2l.wsd_lr(step, cfg['steps'], cfg['warmup'], cfg['decay'],
+                            cfg['peak_lr'])
+            for group in run.optimizer.param_groups:
+                group['lr'] = lr
+            t0 = time.perf_counter()
+            batch, micro, n_valid = run.batch(step)
+            t1 = time.perf_counter()
+            out = d2l._cpt_step(run.model, run.optimizer, micro, pc, n_valid)
+            done = step + 1
+            row = dict(step=done, tokens=done * run.step_tokens, lr=lr,
+                       stage=stage, **out)
+            run.record(seg, row, batch, None, t1 - t0, t0)
+            if run.stopped(row):
+                raise FloatingPointError(f'{job}: non-finite loss at '
+                                         f'step {done}')
+            if evaluate and (done % cfg['eval_every'] == 0
+                             or done == cfg['steps']):
+                log_eval(done)
+    return run.finish()
+
+def _lc_check_disk(cfg):
+    path = os.path.abspath(d2l._job_root())
+    while not os.path.exists(path):
+        path = os.path.dirname(path)
+    free = shutil.disk_usage(path).free / 2 ** 30
+    if free < _LC_MIN_FREE_GB[cfg['tier']]:
+        raise OSError(f'{free:.0f} GiB free under {path}; a {cfg["tier"]} '
+                      f'arm starts with at least '
+                      f'{_LC_MIN_FREE_GB[cfg["tier"]]} GiB')
+
+def _lc_arm_run(cfg):
+    """Train one arm and seed (or read its finished job folder):
+    {log, timeline, gib, tok_s, label}."""
+    job, ident = _lc_job(cfg), _lc_identity(cfg)
+    done = os.path.join(job, 'DONE')
+    if not d2l._cpt_check_job(job, ident):
+        d2l._cpt_check_job(job, ident, 'arm.json')  # resume the same arm
+        if cfg['seed']:
+            _lc_check_recipe(cfg)
+        _lc_check_disk(cfg)
+        os.makedirs(job, exist_ok=True)
+        with open(os.path.join(job, 'arm.json'), 'w') as f:
+            json.dump(ident, f)
+        dev = _lc_device()
+        torch._dynamo.reset()  # one process trains several arms
+        model = d2l._load_bf16(_lc_base_path(cfg['base']), torch.float32,
+                               dev).train()
+        shards = long_data(cfg['tier']).shards
+        if dev.type == 'cuda':
+            torch.cuda.reset_peak_memory_stats(dev)
+        with d2l._quiet():
+            _lc_train(model, _lc_stream(shards, cfg), cfg, job)
+        gib = (torch.cuda.max_memory_allocated(dev) / 2 ** 30
+               if dev.type == 'cuda' else float('nan'))
+        with open(done, 'w') as f:
+            json.dump(dict(ident, gib=gib), f)
+        shutil.rmtree(os.path.join(job, 'state'), ignore_errors=True)
+        del model
+        d2l.lm_free()
+    with open(done) as f:
+        info = json.load(f)
+    log = d2l._read_job_logs(job).assign(arm=cfg['arm'], seed=cfg['seed'])
+    steady = log.loc[log['step'] > 20, 'tok_s']
+    return dict(log=log.reindex(columns=_LC_COLUMNS['logs']),
+                timeline=_lc_read_timeline(job) if cfg.get('evaluate')
+                else pd.DataFrame(columns=_LC_COLUMNS['timeline']),
+                gib=info['gib'],
+                tok_s=float(steady.median()) if len(steady) else math.nan,
+                label='')
+
+def _lc_eval_settings(tier, cfg):
+    """What a final evaluation measures: the base (cfg None) at its trained
+    length (needles, val loss, suite); an arm at the trained length, every
+    stage's window and its own (needles), loss windows at its own length,
+    val loss and suite."""
+    spec = _LC_TIERS[tier]
+    common = dict(needles=spec['needles'], val=_LC_VAL_TOKENS,
+                  suite=[list(LC_TASKS), _LC_SUITE_N])
+    if cfg is None:
+        return dict(common, T=spec['trained'], lengths=[spec['trained']],
+                    windows=0)
+    lengths = sorted({spec['trained'], cfg['seq_len']}
+                     | {st['T'] for st in cfg['stages']})
+    return dict(common, T=cfg['seq_len'], lengths=lengths,
+                windows=spec['loss_windows'],
+                contexts=_lc_contexts(tier, cfg['seq_len']))
+
+def _lc_model_job(tier, cfg):
+    """(job folder, weights) of a final evaluation: the base or an arm."""
+    if cfg is None:
+        base = 'r2' if tier == 't2' else 't1'
+        return (os.path.join(d2l._job_root(), 'lc', f'{tier}-base'),
+                _lc_base_path(base))
+    job = _lc_job(cfg)
+    if not d2l._cpt_check_job(job, _lc_identity(cfg)):
+        raise FileNotFoundError(f'{job}: the arm is not done')
+    return job, os.path.join(job, 'ckpt', f's{cfg["steps"]}.safetensors')
+
+def _lc_model_eval(tier, cfg):
+    """LcEval of one model (the base when cfg is None), kept in its job
+    folder's evals.json.gz under the settings and the weights' id."""
+    job, weights = _lc_model_job(tier, cfg)
+    s = _lc_eval_settings(tier, cfg)
+    ident = d2l._jsonable(dict(s, weights=d2l._file_id(weights)))
+    path = os.path.join(job, 'evals.json.gz')
+    if os.path.exists(path):
+        res = d2l._read_result(path, 'json-table')
+        d2l._check_config(res, ident, path)
+        return res
+    model = d2l._load_bf16(weights, device=_lc_device())
+    suite = d2l._cpt_suite(LC_TASKS, n_max=_LC_SUITE_N, name='lc')
+    w, r, it = _lc_eval(model, lc_tokenizer(), tier, s['T'], s['lengths'],
+                        s['needles'], s['windows'], val=True, suite=suite)
+    del model
+    d2l.lm_free()
+    res = LcEval(w, r, it, '')
+    os.makedirs(job, exist_ok=True)
+    d2l._write_result(path, 'json-table', res, dict(config=ident, label=''))
+    return res
+
+def _lc_eval_one(cfgs, only):
+    """lc-t2-evals --only: the final evaluation of the model whose job
+    folder is named only ('t2-base' or an arm's)."""
+    tier = next(iter(cfgs.values()))['tier']
+    names = {f'{tier}-base': None, **{os.path.basename(_lc_job(c)): c
+                                      for c in cfgs.values()}}
+    if only not in names:
+        raise ValueError(f'--only is one of {sorted(names)}, not {only!r}')
+    return _lc_model_eval(tier, names[only])
+
+def _suite_delta(a, b, n_boot=2000, seed=0):
+    """Suite mean (the mean over tasks of each task's mean) of a minus b on
+    the same items, with a 95% interval from resampling items within each
+    task: (delta, lo, hi).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    m = a.merge(b, on=['task', 'item_id'], suffixes=('_a', '_b'))
+    if not len(m):
+        return math.nan, math.nan, math.nan
+    rng = np.random.default_rng(seed)
+    point, boots = [], []
+    for _, t in m.groupby('task'):
+        d = (t['score_a'] - t['score_b']).to_numpy(dtype=float)
+        point.append(d.mean())
+        boots.append(d[rng.integers(len(d), size=(n_boot, len(d)))].mean(1))
+    lo, hi = np.quantile(np.mean(boots, 0), [0.025, 0.975])
+    return float(np.mean(point)), float(lo), float(hi)
+
+def _lc_short(tier, windows, items, needles, arms):
+    """Per arm: the val loss at the trained length, the suite mean and near
+    recall at the trained length minus the base's, with 95% intervals
+    (paired by window, item and query; seeds averaged per window, item
+    and query)."""
+    L0 = _LC_TIERS[tier]['trained']
+    val = windows[windows['measure'] == 'val'].groupby(
+        ['model', 'window'])[['sum', 'n']].sum()
+    per = (val['sum'] / val['n']).unstack('model')
+    score = items.groupby(['model', 'task', 'item_id'])['score'].mean()
+    near = needles[(needles['length'] == L0) & (needles['gap'] >
+                                                _LC_NEAR[0])
+                   & (needles['gap'] <= _LC_NEAR[1])]
+    q = near.groupby(['model', 'window', 'needle'])['correct'].mean(
+        ).unstack('model')
+    rows = []
+    for arm in arms:
+        d, lo, hi = window_ci(per[arm] - per['base'], np.ones(len(per)))
+        s = _suite_delta(score[arm].reset_index(),
+                         score['base'].reset_index())
+        dq = (q[arm] - q['base']).groupby('window').agg(['sum', 'count'])
+        rows.append((arm, d, lo, hi, *s, *window_ci(dq['sum'],
+                                                    dq['count'])))
+    return pd.DataFrame(rows, columns=_LC_COLUMNS['short'])
+
+def _lc_reach(recall, model, L, lo=0.5, strict=False):
+    b = recall[(recall['model'] == model) & (recall['seed'] == -1)
+               & (recall['length'] == L)]
+    return d2l.reach(b, lo, strict) if len(b) else math.nan
+
+def _lc_table(tier, T, windows, needles, recall, arms, ref):
+    """Per model (the arms, the base as the zero-shot PI model, the
+    reference): val loss at the trained length, the loss in the last
+    position bucket, loss with the whole window minus with the trained
+    length on the second half of each window (with its interval), near
+    and far recall at T (seeds averaged per query), reach and detectable
+    to at T."""
+    L0 = _LC_TIERS[tier]['trained']
+    val = windows[windows['measure'] == 'val'].groupby('model')[
+        ['sum', 'n']].sum()
+    val = val['sum'] / val['n']
+    pos = _lc_position(windows)
+    last = bucket_name(T - L0, T)
+    rows = []
+    for name, model in [(a, a) for a in arms] + [('base', 'PI, zero-shot')] + (
+            [(ref, ref)] if ref else []):
+        p = pos[(pos['model'] == model) & (pos['bucket'] == last)]['nll']
+        v = val.get('base' if name == 'base' else model, math.nan)
+        ctx = _lc_ctx_delta(windows, model, _length_name(L0))[:3]
+        if model == ref:
+            v, ctx, p = math.nan, (math.nan,) * 3, []
+        rows.append((name, v, v - val.get('base', math.nan),
+                     float(p.iloc[0]) if len(p) else math.nan, *ctx,
+                     _lc_range(needles, model, T, *_LC_NEAR)[0],
+                     _lc_range(needles, model, T, L0, T)[0],
+                     _lc_reach(recall, model, T),
+                     _lc_reach(recall, model, T, 0.25, strict=True)))
+    return pd.DataFrame(rows, columns=_LC_COLUMNS['table'])
+
+def _lc_merge(parts, cfgs, zs, zs_config, ref=None, ref_config=None):
+    """LcRuns from the arms' parts {(arm, seed): part}, the zero-shot result
+    and (T2) the reference: every model's final evaluation (read from its
+    job folder, computed if missing), then the tables."""
+    cfg0 = next(iter(cfgs.values()))
+    tier, T, C = cfg0['tier'], cfg0['seq_len'], _LC_COLUMNS
+    evals = [('base', 0, _lc_model_eval(tier, None))] + [
+        (a, s, _lc_model_eval(tier, c)) for (a, s), c in cfgs.items()]
+    cat = lambda xs, cols: pd.concat(xs, ignore_index=True)[cols]
+    windows = cat([e.windows.assign(model=a, seed=s) for a, s, e in evals],
+                  C['windows'])
+    needles = cat([e.needles.assign(model=a, seed=s) for a, s, e in evals],
+                  C['needles'])
+    items = cat([e.items.assign(model=a, seed=s) for a, s, e in evals],
+                C['items'])
+    zero = lambda df: df.assign(model=df['model'] + ', zero-shot')
+    ref_name = None if ref is None else ref.needles['model'].iloc[0]
+    all_w = pd.concat([windows, zero(zs.windows)] + (
+        [] if ref is None else [ref.windows]), ignore_index=True)
+    all_n = pd.concat([needles, zero(zs.needles)] + (
+        [] if ref is None else [ref.needles]), ignore_index=True)
+    arms = list(dict.fromkeys(a for a, _ in cfgs))
+    recall = _lc_recall(all_n)
+    shown = ['PI, zero-shot', 'YaRN, zero-shot'] + arms
+    position = _lc_position(all_w[all_w['model'].isin(shown)])
+    context = _lc_context(all_w, shown + ([ref_name] if ref_name else []))
+    table = _lc_table(tier, T, all_w, all_n, recall, arms, ref_name)
+    parts = [parts[k] for k in cfgs]
+    empty = lambda k: pd.DataFrame(columns=C[k])
+    return LcRuns(
+        table, cat([p['log'] for p in parts], C['logs']), position, context,
+        recall, _lc_gain(windows), cat([empty('timeline')] + [
+            p['timeline'] for p in parts if len(p['timeline'])],
+            C['timeline']), _lc_short(tier, windows, items, needles, arms),
+        windows, needles, items, zs.table, zs.windows, zs.needles, zs_config,
+        empty('windows') if ref is None else ref.windows,
+        empty('needles') if ref is None else ref.needles, ref_config, tier,
+        '')
+
+def _lc_t1_compute(cfgs):
+    """The T1 campaign in one process: zero-shot on the t1 checkpoint at
+    the T1 lengths, every arm and seed, and the merge."""
+    spec = _LC_TIERS['t1']
+    call = dict(_lc_zeroshot_call(), base='t1',
+                lengths=(spec['trained'], spec['length']))
+    zs = _lc_zeroshot_compute(**call)
+    parts = {k: _lc_arm_run(c) for k, c in cfgs.items()}
+    return _lc_merge(parts, cfgs, zs, d2l._jsonable(call))
+
+def lc_arms(arms, base, tokens, seq_len, batch_tokens, peak_lr=1e-4,
+            warmup=20, decay_frac=0.15, long_share=0.5):
+    """Extend base ('r2' at 4K or 't1' at 1K) to seq_len, one run per arm
+    and seed, and evaluate it: LcRuns(table, logs, position, context,
+    recall, gain, timeline, short, windows, needles, items, zs_table,
+    zs_windows, zs_needles, zs_config, ref_windows, ref_needles,
+    ref_config, label). arms = {name: dict(scheme, stages, seeds[,
+    mscale])}, stages a tuple of (window T, scale s, share of the tokens).
+    base 'r2' (T2: one regeneration per arm and seed, _LC_T2_NAMES, merged
+    by lc-t2-evals) or 't1' (the regeneration lc-t1). Otherwise the
+    committed result; while the T2 arms are pending, the T1 arms, labelled
+    so (every show_lc_* display prints the label)."""
+    config = dict(arms=arms, base=base, tokens=tokens, seq_len=seq_len,
+                  batch_tokens=batch_tokens, peak_lr=peak_lr, warmup=warmup,
+                  decay_frac=decay_frac, long_share=long_share)
+    cfgs = _lc_configs(arms, base, tokens, seq_len, batch_tokens, peak_lr,
+                       warmup, decay_frac, long_share)
+    if base == 't1':
+        res = d2l._pretrain_result('lc-t1', lambda: _lc_t1_compute(cfgs),
+                                   config)
+        return d2l._as_tuple(LcRuns, res, _LC_COLUMNS)
+    if set(cfgs) - set(_LC_T2_NAMES):
+        raise ValueError(f'T2 arms and seeds are {sorted(_LC_T2_NAMES)}')
+    only = os.environ.get('D2L_PRETRAIN_ONLY')
+    if only and 'lc-t2-evals' in d2l._regenerating():
+        _lc_eval_one(cfgs, only)  # one model; the merge reads it back
+        return d2l._as_tuple(LcRuns, d2l._pending_result('lc-t2-evals'),
+                             _LC_COLUMNS)
+    parts = {_LC_T2_NAMES[k]: (lambda c=c: _lc_arm_run(c), c)
+             for k, c in cfgs.items()}
+    names = {_LC_T2_NAMES[k]: k for k in cfgs}
+
+    def merge(results):
+        zs, zs_config = _lc_part_for_merge(
+            'lc-zeroshot', _lc_zeroshot_call(), _lc_zeroshot_compute,
+            lambda r: LcZeroShot(r.table, r.windows, r.needles, ''))
+        ref, ref_config = _lc_part_for_merge(
+            'lc-reference', _lc_reference_call(), _lc_reference_compute,
+            lambda r: LcReference(r.windows, r.needles, ''))
+        return _lc_merge({names[k]: d2l._part(v) for k, v in
+                          results.items()}, cfgs, zs, zs_config, ref,
+                         ref_config)
+    res = d2l._pretrain_merged('lc-t2-evals', parts, merge, config,
+                               fallback='lc-t1')
+    return d2l._as_tuple(LcRuns, res, _LC_COLUMNS)
+
+def lc_memory_probe(micro_batches=(1, 2), steps=10, warmup=3):
+    """The D2 probe of the T2 arms on one GPU: per configuration (the PI
+    arm at each micro-batch size, and the progressive arm's first stage,
+    8K pieces, at the first) peak GiB reserved, median seconds per step
+    after compilation, tokens per second and the projected hours of the
+    arm's steps (no evaluations), as a DataFrame."""
+    import tempfile
+    cfgs = _lc_configs(**_lc_t2_call())
+    runs = [('PI', m) for m in micro_batches] + [('YaRN-prog',
+                                                  micro_batches[0])]
+    shards, dev, rows = long_data('t2').shards, torch.device('cuda'), []
+    for arm, m in runs:
+        cfg = dict(cfgs[arm, 0], micro_batch=m, evaluate=False)
+        if arm == 'YaRN-prog':  # the first stage only
+            cfg['stages'] = [dict(cfg['stages'][0], steps=cfg['steps'])]
+        torch._dynamo.reset()
+        model = d2l._load_bf16(_lc_base_path('r2'), torch.float32,
+                               dev).train()
+        torch.cuda.reset_peak_memory_stats(dev)
+        os.makedirs(d2l._job_root(), exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(dir=d2l._job_root()) as job, \
+                    d2l._quiet():
+                log = _lc_train(model, _lc_stream(shards, cfg), cfg, job,
+                                stop=steps + warmup)
+            t = float(log['step_s'].iloc[warmup:].median())
+        except torch.OutOfMemoryError:
+            t = math.nan  # the row says so: gib is the card's limit
+        T = cfg['stages'][0]['T']
+        rows.append(dict(arm=arm, window=T, micro_batch=m,
+                         gib=torch.cuda.max_memory_reserved(dev) / 2 ** 30,
+                         step_s=t, tok_s=cfg['global_batch'] *
+                         cfg['seq_len'] / t,
+                         arm_hours=cfgs[arm, 0]['steps'] * t / 3600))
+        del model
+        torch._dynamo.reset()
+        d2l.lm_free()
+    return pd.DataFrame(rows)
+
+def _lc_rules(axes, chance=1 / 8):
+    """Chance (dashed) and the reach thresholds 0.5 and 0.25 (dotted).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    axes.axhline(chance, color='black', ls='--', lw=0.8)
+    for y in (0.5, 0.25):
+        axes.axhline(y, color='black', ls=':', lw=0.8)
+
+def _lc_recall_axes(axes, curves, grey=(), title=None):
+    """Recall against gap (log axis) on axes: curves {label: bins} (gap_lo,
+    gap_hi, rate, lo, hi), each with its Wilson band; labels in grey drawn
+    in grey."""
+    for i, (label, b) in enumerate(curves.items()):
+        x = np.sqrt(b['gap_lo'] * b['gap_hi']).to_numpy()
+        color = '0.5' if label in grey else f'C{i % 10}'
+        axes.plot(x, b['rate'], '-o', ms=3, color=color, label=label)
+        axes.fill_between(x, b['lo'], b['hi'], color=color, alpha=0.15,
+                          linewidth=0)
+    _lc_rules(axes)
+    axes.set_xscale('log', base=2)
+    axes.set_ylim(0, 1.02)
+    axes.set_xlabel('gap (tokens back)')
+    if title:
+        axes.set_title(title)
+
+def plot_lc_train(logs, smooth=10):
+    """Training loss (a running mean over smooth steps) against tokens for
+    each arm's first seed, the progressive arm's stage switch marked."""
+    logs = logs[logs['seed'] == 0]
+    if not len(logs):
+        return
+    X, Y, names = [], [], []
+    for arm, g in logs.groupby('arm', sort=False):
+        X.append(g['tokens'].to_numpy() / 1e6)
+        Y.append(g['loss'].rolling(smooth, min_periods=1).mean().to_numpy())
+        names.append(arm)
+    d2l.plot(X, Y, 'tokens (millions)', 'training loss (nats)',
+             legend=names, figsize=(4.5, 2.8))
+    for g in [g for _, g in logs.groupby('arm') if g['stage'].nunique() > 1]:
+        switch = g.loc[g['stage'].diff() > 0, 'tokens'].iloc[0] / 1e6
+        d2l.plt.gca().axvline(switch, color='black', ls=':', lw=1)
+
+def plot_lc_loss(runs):
+    """Left: loss by position bucket with 95% intervals (the zero-shot PI
+    and YaRN models and the arms). Right: the loss of the second half of
+    each window given c tokens of context minus given the first context,
+    in bits per byte when the reference model is drawn (other tokenizer),
+    else in nats per token."""
+    fig, (a, b) = d2l.plt.subplots(1, 2, figsize=(8, 2.8))
+    p = runs.position
+    buckets = list(dict.fromkeys(p['bucket']))
+    d2l.plot_intervals(buckets, {
+        m: tuple(g.set_index('bucket').reindex(buckets)[k].to_numpy()
+                 for k in ('nll', 'lo', 'hi'))
+        for m, g in p.groupby('model', sort=False)}, 'position bucket',
+        'loss (nats)', axes=a)
+    c = runs.context
+    bpb = len(runs.ref_needles) > 0
+    cols = ('bpb', 'bpb_lo', 'bpb_hi') if bpb else ('nats', 'lo', 'hi')
+    names = list(dict.fromkeys(c['context']))
+    d2l.plot_intervals(names, {
+        m: tuple(g.set_index('context').reindex(names)[k].to_numpy()
+                 for k in cols)
+        for m, g in c.groupby('model', sort=False)}, 'context given',
+        f'Δ loss ({"bits per byte" if bpb else "nats"})', axes=b,
+        reference=0.0)
+    for ax in (a, b):
+        if ax.get_legend():
+            ax.get_legend().remove()
+    b.legend(loc='upper left', bbox_to_anchor=(1.01, 1), fontsize='small')
+
+def plot_lc_recall(runs):
+    """Recall against gap with Wilson bands (seeds pooled): at the arms'
+    length the zero-shot PI model, the arms and the reference (grey); at
+    the trained length the base unscaled, the arms and the reference."""
+    r = runs.recall[runs.recall['seed'] == -1]
+    T, ref = int(r['length'].max()), None
+    if len(runs.ref_needles):
+        ref = runs.ref_needles['model'].iloc[0]
+    L0 = min(L for L in r['length'].unique())
+    arms = list(dict.fromkeys(runs.table['arm']))[:-2 if ref else -1]
+    fig, axes = d2l.plt.subplots(1, 2, figsize=(8, 2.8), sharey=True)
+    for ax, L, first in ((axes[0], T, 'PI, zero-shot'), (axes[1], L0,
+                                                          'base')):
+        curves = {m: r[(r['model'] == m) & (r['length'] == L)]
+                  for m in [first] + arms + ([ref] if ref else [])}
+        _lc_recall_axes(ax, {m: b for m, b in curves.items() if len(b)},
+                        grey=(ref,), title=f'window {_length_name(L)}')
+    axes[0].set_ylabel('recall')
+    axes[1].legend(loc='upper left', bbox_to_anchor=(1.01, 1),
+                   fontsize='small')
+
+def plot_reach_train(probe):
+    """Recall against gap (log axis, each octave bin at its geometric
+    middle) at the trained length, one line per checkpoint from light
+    (early) to dark (late), a panel per run (t1 at 1K, r2 at 4K), each
+    with its legend beside it; chance dashed, the reach thresholds 0.5 and
+    0.25 dotted."""
+    runs = list(probe.reach_train.groupby('model', sort=False))
+    fig, axes = d2l.plt.subplots(1, len(runs), figsize=(4.5 * len(runs), 2.8),
+                                 sharey=True, squeeze=False,
+                                 layout='constrained')
+    for ax, (m, x) in zip(axes[0], runs):
+        by = [(step, b.sort_values('gap_lo')) for step, b in x.groupby('step')]
+        g = [np.sqrt(b['gap_lo'] * b['gap_hi']).to_numpy() for _, b in by]
+        names = [f'step {step:,}' for step, _ in by]
+        d2l.plot(g, [b['rate'].to_numpy() for _, b in by],
+                 'gap (tokens back)', 'recall' if ax is axes[0, 0] else '',
+                 ylim=(0, 1.02), xscale='log', fmts=['-o'] * len(by),
+                 figsize=(4.5 * len(runs), 2.8), axes=ax)
+        for i, line in enumerate(ax.get_lines()):
+            line.set_color(d2l.plt.cm.viridis_r(0.15 + 0.75 * i / max(
+                1, len(by) - 1)))
+            line.set_markersize(3)
+        ax.legend(names, fontsize='x-small', loc='center left',
+                  bbox_to_anchor=(1, 0.5))  # beside the curves, recoloured
+        ax.set_xscale('log', base=2)
+        _lc_rules(ax)
+        ax.set_title(f'{m} at {_length_name(int(x["gap_hi"].max()))}')
+
+def plot_lc_gain(gain):
+    """Long-context gain against the gap bucket with 95% intervals."""
+    if not len(gain):
+        return
+    buckets = list(dict.fromkeys(gain['bucket']))
+    series = {m: tuple(x.set_index('bucket').reindex(buckets)[k].to_numpy()
+                       for k in ('gain', 'lo', 'hi'))
+              for m, x in gain.groupby('model', sort=False)}
+    axes = d2l.plot_intervals(buckets, series,
+                              'gap to the previous occurrence', 'gain (nats)',
+                              reference=0.0)
+    axes.legend(loc='upper left', bbox_to_anchor=(1.01, 1))
+
+def _lc_pair_windows(runs, a, b, seed, measure, L0, T):
+    """a minus b at one seed and length T, per window: a DataFrame (index
+    window; sum, n) of the summed differences and their count. measure
+    'loss': the loss in the last position bucket (paired by window);
+    'near' (32, 512] or 'far' (L0, T] recall (paired by query)."""
+    w, n = runs.windows, runs.needles
+    if measure == 'loss':
+        last = bucket_name(T - L0, T)
+
+        def nll(m):
+            x = w[(w['model'] == m) & (w['seed'] == seed)
+                  & (w['measure'] == 'nll') & (w['bucket'] == last)]
+            return x.set_index('window')[['sum', 'n']]
+        la = nll(a)
+        lb = nll(b).reindex(la.index)
+        return pd.DataFrame({'sum': la['sum'] - lb['sum'], 'n': la['n']})
+    lo, hi = _LC_NEAR if measure == 'near' else (L0, T)
+
+    def queries(m):
+        return n[(n['model'] == m) & (n['seed'] == seed) & (n['length'] == T)
+                 & (n['gap'] > lo) & (n['gap'] <= hi)]
+    m = queries(a).merge(queries(b), on=['window', 'needle'],
+                         suffixes=('_a', '_b'))
+    d = m['correct_a'].astype(float) - m['correct_b'].astype(float)
+    return d.groupby(m['window']).agg(['sum', 'count']).rename(
+        columns={'count': 'n'})
+
+def _seeds_window_ci(per, n_boot=2000, seed=0):
+    """per: {seed: DataFrame (index window; sum, n)}, every seed scored on
+    the same windows. (mean, lo, hi): the mean over the seeds of each
+    seed's ratio sum / n, and its 95% interval from resampling whole
+    windows, the same draw for every seed (the seeds held fixed)."""
+    windows = sorted(set().union(*(set(x.index) for x in per.values())))
+    if not windows:
+        return (math.nan,) * 3
+    S = np.stack([x['sum'].reindex(windows, fill_value=0.0).to_numpy(float)
+                  for x in per.values()])
+    N = np.stack([x['n'].reindex(windows, fill_value=0.0).to_numpy(float)
+                  for x in per.values()])
+    with np.errstate(invalid='ignore', divide='ignore'):
+        point = float((S.sum(1) / N.sum(1)).mean())
+        idx = np.random.default_rng(seed).integers(
+            len(windows), size=(n_boot, len(windows)))
+        means = np.mean([s[idx].sum(1) / c[idx].sum(1)
+                         for s, c in zip(S, N)], 0)
+    if np.isnan(means).all():
+        return point, math.nan, math.nan
+    lo, hi = np.nanquantile(means, [0.025, 0.975])
+    return point, float(lo), float(hi)
+
+def scheme_difference(runs, a='YaRN', b='PI'):
+    """a minus b per seed (both arms trained on the same data order and
+    scored on the same windows and queries), on the loss in the last
+    position bucket, near recall (32, 512] and far recall (beyond the
+    trained length) at the arms' length. A dict with, per measure, the
+    seed mean and two 95% intervals: (mean, lo, hi) a t interval over the
+    seeds (nan below two seeds), and under 'windows' (mean, lo, hi) from
+    resampling the evaluation windows with the seeds held fixed (the t
+    interval leaves out which windows were drawn); 'seeds' the seeds.
+    Each difference pairs the two arms of one seed, so both arms must
+    have the same seeds."""
+    n = runs.needles
+    L0 = int(n['length'].min())
+    T = int(n['length'].max())
+    seeds = [sorted(set(n[n['model'] == m]['seed'])) for m in (a, b)]
+    if seeds[0] != seeds[1]:
+        raise ValueError(f'{a} has seeds {seeds[0]}, {b} {seeds[1]}: the '
+                         'difference pairs the arms by seed')
+    seeds = seeds[0]
+    out = dict(seeds=seeds, windows={})
+    for name in ('loss', 'near', 'far'):
+        per = {s: _lc_pair_windows(runs, a, b, s, name, L0, T)
+               for s in seeds}
+        d = [x['sum'].sum() / x['n'].sum() if x['n'].sum() else math.nan
+             for x in per.values()]
+        if len(d) < 2:
+            out[name] = (float(np.mean(d)) if d else math.nan, math.nan,
+                         math.nan)
+        else:
+            m, h = d2l.t_interval(d)
+            out[name] = (m, m - h, m + h)
+        out['windows'][name] = _seeds_window_ci(per)
+    return out
+
+def _lc_wider(d, name):
+    """(mean, lo, hi, 'seeds' or 'windows'): of scheme_difference's two
+    intervals for one measure the one that contains zero if only one does,
+    else the wider (the window one where the t interval is nan), so the
+    printed interval excludes zero only where both do."""
+    t, w = d[name], d['windows'][name]
+    if math.isnan(t[1]):
+        return (*w, 'windows')
+    zero = [x[1] <= 0 <= x[2] for x in (t, w)]
+    if zero[0] != zero[1]:
+        return (*t, 'seeds') if zero[0] else (*w, 'windows')
+    return (*w, 'windows') if w[2] - w[1] > t[2] - t[1] else (*t, 'seeds')
+
+def _lc_tier_of(runs):
+    """'t1' or 't2' of a result; None for a pending one (no rows).
+
+    Defined in :numref:`sec_lm_long_context`"""
+    return getattr(runs, 'tier', None) if len(runs.needles) else None
+
+def _lc_head(res, table, what):
+    """Print res's label (a stand-in or pending result) and, when table has
+    no rows and res no label, '[what pending]'; whether to show table."""
+    d2l._show_label(res)
+    if not len(table) and not d2l._label_of(res):
+        print(f'[{what} pending]')
+    return bool(len(table))
+
+def _num(x, digits, sign=False):
+    """x at digits decimals (never '-0.00'), with its sign if sign; '-'
+    for nan."""
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return '-'
+    return f'{round(float(x), digits) + 0:{"+" if sign else ""}.{digits}f}'
+
+def _bound(x, digits, sign=False):
+    """An interval bound at digits decimals, or at up to three more while a
+    nonzero bound would round to 0, so its side of zero shows."""
+    d = digits
+    while (x is not None and not math.isnan(float(x)) and x != 0
+           and round(float(x), d) == 0 and d < digits + 3):
+        d += 1
+    return _num(x, d, sign)
+
+def _interval(x, lo, hi, digits, sign=False, resolve=False):
+    """'x [lo, hi]' at digits decimals; with resolve, a bound that would
+    round to 0 gets the decimals that show its sign (_bound)."""
+    b = _bound if resolve else _num
+    return (f'{_num(x, digits, sign)} [{b(lo, digits, sign)}, '
+            f'{b(hi, digits, sign)}]')
+
+def _pm(x, lo, hi, digits, sign=False):
+    """'x±h' with h the half-width of [lo, hi]; '-' for nan."""
+    if math.isnan(float(x)):
+        return '-'
+    return f'{_num(x, digits, sign)}±{_num((hi - lo) / 2, digits)}'
+
+def _tokens(x):
+    """A gap or length in tokens: '1,024'; '-' for nan."""
+    return '-' if math.isnan(float(x)) else f'{int(x):,}'
+
+def show_lc_format(probe):
+    """The format table: recall at 1K of each model on the template and on
+    the one-hop needle, with 95% Wilson intervals, and template minus
+    one-hop paired by item (the same window in both formats; interval
+    from resampling items), under the label."""
+    if not _lc_head(probe, probe.format, 'lc-probe'):
+        return
+    rows = {}
+    for r in probe.format.itertuples():
+        rows.setdefault(r.model, {})[r.format] = _interval(r.rate, r.lo, r.hi,
+                                                           2)
+    it = probe.format_items.assign(window=probe.format_items['item'])
+    out = []
+    for m, v in rows.items():
+        x = it[it['model'] == m]
+        d = recall_paired(x[x['format'] == 'template'],
+                          x[x['format'] == 'one-hop'], on=('window',))
+        out.append([m, v.get('template', '-'), v.get('one-hop', '-'),
+                    _interval(*d, 2, sign=True)])
+    print(pd.DataFrame(out, columns=['model', 'template', 'one-hop',
+                                     'template − one-hop']).to_string(
+        index=False))
+
+def _copying_steps(x):
+    """(a, b): b the first checkpoint at which recall in (32, 64] is
+    detectable (Wilson lower bound above 0.25); a the checkpoint before it
+    when that one is at chance (its Wilson interval contains 1/8), else
+    None; b None where no checkpoint is detectable."""
+    b = x[x['gap_lo'] == 32].sort_values('step')
+    ok = b['lo'] > 0.25
+    if not ok.any():
+        return None, None
+    first = int(b['step'][ok].min())
+    before = b[b['step'] < first]
+    if not len(before):
+        return None, first
+    last = before.iloc[-1]
+    chance = last['lo'] <= 1 / 8 <= last['hi']
+    return (int(last['step']) if chance else None), first
+
+def _reach_verdict(r):
+    """'non-decreasing' if no reach falls below the one before it, 'non-
+    decreasing within one bin' if none falls below half the largest one
+    before it, else 'falling'."""
+    if all(b >= a for a, b in zip(r, r[1:])):
+        return 'non-decreasing'
+    top = np.maximum.accumulate(r)
+    return ('non-decreasing within one bin' if all(
+        b >= a / 2 for a, b in zip(top, r[1:])) else 'falling')
+
+def show_reach_train(probe):
+    """When copying appears in each run (from a checkpoint at chance to one
+    with recall in (32, 64] detectable); for the last run (r2) its reach
+    at each checkpoint from _LC_GROWTH_STEPS[0] to _LC_GROWTH_STEPS[1], and
+    its recall in _LC_GROWTH at the second minus at the first (paired by
+    query, window-resampled 95% interval): claim 11 at fixed steps, the
+    copying line alone follows the data; then the plot."""
+    if not _lc_head(probe, probe.reach_train, 'lc-probe'):
+        return
+    parts = []
+    for m, x in probe.reach_train.groupby('model', sort=False):
+        a, b = _copying_steps(x)
+        parts.append(f'between steps {a:,} and {b:,} ({m})' if a and b else
+                     f'by step {b:,} ({m})' if b else
+                     f'not by step {int(x["step"].max()):,} ({m})')
+    print('copying appears ' + ' and '.join(parts))
+    m, x = list(probe.reach_train.groupby('model', sort=False))[-1]
+    steps = sorted(x['step'].unique())
+    s0, s1 = _LC_GROWTH_STEPS
+    if s0 not in steps or s1 not in steps:
+        raise ValueError(f'{m} has no checkpoint at step {s0} or {s1}')
+    shown = [s for s in steps if s0 <= s <= s1]
+    r = [d2l.reach(x[x['step'] == s]) for s in shown]
+    L = _length_name(int(x['gap_hi'].max()))
+    print(f'{m} reach at {L} (steps {s0:,} → {s1:,}): '
+          f'{", ".join(f"{v:,}" for v in r)}; {_reach_verdict(r)}')
+    q = probe.reach_queries
+    q = q[(q['model'] == m) & (q['gap'] > _LC_GROWTH[0])
+          & (q['gap'] <= _LC_GROWTH[1])]
+    d = recall_paired(q[q['step'] == s1], q[q['step'] == s0])
+    gaps = f'{_LC_GROWTH[0]}-{_length_name(_LC_GROWTH[1])}'
+    print(f'{m} recall {gaps} back, step {s1:,} − '
+          f'step {s0:,}: {_interval(*d, 2, sign=True)} (paired by query)')
+    plot_reach_train(probe)
+
+_LC_ZS_PAIRS = (('YaRN', 'PI'), ('YaRN', 'NTK'))  # claim 4's comparisons
+
+def _lc_zs_diff(zs, a, b):
+    """Zero-shot scheme a minus scheme b at the longest length, on the same
+    windows (every scheme is scored on one set of loss and needle windows):
+    the loss in the first position bucket (paired by window) and near
+    recall, gaps in _LC_NEAR (paired by query), each (difference, lo, hi)
+    with a 95% interval from resampling whole windows. Raises unless both
+    were scored on the same windows, tokens and queries.
+
+    Defined in :numref:`sec_lm_long_context`"""
+    T, L0 = int(zs.table['length'].max()), int(zs.table['length'].min())
+    first, w, n = bucket_name(0, L0), zs.windows, zs.needles
+
+    def nll(m):
+        x = w[(w['model'] == m) & (w['measure'] == 'nll')
+              & (w['bucket'] == first)]
+        return x.set_index('window')[['sum', 'n']].sort_index()
+    la, lb = nll(a), nll(b)
+    if (not len(la) or not la.index.equals(lb.index)
+            or not (la['n'] == lb['n']).all()):
+        raise ValueError(f'{a} and {b} were not scored on the same windows')
+    loss = window_ci((la['sum'] - lb['sum']).to_numpy(), la['n'].to_numpy())
+    q = lambda m: n[(n['model'] == m) & (n['length'] == T)
+                    & (n['gap'] > _LC_NEAR[0]) & (n['gap'] <= _LC_NEAR[1])]
+    key = lambda x: sorted(zip(x['window'], x['needle']))
+    qa, qb = q(a), q(b)
+    if not len(qa) or key(qa) != key(qb):
+        raise ValueError(f'{a} and {b} were not scored on the same windows '
+                         f'(queries)')
+    return {'loss': loss, 'near': recall_paired(qa, qb)}
+
+def show_lc_zeroshot(zs, pairs=_LC_ZS_PAIRS):
+    """The zero-shot table: per scheme at the longest length the losses of
+    the first and last position buckets and last minus first on the same
+    windows, recall in (128, 256] and in the top octave of gap (±: half the
+    95% interval), and the reach; then the control line, the unscaled base
+    at its trained length: recall in (128, 256] and the top octave with
+    their Wilson intervals [lo, hi] (claim 1b reads the bounds against 0.5;
+    its loss 0-L0 is the none row's) and the reach; then for each pair
+    (a, b) of schemes a minus b on the same windows, the loss in the first
+    bucket and near recall (gaps in _LC_NEAR) with window-resampled 95%
+    intervals (claim 4), or 'not scored' when a scheme is absent."""
+    if not _lc_head(zs, zs.table, 'lc-zeroshot'):
+        return
+    t = zs.table
+    T, L0 = int(t['length'].max()), int(t['length'].min())
+    first, last = f'0-{_length_name(L0)}', bucket_name(T - L0, T)
+    pm = lambda x, k, d=2, sign=False: [_pm(*r, d, sign) for r in zip(
+        x[k], x[f'{k} lo'], x[f'{k} hi'])]
+    x = t[t['length'] == T]
+    print(pd.DataFrame({
+        'scheme': x['scheme'], f'loss {first}': pm(x, 'first'),
+        f'loss {last}': pm(x, 'last'),
+        f'{last} − {first}': pm(x, 'Δ', sign=True),
+        'recall 128-256': pm(x, 'near'),
+        f'recall {bucket_name(T // 2, T)}': pm(x, 'far'),
+        'reach': x['reach'].map(_tokens)}).to_string(index=False))
+    for r in t[t['length'] != T].to_dict('records'):
+        c = lambda k: _interval(r[k], r[f'{k} lo'], r[f'{k} hi'], 2)
+        print(f'{r["scheme"]} at {_length_name(r["length"])} (control): '
+              f'recall 128-256 {c("near")}, {bucket_name(L0 // 2, L0)} '
+              f'{c("far")}; reach {_tokens(r["reach"])}')
+    near = f'{_LC_NEAR[0]}-{_length_name(_LC_NEAR[1])}'
+    for a, b in pairs:
+        if not {a, b} <= set(x['scheme']):
+            print(f'{a} − {b}: not scored')
+            continue
+        d = _lc_zs_diff(zs, a, b)
+        print(f'{a} − {b}, same windows: loss {first} '
+              f'{_interval(*d["loss"], 2, True)}, recall {near} '
+              f'{_interval(*d["near"], 2, True)}')
+
+def _lc_seed_diff(runs, a, b, seed=0):
+    """a minus b, both at one seed, at the arms' length: the loss in the
+    last position bucket (paired by window), near and far recall (paired
+    by query), each (difference, lo, hi) with a window-resampled 95%
+    interval."""
+    T, L0 = (_LC_TIERS[_lc_tier_of(runs)][k] for k in ('length', 'trained'))
+    return {k: window_ci(*_lc_pair_windows(runs, a, b, seed, k, L0, T)[
+        ['sum', 'n']].to_numpy().T) for k in ('loss', 'near', 'far')}
+
+def show_lc_table(runs):
+    """The arms' table (seeds averaged, the number of seeds by each arm):
+    val loss at the trained length and its change from the base, the loss
+    in the last position bucket, the loss on the second half with the
+    whole window minus with the trained length [95% CI], near and far
+    recall at the arms' length, reach and detectable to (±: half the 95%
+    interval); then each progressive arm minus its one-shot arm at seed 0
+    of each, labelled single-seed (a bound that would round to 0 printed
+    to the decimals that show its sign)."""
+    if not _lc_head(runs, runs.table, 'lc-t2-evals'):
+        return
+    t = runs.table
+    T, L0 = (_LC_TIERS[_lc_tier_of(runs)][k] for k in ('length', 'trained'))
+    seeds = runs.needles.groupby('model')['seed'].nunique()
+    name = lambda a: (f'{a} ({seeds[a]} seed{"s" if seeds[a] > 1 else ""})'
+                      if a in seeds.index and a != 'base' else a)
+    print(pd.DataFrame({
+        'arm': t['arm'].map(name),
+        f'val {_length_name(L0)} (Δ)': [
+            '-' if math.isnan(v) else f'{_num(v, 3)} ({_num(d, 3, True)})'
+            for v, d in zip(t['val'], t['Δ val'])],
+        f'NLL {bucket_name(T - L0, T)}': t['NLL last'].map(
+            lambda x: _num(x, 3)),
+        f'{_length_name(T)} − {_length_name(L0)} ctx': [
+            _pm(x, lo, hi, 3, True)
+            for x, lo, hi in zip(t['ctx'], t['ctx lo'], t['ctx hi'])],
+        'near': t['near'].map(lambda x: _num(x, 2)),
+        'far': t['far'].map(lambda x: _num(x, 2)),
+        'reach': t['reach'].map(_tokens),
+        'detect.': t['detectable'].map(_tokens)}).to_string(index=False))
+    arms = set(t['arm'])
+    for a in t['arm']:
+        b = a[:-len('-prog')] if a.endswith('-prog') else None
+        if b not in arms:
+            continue
+        d = _lc_seed_diff(runs, a, b)
+        iv = lambda k, digits: _interval(*d[k], digits, True, resolve=True)
+        print(f'{a} − {b}, seed 0 of each (single seed): loss '
+              f'{bucket_name(T - L0, T)} {iv("loss", 3)}\n'
+              f'  near {iv("near", 2)}, far {iv("far", 2)}')
+
+def show_lc_loss(runs):
+    """The two loss panels (by position; against the context given)."""
+    if _lc_head(runs, runs.position, 'lc-t2-evals'):
+        plot_lc_loss(runs)
+
+def lc_reach_lines(runs, reach, seed=0):
+    """'model: reach x, detectable to y' at the arms' length for each arm
+    (seed given), the zero-shot PI model and the reference, with reach the
+    page's function; an arm's line adds its far recall (beyond the trained
+    length) minus the unscaled base's recall in the top octave of its
+    trained window (window-resampled 95% interval, other windows)."""
+    r = runs.recall
+    T, L0 = (_LC_TIERS[_lc_tier_of(runs)][k] for k in ('length', 'trained'))
+    n = runs.needles
+    top = n[(n['model'] == 'base') & (n['seed'] == 0) & (n['length'] == L0)
+            & (n['gap'] > L0 // 2) & (n['gap'] <= L0)]
+    arms = set(runs.table['arm']) - {'base'}
+    lines = []
+    for m in dict.fromkeys(r['model']):
+        b = r[(r['model'] == m) & (r['length'] == T) & (r['seed'] == seed)]
+        if not len(b) or not (m in arms or m in (
+                'PI, zero-shot', *set(runs.ref_needles['model']))):
+            continue
+        line = (f'{m}: reach {reach(b):,}, detectable to '
+                f'{reach(b, 0.25, strict=True):,}')
+        far = n[(n['model'] == m) & (n['seed'] == seed) & (n['length'] == T)
+                & (n['gap'] > L0) & (n['gap'] <= T)]
+        if m in arms and len(far) and len(top):
+            line += ('; far − base top octave ' + _interval(
+                *recall_unpaired(far, top), 2, sign=True))
+        lines.append(line)
+    return lines
+
+def show_lc_recall(runs, reach):
+    """Under the label: seed 0's reach and detectable range per model
+    (reach the page's function; lc_reach_lines), the reference's recall
+    per gap bin at the arms' length with 95% Wilson intervals, then the
+    two recall panels."""
+    if not _lc_head(runs, runs.recall, 'lc-t2-evals'):
+        return
+    print('\n'.join(lc_reach_lines(runs, reach)))
+    r = runs.recall
+    T = int(r['length'].max())
+    for m in sorted(set(runs.ref_needles['model'])):
+        b = r[(r['model'] == m) & (r['length'] == T) & (r['seed'] == 0)]
+        cells = [f'{bucket_name(x.gap_lo, x.gap_hi)} '
+                 f'{_interval(x.rate, x.lo, x.hi, 2)}' for x in
+                 b.sort_values('gap_lo').itertuples()]
+        lines = [f'{m} at {_length_name(T)} by gap:']
+        for c in cells:  # wrapped between bins at 100 columns
+            if len(lines[-1]) + len(c) + 3 > 100:
+                lines[-1] += ','
+                lines.append(' ')
+            lines[-1] += (' ' if lines[-1].endswith(':') or lines[-1] == ' '
+                          else ', ') + c
+        print('\n'.join(lines))
+    plot_lc_recall(runs)
+
+def show_lc_gain(runs):
+    """The long-context gain per gap bucket (nats; ±: half the 95%
+    interval), as a table and a plot, under the label."""
+    gain = runs.gain
+    if not _lc_head(runs, gain, 'lc-t2-evals'):
+        return
+    cell = {(r.model, r.bucket): _pm(r.gain, r.lo, r.hi, 2)
+            for r in gain.itertuples()}
+    buckets = list(dict.fromkeys(gain['bucket']))
+    print(pd.DataFrame(
+        [[m] + [cell.get((m, b), '-') for b in buckets]
+         for m in dict.fromkeys(gain['model']) if m != 'base'],
+        columns=['arm'] + buckets).to_string(index=False))
+    plot_lc_gain(gain[gain['model'] != 'base'])
+
+def lc_first_steps(runs, margin):
+    """Per arm and seed with a timeline: the tokens at the first periodic
+    evaluation at which the loss in the last position bucket is within
+    margin of the unscaled base's loss in its trained window on the same
+    windows, near recall has a lower 95% Wilson bound of at least 0.5, far
+    recall one above 0.25, and the gain beyond the trained length a lower
+    bound above 0 ('at start' if met at the evaluation before the first
+    step, 'not reached' if never), from the evaluations at the arms' length
+    (a progressive arm's first-stage rows are at its shorter window); and
+    the arms and seeds without a timeline."""
+    spec = _LC_TIERS[_lc_tier_of(runs)]
+    w = runs.zs_windows
+    base = w[(w['model'] == 'none') & (w['measure'] == 'nll')
+             & (w['bucket'] == bucket_name(0, spec['trained']))
+             & (w['window'] < spec['eval_windows'])]
+    ref = base['sum'].sum() / base['n'].sum()
+    rows = []
+    tl = runs.timeline[runs.timeline['length'] == spec['length']]
+    for (arm, seed), t in tl.groupby(['arm', 'seed'], sort=False):
+        def first(ok):
+            if not ok.any():
+                return 'not reached'
+            tok = t['tokens'][ok].min()
+            return 'at start' if tok == 0 else f'{tok / 1e6:.0f}M'
+
+        rows.append((arm, seed, first(t['nll_last'] <= ref + margin),
+                     first(t['near_lo'] >= 0.5), first(t['far_lo'] > 0.25),
+                     first(t['gain_lo'] > 0)))
+    have = {(a, s) for a, s, *_ in rows}
+    missing = [f'{a} s{s}' for a, s in dict.fromkeys(zip(
+        runs.logs['arm'], runs.logs['seed'])) if (a, s) not in have]
+    return pd.DataFrame(rows, columns=['arm', 'seed', 'loss', 'near recall',
+                                       'far recall', 'gain']), missing
+
+def show_lc_first_steps(runs, margin):
+    """lc_first_steps under the label: the table, then the arms and seeds
+    without a timeline (named, not explained: the result does not record
+    why one is missing)."""
+    if not _lc_head(runs, runs.timeline, 'lc-t2-evals'):
+        return
+    table, missing = lc_first_steps(runs, margin)
+    print(table.to_string(index=False))
+    if missing:
+        print(f'no timeline: {", ".join(missing)}')
+
+def show_lc_short(runs):
+    """Per arm the val loss at the trained length, the suite mean and near
+    recall at the trained length minus the base's, with paired 95%
+    intervals, under the label."""
+    if not _lc_head(runs, runs.short, 'lc-t2-evals'):
+        return
+    s = runs.short
+    print(pd.DataFrame({
+        'arm': s['arm'],
+        'Δ val loss': [_interval(*x, 3, sign=True) for x in zip(
+            s['Δ val'], s['val lo'], s['val hi'])],
+        'Δ suite': [_interval(*x, 3, sign=True) for x in zip(
+            s['Δ suite'], s['suite lo'], s['suite hi'])],
+        'Δ near recall': [_interval(*x, 2, sign=True) for x in zip(
+            s['Δ near'], s['near lo'], s['near hi'])]}).to_string(
+        index=False))
+
+def show_lc_seeds(t1, t2, a='YaRN', b='PI'):
+    """The T1 table (as show_lc_table, without the context column; the
+    number of seeds by each arm) with one more column, recall 32-64 back
+    at the base's trained length (descriptive: the base's row is the 1K
+    control, the arms' rows what extension left of it, each its own
+    Wilson interval), then a minus b at T1 and at T2 ('T2: pending' while
+    the T2 result is the T1 stand-in or pending): per measure the wider of
+    the t interval over the seeds and the window-resampled interval of the
+    seed mean (the one containing zero if only one does; `_lc_wider`),
+    named after its source (seeds, windows); a bound that would round to 0
+    is printed to the decimals that show its sign (claim 5 reads it)."""
+    if not _lc_head(t1, t1.table, 'lc-t1'):
+        return
+    t, r = t1.table, t1.recall
+    T, L0 = (_LC_TIERS['t1'][k] for k in ('length', 'trained'))
+    seeds = t1.needles.groupby('model')['seed'].nunique()
+    name = lambda m: (f'{m} ({seeds[m]} seed{"s" if seeds[m] > 1 else ""})'
+                      if m in seeds.index and m != 'base' else m)
+
+    def short(m):  # recall 32-64 back at L0, seeds pooled per query
+        c = r[(r['model'] == m) & (r['length'] == L0) & (r['gap_lo'] == 32)
+              & (r['seed'] == -1)]
+        return (_pm(*c[['rate', 'lo', 'hi']].iloc[0], 2) if len(c)
+                else '-')
+    print(pd.DataFrame({
+        'arm': t['arm'].map(name),
+        f'val {_length_name(L0)} (Δ)': [
+            '-' if math.isnan(v) else f'{_num(v, 3)} ({_num(d, 3, True)})'
+            for v, d in zip(t['val'], t['Δ val'])],
+        f'NLL {bucket_name(T - L0, T)}': t['NLL last'].map(
+            lambda x: _num(x, 3)),
+        f'near at {_length_name(T)}': t['near'].map(lambda x: _num(x, 2)),
+        f'far at {_length_name(T)}': t['far'].map(lambda x: _num(x, 2)),
+        'reach': t['reach'].map(_tokens),
+        f'32-64 at {_length_name(L0)}': t['arm'].map(short)}).to_string(
+        index=False))
+    for tier, runs in (('T1', t1), ('T2', t2)):
+        if _lc_tier_of(runs) != tier.lower() or d2l._label_of(runs):
+            print(f'{tier}: pending')
+            continue
+        d = scheme_difference(runs, a, b)
+        c = {k: _lc_wider(d, k) for k in ('loss', 'near', 'far')}
+        f = lambda k, digits: (f'{_interval(*c[k][:3], digits, True, True)}'
+                               f' ({c[k][3]})')
+        print(f'{a} − {b}, {tier} ({len(d["seeds"])} seeds): loss '
+              f'{f("loss", 3)}\n  near {f("near", 2)}, far {f("far", 2)}')
+
+d2l.DATA_HUB['lm-decode-rates-v3'] = (
+    d2l.LM_DATA_URL + 'lm-decode-rates-v3.json.gz',
+    '3f73ed4d9837d80471fc09e7adf69561e68f0bbd')
+
+d2l.PRETRAIN_ARTIFACTS['decode-rates'] = (
+    'lm-decode-rates-v3', 'json-table')
+
+DECODE_LIMIT_GIB = 22.5  # a configuration above this is infeasible
+
+def _decode_call():
+    """The page's decode_rates call (budgets.md, 'Measured Decode Rates').
+
+    Defined in :numref:`sec_lm_budgets`"""
+    return dict(models=('r2', 'Qwen/Qwen3-0.6B', 'Qwen/Qwen3-1.7B',
+                        'Qwen/Qwen3-4B'),
+                batches=(1, 8, 32, 128), ctx=1024, new_tokens=128)
+
+d2l.PRETRAIN_JOBS['decode-rates'] = ('decode_rates', lambda: _decode_call())
+
+LADDER_SIZES = ('ladder-25m', 'ladder-54m', 'ladder-88m', 'r2')
+
+HOFFMANN_FIT = (1.69, 406.4, 410.7, 0.34, 0.28)  # E, A, B, alpha, beta
+# Hoffmann et al. (2022), as in sec_scaling-laws; budgets.md's FITS too
+
+SIMULATED_LADDER = ('ladder pending (campaign C1); '
+                    'simulated at the Hoffmann fit')
+
+SIM_SEED_SD = 0.01  # nats, while the t1 seeds are not committed
+
+_LADDER_COLUMNS = ['size', 'N', 'tokens', 'tokens_per_param', 'val_loss',
+                   'finished']
+
+def _preset_params(preset):
+    """Exact parameter count of a preset (built on the meta device).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    with torch.device('meta'):
+        model = d2l.PackedGPT.from_arch(d2l.r2_config(preset).arch)
+    return sum(p.numel() for p in model.parameters())
+
+def _ladder_plan():
+    """The planned points of the ladder: per size the main run's budget and
+    the two branch budgets (finished), and the branches' starting states
+    (plateau), as rows (size, N, tokens, finished).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    rows = []
+    for size in LADDER_SIZES:
+        cfg, N = d2l.r2_config(size), _preset_params(size)
+        per_step = cfg.global_batch * cfg.arch.T
+        rows.append((size, N, cfg.steps * per_step, True))
+        for start, decay in d2l._preset_saves(size)['branches']:
+            rows.append((size, N, (start + decay) * per_step, True))
+            rows.append((size, N, start * per_step, False))
+    return pd.DataFrame(rows, columns=['size', 'N', 'tokens', 'finished'])
+
+def _seed_sd():
+    """The t1 runs' seed standard deviation of the final validation loss
+    when they are committed, else SIM_SEED_SD.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    key = d2l.PRETRAIN_ARTIFACTS['t1-runs'][0]
+    if key not in d2l.DATA_HUB:
+        return SIM_SEED_SD
+    log = d2l.load_artifact('t1-runs').dropna(subset=['val_loss'])
+    final = log.groupby('seed')['val_loss'].last()
+    return float(final.std(ddof=1)) if len(final) > 1 else SIM_SEED_SD
+
+def _simulated_ladder(seed=0):
+    """The twelve planned finished points with Hoffmann et al.'s losses plus
+    Gaussian noise of the seed spread; no plateau points.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    plan = _ladder_plan()
+    pts = plan[plan['finished']].reset_index(drop=True)
+    E, A, B, alpha, beta = HOFFMANN_FIT
+    N, D = pts['N'].to_numpy(float), pts['tokens'].to_numpy(float)
+    noise = np.random.default_rng(seed).normal(0, _seed_sd(), len(pts))
+    pts['val_loss'] = E + A / N ** alpha + B / D ** beta + noise
+    return pts
+
+def ladder_points():
+    """The ladder's points (21.2): per size the finished points of three
+    budgets and the plateau points, with columns size, N (parameters),
+    tokens, tokens_per_param, val_loss (nats) and finished; while the
+    ladder campaign is pending, the simulated ladder, labelled.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    key = d2l.PRETRAIN_ARTIFACTS['ladder-evals'][0]
+    if key in d2l.DATA_HUB or d2l._regenerates('ladder-evals'):
+        evals = d2l.load_artifact('ladder-evals')
+        pts = evals.points.rename(columns={'P': 'N'})
+        label = d2l._label_of(evals)
+    elif ({'ladder', 'ladder-evals', 'reference-run'} & d2l.PRETRAIN_PENDING
+          or d2l._regenerating()):
+        pts = _simulated_ladder()
+        label = SIMULATED_LADDER
+    else:
+        raise KeyError('ladder-evals is not committed yet')
+    if label != SIMULATED_LADDER and pts['finished'].all():
+        raise ValueError('the ladder has no plateau points')
+    pts = pts.assign(tokens_per_param=pts['tokens'] / pts['N'],
+                     rank=pts['size'].map(LADDER_SIZES.index))
+    pts = pts.sort_values(['finished', 'rank', 'tokens'], ascending=[
+        False, True, True]).reset_index(drop=True)[_LADDER_COLUMNS]
+    return d2l._show_label(d2l._with_label(pts, label))
+
+def show_ladder_label(points):
+    """Print the label of a stand-in ladder (the simulated one while the
+    ladder campaign is pending, or a smoke run), so that no number fitted
+    to it passes for the campaign's; return whether it is simulated.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    d2l._show_label(points)
+    return d2l._label_of(points) == SIMULATED_LADDER
+
+TrainRate = collections.namedtuple('TrainRate', 'seconds N mfu label')
+
+ASSUMED_MFU = 0.40  # used only while no training log is committed
+
+def training_rate(log):
+    """GPU-seconds per training token of the run that wrote log (the
+    reference run or its labelled stand-in) and that run's N (the matrix
+    parameters of 6ND): TrainRate(seconds, N, mfu, label); with an empty
+    (pending) log, the reference model at ASSUMED_MFU, labelled.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    peak = d2l.GPU_PEAK_BF16['NVIDIA GeForce RTX 4090']
+    if len(log) and 'tok_s' in log:
+        arch = d2l.Arch(**log.attrs['config']['runs'][0]['arch'])
+        N = d2l.flops_per_token(arch) / 6
+        seconds = float(log['world'].median() / log['tok_s'].median())
+        return TrainRate(seconds, N, float(log['mfu'].median()),
+                         d2l._label_of(log))
+    N = d2l.flops_per_token(d2l.r2_config('r2').arch) / 6
+    return d2l._show_label(TrainRate(
+        6 * N / (ASSUMED_MFU * peak), N, ASSUMED_MFU,
+        f'training log pending; MFU {ASSUMED_MFU:.2f} assumed'))
+
+def _decode_config(name):
+    """(layers, kv heads, head width, a meta-device model) of 'r2' or a
+    pinned Qwen3 checkpoint (its config.json only, no weights).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    if name == 'r2':
+        arch = d2l.r2_config('r2').arch
+        with torch.device('meta'):
+            model = d2l.PackedGPT.from_arch(arch)
+        return arch.L, arch.H_kv, arch.d_h, model
+    import huggingface_hub
+    def get(**kwargs):
+        return huggingface_hub.hf_hub_download(
+            name, 'config.json', revision=d2l.HF_REVISIONS[name], **kwargs)
+
+    with d2l._quiet():
+        try:  # the cached copy first: a build host may be offline
+            path = get(local_files_only=True)
+        except Exception:  # noqa: BLE001 (not cached yet)
+            path = get()
+    with open(path) as f:
+        cfg = json.load(f)
+    with torch.device('meta'):
+        model = d2l.Qwen3GPT(**d2l.qwen3_gpt_kwargs(cfg))
+    head = cfg.get('head_dim') or cfg['hidden_size'] // cfg[
+        'num_attention_heads']
+    return (cfg['num_hidden_layers'], cfg['num_key_value_heads'], head,
+            model)
+
+def decode_shapes(models):
+    """Per model: parameters and bf16 key-value bytes per cached token
+    (2 L H_kv d_h 2), from the configurations alone.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    rows = []
+    for name in models:
+        L, H_kv, d_h, model = _decode_config(name)
+        rows.append(dict(model=name, params=sum(
+            p.numel() for p in model.parameters()),
+            kv_bytes=2 * L * H_kv * d_h * 2))
+    return pd.DataFrame(rows)
+
+def _decode_step(model, max_len):
+    """One greedy decode step with static shapes: step(token, ks, vs, pos)
+    writes the keys and values of token (batch, 1) at position pos (a
+    0-dim device tensor) and attends to positions 0..pos (the slots after
+    it masked); then token <- argmax and pos <- pos + 1, in place; returns
+    the logits. The attention of the one query is two batched products
+    over the cache with the query heads grouped by key-value head, so the
+    cache is read once and never repeated per query head.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    p, att0 = model.token_emb.weight, model.blks[0].attention
+    d_h, H, H_kv = att0.head_dim, att0.num_heads, att0.num_kv_heads
+    inv = (1.0 / float(model.rope_theta) ** (torch.arange(
+        0, d_h, 2, dtype=torch.float32) / d_h)).to(p.device)
+    slots = torch.arange(max_len, device=p.device)
+    W = model.lm_head.weight if hasattr(model, 'lm_head') else p
+
+    def step(token, ks, vs, pos):
+        B = token.shape[0]
+        angles = pos.float().view(1, 1) * inv
+        tables = torch.cos(angles), torch.sin(angles)
+        bias = torch.zeros(max_len, device=p.device).masked_fill(
+            slots > pos, -math.inf)  # the slots not written yet
+        H_ = model.token_emb(token)
+        for i, blk in enumerate(model.blks):
+            att = blk.attention
+            q, k, v = att.qkv(blk.norm1(H_), tables=tables)
+            ks[i].index_copy_(2, pos.view(1), k)
+            vs[i].index_copy_(2, pos.view(1), v)
+            q = q.reshape(B, H_kv, H // H_kv, d_h)  # heads by kv head
+            s = (q @ ks[i].transpose(-1, -2)).float() / math.sqrt(d_h)
+            a = torch.softmax(s + bias, -1).to(q.dtype)
+            Y = (a @ vs[i]).reshape(B, 1, H * d_h)
+            H_ = H_ + att.W_o(Y)
+            H_ = H_ + blk.ffn(blk.norm2(H_))
+        logits = F.linear(model.norm(H_[:, -1]), W)
+        token.copy_(logits.argmax(-1, keepdim=True))
+        pos.add_(1)
+        return logits
+    return step
+
+def _decode_estimate(params, kv_bytes, batch, max_len, vocab):
+    """GiB of the weights, the cache and the logits of a configuration.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    return (2 * params + batch * max_len * kv_bytes
+            + 6 * batch * vocab) / 2**30
+
+def _graph(step, args):
+    """step(*args) captured as a CUDA graph (after three warm-up calls on a
+    side stream); returns its replay.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(3):
+            step(*args)
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        step(*args)
+    return g.replay
+
+def _decode_state(model, batch, ctx, new_tokens):
+    """(token, ks, vs, pos) of a decode run: a cache of ctx + new_tokens
+    slots filled with random keys and values, the position at ctx.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    ks, vs = model.init_cache(batch, ctx + new_tokens)
+    ks.normal_(), vs.normal_()  # a step's time does not depend on them
+    token = torch.zeros(batch, 1, dtype=torch.long, device=ks.device)
+    return token, ks, vs, torch.tensor(ctx, device=ks.device)
+
+def _time_steps(run, pos, ctx, new_tokens, warmup=1, repeats=3):
+    """Milliseconds per call of run() (one decode step; median, first and
+    third quartile over the repeats), each repeat new_tokens calls with
+    the position reset to ctx.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    times = []
+    for _ in range(warmup + repeats):
+        pos.fill_(ctx)
+        t = d2l.Benchmark(lambda: [run() for _ in range(new_tokens)],
+                          0, 1).time
+        times.append(1e3 * t / new_tokens)
+    return np.percentile(times[warmup:], [50, 25, 75])
+
+def _time_decode(model, batch, ctx, new_tokens, warmup=1, repeats=3,
+                 graph=True):
+    """Milliseconds per decode step (median, first and third quartile over
+    the repeats), each repeat new_tokens steps from position ctx.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    with torch.inference_mode():
+        args = _decode_state(model, batch, ctx, new_tokens)
+        step = _decode_step(model, ctx + new_tokens)
+        run = (_graph(step, args) if graph else lambda: step(*args))
+        return _time_steps(run, args[3], ctx, new_tokens, warmup, repeats)
+
+def _copy_gbs(buffer_bytes, seconds):
+    """GB/s of a device-to-device copy of buffer_bytes that took seconds:
+    a copy reads the buffer and writes it, so it moves 2 x buffer_bytes.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    return 2 * buffer_bytes / np.asarray(seconds, dtype=float) / 1e9
+
+def _event_seconds(fn, repeats):
+    """Seconds of each of repeats calls of fn(), timed with CUDA events.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    times = []
+    for _ in range(repeats):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        end.synchronize()
+        times.append(start.elapsed_time(end) / 1e3)
+    return np.array(times)
+
+_BOX_COLUMNS = ['gpu', 'copy_gib', 'copies', 'copy_gbs', 'copy_q1',
+                'copy_q3', 'tiny_kernels', 'kernel_us', 'kernel_q1',
+                'kernel_q3']
+
+def _decode_box(copy_gib=2, kernels=1000, repeats=20):
+    """The card's two constants of a decode step, as a one-row table: the
+    bandwidth of a device-to-device copy of copy_gib GiB (GB/s, counting
+    the bytes read and written) and the fixed cost of one kernel in a CUDA
+    graph (µs: a graph of `kernels` one-element additions, per kernel);
+    median and quartiles of repeats each, after warm-up.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    n = copy_gib * 2**30
+    src = torch.ones(n, dtype=torch.uint8, device='cuda')
+    dst = torch.empty_like(src)
+    for _ in range(3):
+        dst.copy_(src)
+    gbs = _copy_gbs(n, _event_seconds(lambda: dst.copy_(src), repeats))
+    del src, dst
+    d2l.lm_free()
+    x = torch.zeros(1, device='cuda')
+
+    def tiny():
+        for _ in range(kernels):
+            x.add_(1)
+    replay = _graph(tiny, ())
+    us = 1e6 * _event_seconds(replay, repeats) / kernels
+    (g, g1, g3), (u, u1, u3) = (np.percentile(v, [50, 25, 75])
+                                for v in (gbs, us))
+    return pd.DataFrame([dict(
+        gpu=torch.cuda.get_device_name(), copy_gib=copy_gib, copies=repeats,
+        copy_gbs=g, copy_q1=g1, copy_q3=g3, tiny_kernels=kernels,
+        kernel_us=u, kernel_q1=u1, kernel_q3=u3)])[_BOX_COLUMNS]
+
+_GPU_OPS = ('kernel', 'gpu_memcpy', 'gpu_memset')  # trace categories
+
+def _kernel_census(events):
+    """{category: count} of the GPU operations in a profiler trace (the
+    traceEvents of export_chrome_trace): kernels, device copies and
+    memsets, each a node with its own fixed cost in a CUDA graph. Only
+    complete events (ph 'X') count; launches, flows and CPU ops do not.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    counts = dict.fromkeys(_GPU_OPS, 0)
+    for e in events:
+        if e.get('ph') == 'X' and e.get('cat') in counts:
+            counts[e['cat']] += 1
+    return counts
+
+def _profile_ops(run):
+    """GPU operations of one call of run(), from a torch.profiler trace.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import tempfile
+    import warnings
+    from torch.profiler import ProfilerActivity, profile
+    with warnings.catch_warnings():  # its notes on cycles and storages
+        warnings.simplefilter('ignore')
+        with profile(activities=[ProfilerActivity.CPU,
+                                 ProfilerActivity.CUDA]) as prof:
+            run()
+            torch.cuda.synchronize()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'trace.json')
+            prof.export_chrome_trace(path)
+            with open(path) as f:
+                trace = json.load(f)
+    events = trace['traceEvents'] if isinstance(trace, dict) else trace
+    return sum(_kernel_census(events).values())
+
+def _per_layer_cache(args):
+    """(token, ks, vs, pos) with the stacked caches split into one separate
+    tensor per layer (copies; same values). The compiled step needs them:
+    a write into one layer's view of a stacked graph input makes inductor
+    copy the whole cache once per layer (Qwen3-0.6B: 9.9 ms per step
+    instead of 2.0 at context 1,024). The eager step is the same either
+    way (3.24 / 3.22 ms).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    token, ks, vs, pos = args
+    return (token, [k.clone() for k in ks.unbind(0)],
+            [v.clone() for v in vs.unbind(0)], pos)
+
+def _decode_stacks(model, ctx, new_tokens, repeats=3):
+    """Batch 1: GPU operations per step of the eager step and of the
+    compiled one (torch.compile, max-autotune without its own CUDA graphs,
+    on a cache of one tensor per layer, _per_layer_cache; then captured as
+    a CUDA graph like the eager step), and the compiled step's
+    milliseconds (median and quartiles).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import warnings
+    row = {}
+    with torch.inference_mode(), warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # inductor's autotuning notes
+        for kind in ('eager', 'compiled'):
+            args = _decode_state(model, 1, ctx, new_tokens)
+            step = _decode_step(model, ctx + new_tokens)
+            if kind == 'compiled':
+                args = _per_layer_cache(args)
+                step = torch.compile(step, mode='max-autotune-no-cudagraphs')
+            for _ in range(3):  # warm-up (and compilation)
+                step(*args)
+            args[3].fill_(ctx)
+            row[f'{kind}_ops'] = _profile_ops(lambda: step(*args))
+        args[3].fill_(ctx)
+        ms = _time_steps(_graph(step, args), args[3], ctx, new_tokens,
+                         repeats=repeats)
+    row.update(zip(('compiled_ms', 'compiled_q1', 'compiled_q3'), ms))
+    torch._dynamo.reset()
+    return row
+
+def _vllm_decode_script():
+    """The driver _dedicated_rows writes out and runs in vLLM's own
+    environment (no d2l there): batch-1 greedy decode of one model, CUDA
+    graphs on; ms per step as the time of a (1 + new_tokens)-token
+    generation less a 1-token one from the same random prompt of ctx
+    tokens, over new_tokens; median and quartiles of the repeats after one
+    warm-up; and the mode the engine core ran in (its CUDA-graph mode and
+    whether async scheduling was on). Usage: python <script> <spec.json>
+    <out.json>.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import textwrap
+    return textwrap.dedent("""\
+        import json
+        import random
+        import sys
+        import time
+
+        import numpy as np
+        import vllm
+        from vllm import LLM, SamplingParams
+        from vllm.inputs import TokensPrompt
+
+        with open(sys.argv[1]) as f:
+            spec = json.load(f)
+        llm = LLM(model=spec['model'], revision=spec['revision'],
+                  dtype='bfloat16', seed=0,
+                  max_model_len=spec['ctx'] + spec['new_tokens'] + 8,
+                  max_num_seqs=1, gpu_memory_utilization=spec['memory'],
+                  enable_prefix_caching=False, skip_tokenizer_init=True)
+        rng = random.Random(0)
+        prompt = TokensPrompt(prompt_token_ids=[
+            rng.randrange(spec['vocab']) for _ in range(spec['ctx'])])
+
+
+        def run(n):
+            params = SamplingParams(temperature=0.0, max_tokens=n,
+                                    min_tokens=n, ignore_eos=True,
+                                    detokenize=False)
+            t = time.perf_counter()
+            out = llm.generate([prompt], params, use_tqdm=False)
+            assert len(out[0].outputs[0].token_ids) == n
+            return time.perf_counter() - t
+
+
+        ms = []
+        for k in range(1 + spec['repeats']):
+            t1, tn = run(1), run(1 + spec['new_tokens'])
+            if k:  # the first pair is the warm-up
+                ms.append(1e3 * (tn - t1) / spec['new_tokens'])
+        med, q1, q3 = np.percentile(ms, [50, 25, 75])
+
+
+        def engine_mode(worker):  # as the engine core resolved it
+            graphs = worker.model_runner.compilation_config.cudagraph_mode
+            on = worker.vllm_config.scheduler_config.async_scheduling
+            return graphs.name, bool(on)
+
+
+        try:  # a callable needs VLLM_ALLOW_INSECURE_SERIALIZATION=1
+            graphs, on = llm.collective_rpc(engine_mode)[0]
+            mode = f'cudagraph {graphs}, async scheduling ' + (
+                'on' if on else 'off')
+        except Exception as e:
+            mode = f'unknown ({type(e).__name__}: {e})'[:200]
+        with open(sys.argv[2], 'w') as f:
+            json.dump(dict(ms=med, q1=q1, q3=q3, vllm=vllm.__version__,
+                           mode=mode), f)
+        """)
+
+def _vllm_python(vllm=None):
+    """The Python of vLLM's own environment (next to its vllm executable:
+    vllm, else D2L_VLLM, else `vllm` on the PATH), or None (also for
+    D2L_VLLM=none).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import shutil
+    if not vllm and os.environ.get('D2L_VLLM') == 'none':
+        return None
+    exe = vllm or os.environ.get('D2L_VLLM') or shutil.which('vllm')
+    python = os.path.join(os.path.dirname(exe), 'python') if exe else None
+    return python if python and os.path.exists(python) else None
+
+VLLM_PIN = '0.33.0'  # the dedicated decoder's version (its own environment)
+
+def _vllm_preflight():
+    """The Python of the vLLM environment a decode-rates regeneration
+    measures with, checked before the measurements start: the pinned
+    version, or an error. None only with D2L_VLLM=none (the dedicated rows
+    then say not measured).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import subprocess
+    if os.environ.get('D2L_VLLM') == 'none':
+        return None
+    python = _vllm_python()
+    if python is None:
+        raise RuntimeError(
+            'decode-rates measures a dedicated decoder: set D2L_VLLM to the '
+            f'vllm executable of a vLLM {VLLM_PIN} environment (or '
+            'D2L_VLLM=none to record it as not measured)')
+    r = subprocess.run([python, '-c', 'import vllm; print(vllm.__version__)'],
+                       capture_output=True, text=True, timeout=600)
+    version = r.stdout.strip().splitlines()[-1:] or ['(none)']
+    if r.returncode or version[0] != VLLM_PIN:
+        raise RuntimeError(f'{python}: vLLM {version[0]}, pinned {VLLM_PIN} '
+                           f'(exit {r.returncode}) {r.stderr[-500:]}')
+    return python
+
+def _run_group(cmd, env, timeout):
+    """subprocess.run(cmd) with its output captured, in a process group of
+    its own that is killed whole when it ends or times out (vLLM's engine
+    core is a child process, which would outlive the driver and keep its
+    GPU memory); raises subprocess.TimeoutExpired after the kill.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import signal
+    import subprocess
+    p = subprocess.Popen(cmd, env=env, text=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    finally:  # survivors of a driver that exited
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+_DEDICATED_COLUMNS = ['model', 'dedicated_ms', 'dedicated_q1',
+                      'dedicated_q3', 'dedicated', 'dedicated_mode']
+
+def _dedicated_row(name, python, script, tmp, env, ctx, new_tokens,
+                   repeats, timeout):
+    """One model's dedicated-decoder fields (see _dedicated_rows).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    spec = dict(ctx=ctx, new_tokens=new_tokens, repeats=repeats,
+                model=name, revision=d2l.HF_REVISIONS.get(name))
+    if name == 'r2':  # random weights, as the harness: the shapes count
+        torch.manual_seed(0)
+        packed = d2l.PackedGPT.from_arch(d2l.r2_config('r2').arch)
+        spec.update(model=os.path.join(tmp, 'r2'), revision=None)
+        with d2l._quiet():
+            d2l.packed_to_hf(packed.to(torch.bfloat16)
+                             ).save_pretrained(spec['model'])
+        del packed
+    spec['vocab'] = _decode_config(name)[3].token_emb.weight.shape[0]
+    free, total = torch.cuda.mem_get_info()
+    spec['memory'] = round(min(0.85, (free - 1.5 * 2**30) / total), 3)
+    paths = [os.path.join(tmp, f'{x}.json') for x in ('spec', 'out')]
+    with open(paths[0], 'w') as f:
+        json.dump(spec, f)
+    if os.path.exists(paths[1]):
+        os.remove(paths[1])  # the previous model's
+    r = _run_group([python, script, *paths], env, timeout)
+    if r.returncode:  # the reason in the run's log, the row says so
+        print(f'vLLM ({name}) exited {r.returncode}:\n'
+              f'{(r.stdout + r.stderr)[-3000:]}', file=sys.stderr)
+        return dict(dedicated=f'not measured (vLLM exited {r.returncode})')
+    with open(paths[1]) as f:
+        out = json.load(f)
+    notes = [line for line in (r.stdout + r.stderr).splitlines() if any(
+        w in line.lower() for w in ('graph', 'async', 'compil'))]
+    print(f'vLLM ({name}): {out["mode"]}', *notes[-20:], sep='\n',
+          file=sys.stderr)  # vLLM logs to stdout; both go to the run's log
+    return dict(dedicated_ms=out['ms'], dedicated_q1=out['q1'],
+                dedicated_q3=out['q3'], dedicated=f'vLLM {out["vllm"]}',
+                dedicated_mode=out['mode'])
+
+def _dedicated_rows(models, ctx, new_tokens, repeats=3, timeout=1800,
+                    python=None):
+    """Batch-1 milliseconds per step of a dedicated decoder (vLLM, one
+    engine per model in a subprocess of its own environment, python or
+    _vllm_python()), with the stack's name and the mode its engine ran in,
+    or NaN and 'not measured (why)': a model that fails, times out or
+    raises costs its own row only.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    import subprocess
+    import tempfile
+    import traceback
+    python, rows = python or _vllm_python(), []
+    if python is None:
+        why = ('D2L_VLLM=none' if os.environ.get('D2L_VLLM') == 'none' else
+               'no vLLM environment; set D2L_VLLM')
+        return pd.DataFrame([dict(model=m, dedicated=f'not measured ({why})')
+                             for m in models]).reindex(
+                                 columns=_DEDICATED_COLUMNS)
+    root = os.path.abspath(_rerun_dir())  # not /tmp: Triton's .so files
+    os.makedirs(root, exist_ok=True)      # must be executable
+    with tempfile.TemporaryDirectory(prefix='decode-rates-', dir=root) as tmp:
+        script = os.path.join(tmp, 'vllm_decode.py')
+        with open(script, 'w') as f:
+            f.write(_vllm_decode_script())
+        env = {k: v for k, v in os.environ.items() if k not in (
+            'PYTHONPATH', 'TORCHINDUCTOR_CACHE_DIR', 'TRITON_CACHE_DIR')}
+        env.update(HF_HUB_OFFLINE='1', TMPDIR=tmp,
+                   VLLM_ALLOW_INSECURE_SERIALIZATION='1',  # the mode query
+                   VLLM_CACHE_ROOT=os.path.join(tmp, 'vllm-cache'),
+                   TRITON_CACHE_DIR=os.path.join(tmp, 'triton'))
+        for name in models:
+            try:
+                row = _dedicated_row(name, python, script, tmp, env, ctx,
+                                     new_tokens, repeats, timeout)
+            except subprocess.TimeoutExpired:
+                print(f'vLLM ({name}) timed out after {timeout} s',
+                      file=sys.stderr)
+                row = dict(dedicated='not measured (vLLM timed out)')
+            except Exception as e:  # the rest of the hour survives
+                print(f'vLLM ({name}):', traceback.format_exc(),
+                      file=sys.stderr)
+                row = dict(dedicated=f'not measured ({type(e).__name__})')
+            rows.append(dict(model=name, **row))
+    return pd.DataFrame(rows).reindex(columns=_DEDICATED_COLUMNS)
+
+def _hf_check_ms(name, ctx, new_tokens):
+    """d2l.hf_decode_ms at batch 1 on the Hugging Face model (median ms).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    with d2l._quiet():
+        model, _ = d2l.load_hf(name)
+    ids = torch.randint(0, model.config.vocab_size, (1, ctx),
+                        device=model.device)
+    out = d2l.hf_prefill(model, ids, ctx)[0]
+    token = out.logits[:, -1:].argmax(-1)
+    ms = d2l.hf_decode_ms(model, out.past_key_values, token,
+                          steps=new_tokens, warmup=1, repeats=3)[0]
+    del model, out
+    d2l.lm_free()
+    return float(ms)
+
+def _decode_model(name):
+    """'r2' (its architecture with random weights: decode time depends on
+    the shapes only) or a pinned Qwen3 checkpoint, bf16 on the GPU.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    with d2l._quiet():
+        if name == 'r2':
+            model = d2l.PackedGPT.from_arch(d2l.r2_config('r2').arch)
+            return model.to('cuda', torch.bfloat16).eval()
+        return d2l.load_qwen3(name, device='cuda')
+
+_STACK_COLUMNS = ['model', 'eager_ops', 'compiled_ops', 'compiled_ms',
+                  'compiled_q1', 'compiled_q3', 'dedicated_ms',
+                  'dedicated_q1', 'dedicated_q3', 'dedicated',
+                  'dedicated_mode']
+
+def _decode_rates(models, batches, ctx, new_tokens):
+    """Measure every (model, batch) on the current GPU, and the anatomy
+    of the batch-1 step: {'rates', 'stacks', 'box'} (three tables). The
+    vLLM environment is checked first, so a missing one fails at once.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    shapes = decode_shapes(models)
+    _check_by_size(shapes)
+    python = _vllm_preflight()
+    box = _decode_box()  # on the empty card, before any model
+    rows, stacks = [], []
+    for name, params, kv in shapes.itertuples(index=False):
+        model = _decode_model(name)
+        vocab = model.token_emb.weight.shape[0]
+        first = len(rows)
+        for b in batches:
+            row = dict(model=name, params=params, kv_bytes=kv, batch=b,
+                       ms=math.nan, ms_q1=math.nan, ms_q3=math.nan,
+                       peak_gib=math.nan, stack='eager + CUDA graph',
+                       feasible=False, hf_ms=math.nan)
+            if _decode_estimate(params, kv, b, ctx + new_tokens,
+                                vocab) <= DECODE_LIMIT_GIB:
+                try:
+                    torch.cuda.reset_peak_memory_stats()
+                    ms, q1, q3 = _time_decode(model, b, ctx, new_tokens)
+                    peak = torch.cuda.max_memory_reserved() / 2**30
+                    row.update(ms=ms, ms_q1=q1, ms_q3=q3, peak_gib=peak,
+                               feasible=bool(peak <= DECODE_LIMIT_GIB))
+                except torch.OutOfMemoryError:
+                    pass
+            d2l.lm_free()
+            rows.append(row)
+        stacks.append(dict(model=name, **_decode_stacks(model, ctx,
+                                                        new_tokens)))
+        del model
+        d2l.lm_free()
+        if name != 'r2':  # the Hugging Face eager rate at batch 1
+            hf_ms = _hf_check_ms(name, ctx, new_tokens)
+            rows[first]['hf_ms'] = hf_ms
+            ms = rows[first]['ms']
+            if not ms < hf_ms:  # NaN (a failed measurement) fails too
+                raise RuntimeError(
+                    f'{name}: the harness ({ms:.1f} ms/step) is not faster '
+                    f'than Hugging Face eager decode ({hf_ms:.1f} ms/step)')
+    table = pd.DataFrame(rows)
+    table['tok_s'] = np.where(table['feasible'],
+                              1e3 * table['batch'] / table['ms'], np.nan)
+    stacks = pd.DataFrame(stacks).merge(_dedicated_rows(
+        models, ctx, new_tokens, python=python), on='model', how='left')
+    return dict(rates=table[_DECODE_COLUMNS],
+                stacks=stacks.reindex(columns=_STACK_COLUMNS), box=box)
+
+_DECODE_COLUMNS = ['model', 'params', 'kv_bytes', 'batch', 'tok_s', 'ms',
+                   'ms_q1', 'ms_q3', 'peak_gib', 'stack', 'feasible',
+                   'hf_ms']
+
+def _check_by_size(table):
+    """The models of a decode table (one row per model, or per model and
+    batch) must come in ascending parameter order: the anatomy cell reads
+    its rows by size.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    params = table.drop_duplicates('model')['params']
+    if not params.is_monotonic_increasing:
+        raise ValueError('decode_rates: list the models by size, smallest '
+                         f'first (parameters {list(params)})')
+
+DecodeRates = collections.namedtuple('DecodeRates',
+                                     ['rates', 'stacks', 'box', 'label'])
+
+def decode_rates(models, batches, ctx, new_tokens):
+    """Greedy decode on one GPU as DecodeRates(rates, stacks, box, label).
+    rates: per model and batch the tokens per second (tok_s; NaN where
+    infeasible), milliseconds per step with quartiles, peak GiB and the
+    stack used, with each model's parameters and key-value bytes per token.
+    stacks: per model at batch 1, the GPU operations per eager and
+    compiled step, and the compiled and dedicated-decoder (vLLM) ms per
+    step. box: the card's copy bandwidth (GB/s, read + write bytes) and
+    fixed cost per kernel in a CUDA graph (µs). Measured only when
+    D2L_RERUN names 'decode-rates' (one whole card); otherwise the
+    committed result, or, while pending, the shapes with every measurement
+    missing, labelled.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    config = dict(models=list(models), batches=list(batches), ctx=ctx,
+                  new_tokens=new_tokens)
+    res = d2l._pretrain_result('decode-rates', lambda: _decode_rates(
+        models, batches, ctx, new_tokens), config)
+    if isinstance(res, pd.DataFrame):  # pending: every measurement missing
+        rows = [dict(r, batch=b) for r in decode_shapes(models).to_dict(
+            'records') for b in batches]
+        res = DecodeRates(
+            pd.DataFrame(rows).reindex(columns=_DECODE_COLUMNS),
+            pd.DataFrame(dict(model=list(models))).reindex(
+                columns=_STACK_COLUMNS),
+            pd.DataFrame([{}]).reindex(columns=_BOX_COLUMNS),
+            d2l._label_of(res))
+    else:  # measured in this run (a dict) or committed (a namedtuple)
+        parts = res if isinstance(res, dict) else res._asdict()
+        for k, text in (('stacks', ['model', 'dedicated', 'dedicated_mode']),
+                        ('box', ['gpu'])):
+            t = parts[k]  # JSON stores a missing number as null: NaN again
+            num = [c for c in t.columns if c not in text]
+            t[num] = t[num].astype(float)
+        res = DecodeRates(parts['rates'], parts['stacks'].reindex(
+            columns=_STACK_COLUMNS), parts['box'], d2l._label_of(res))
+    _check_by_size(res.rates)
+    return d2l._show_label(res)
+
+def copy_bandwidth(box, datasheet):
+    """Bytes/s a large device-to-device copy reaches (box of
+    decode_rates, read + write bytes), or the datasheet bandwidth while the
+    rates are pending.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    g = box['copy_gbs']
+    return datasheet if math.isnan(g) else g * 1e9
+
+def _short(model):
+    return model.split('/')[-1]
+
+def fmt_power(x, digits=1, tex=False):
+    """x as '10^9' or '7×10^11' at digits significant digits (tex=True:
+    '10^{9}', '7\\times10^{11}' for math text); 0 as '0'.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    if x == 0:
+        return '0'
+    mantissa, exponent = f'{x:.{digits - 1}e}'.split('e')
+    power = f'10^{{{int(exponent)}}}' if tex else f'10^{int(exponent)}'
+    if float(mantissa) == 1:
+        return power
+    return mantissa + (r'\times' if tex else '×') + power
+
+def fmt_sig(x):
+    """x (positive) with thousands separated, or at two significant digits
+    below 10: '4,368', '28', '0.37'.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    return f'{x:,.0f}' if x >= 10 else f'{x:.2g}'
+
+def plot_lifetime_cost(N, costs, dots, crosses):
+    """Lifetime FLOPs against N, one curve per demand in costs (demand ->
+    costs at N; the last, the break-even demand, dotted black), a dot at
+    each demand's optimum (dots: (N, cost) per curve) and a cross at the
+    two models of equal cost (crosses: (N, cost) pairs).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    demands = list(costs)
+    D = r'D_{\mathrm{inf}}'
+    legend = [f'${D} = {fmt_power(x, tex=True)}$' for x in demands[:-1]]
+    legend.append(f'break-even ${fmt_power(demands[-1], 2, tex=True)}$')
+    d2l.plot(N, list(costs.values()), 'parameters N', 'lifetime FLOPs',
+             xscale='log', yscale='log', legend=legend,
+             fmts=('-',) * len(dots) + ('k:',), figsize=(4.5, 3),
+             legend_loc='outside')
+    ax = d2l.plt.gca()
+    for i, (n, c) in enumerate(dots):
+        ax.plot(n, c, 'o', color=f'C{i}')
+    ax.plot(*zip(*crosses), 'kx')
+
+def plot_ratio_band(demand, ratio):
+    """The optimal D*/N* against demand under each fit (ratio: fit name ->
+    values), with the band between the first two shaded.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    d2l.plot(demand, list(ratio.values()),
+             r'generated tokens $D_{\mathrm{inf}}$', 'optimal D*/N*',
+             legend=list(ratio), xscale='log', yscale='log',
+             figsize=(4.5, 3))
+    d2l.plt.gca().fill_between(demand, *list(ratio.values())[:2],
+                               color='gray', alpha=0.2)
+
+def show_decode_table(rates):
+    """Tokens per second per model and batch ('—' where infeasible or not
+    measured), and the batch-1 rate over the roofline (column roofline).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    table = rates.pivot(index='model', columns='batch', values='tok_s')
+    roof = rates[rates['batch'] == 1].set_index('model')['roofline']
+    batches = list(table.columns)
+    print(f'{"model":>11} ' + ' '.join(f'{f"batch {b}":>9}' for b in batches)
+          + '   batch 1 ÷ roofline')
+    for model in dict.fromkeys(rates['model']):
+        tok = table.loc[model]
+        cells = ' '.join(f'{v:9,.0f}' if v == v else f'{"—":>9}'
+                         for v in tok)
+        ratio = tok[batches[0]] / roof[model]
+        print(f'{_short(model):>11} {cells}   ' + (
+            f'{ratio:.2f}' if ratio == ratio else '—'))
+    stacks = rates['stack'].dropna().unique()
+    print('tokens per second; decode stack: '
+          + (', '.join(stacks) if len(stacks) else 'not measured yet'))
+
+def plot_decode(rates):
+    """Measured (solid, dots) and roofline (dashed) tokens per second
+    against the batch, one colour per model.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    d2l.set_figsize((4.5, 3))
+    ax = d2l.plt.gca()
+    for i, (model, g) in enumerate(rates.groupby('model', sort=False)):
+        ax.plot(g['batch'], g['roofline'], '--', color=f'C{i}')
+        ax.plot(g['batch'], g['tok_s'], 'o-', color=f'C{i}',
+                label=_short(model))
+    ax.plot([], [], 'k--', label='roofline')
+    ax.set_xscale('log', base=2), ax.set_yscale('log')
+    batches = sorted(rates['batch'].unique())
+    ax.set_xticks(batches, [str(b) for b in batches])
+    ax.xaxis.set_minor_locator(ticker.NullLocator())
+    ax.set_xlabel('batch'), ax.set_ylabel('tokens per second')
+    ax.legend(fontsize=8, loc='center left', bbox_to_anchor=(1, 0.5))
+    ax.grid(True)
+
+def _or_dash(x, width, fmt='.2f'):
+    """x formatted to width, or '—' when it is missing (NaN).
+
+    Defined in :numref:`sec_lm_budgets`"""
+    return f'{x:{width}{fmt}}' if x == x else f'{"—":>{width}}'
+
+def show_decode_anatomy(anatomy, box, datasheet):
+    """The anatomy of a batch-1 decode step in 12 lines of at most 80
+    columns: the copy bandwidth with its interquartile range and its share
+    of the datasheet bandwidth datasheet (bytes/s; while pending, the
+    datasheet's is used below), and the fixed cost per kernel; per model
+    (anatomy, indexed by model) the weights, GPU operations per eager step,
+    the two terms, their sum and the measured eager step; per model the
+    eager, compiled (with its GPU operations) and dedicated steps. Times in
+    ms; '—' where not measured.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    g, us = box['copy_gbs'], box['kernel_us']
+    print('copy bandwidth (read + write): ' + (
+        f'{g:,.0f} GB/s, IQR {box["copy_q1"]:,.0f}–{box["copy_q3"]:,.0f} '
+        f'({g * 1e9 / datasheet:.0%} of datasheet)' if g == g else
+        f'— (pending: datasheet {datasheet / 1e9:,.0f} GB/s used below)'))
+    print('fixed cost per kernel in a CUDA graph: ' + (
+        f'{us:.2f} µs, IQR {box["kernel_q1"]:.2f}–{box["kernel_q3"]:.2f}'
+        if us == us else '—'))
+    print(f'{"model":>10} {"weights MB":>10} {"kernels":>7} {"bytes/bw":>8} '
+          f'{"n_k·c":>6} {"two-term":>8} {"eager":>6}  (ms)')
+    for m, r in anatomy.iterrows():
+        print(f'{_short(m):>10} {_or_dash(r["weights_mb"], 10, ",.0f")} '
+              f'{_or_dash(r["kernels"], 7, ",.0f")} '
+              f'{_or_dash(r["bytes_ms"], 8)} {_or_dash(r["fixed_ms"], 6)} '
+              f'{_or_dash(r["model_ms"], 8)} {_or_dash(r["eager"], 6)}')
+    names = [n for n in dict.fromkeys(anatomy['stack'].dropna())
+             if not n.startswith('not measured')]
+    print(f'{"model":>10} {"eager":>6} {"compiled":>8} {"kernels":>7} '
+          f'{"dedicated":>9}  ms; dedicated: '
+          f'{", ".join(names) or "not measured"}')
+    for m, r in anatomy.iterrows():
+        print(f'{_short(m):>10} {_or_dash(r["eager"], 6)} '
+              f'{_or_dash(r["compiled"], 8)} '
+              f'{_or_dash(r["compiled_kernels"], 7, ",.0f")} '
+              f'{_or_dash(r["dedicated"], 9)}')
+
+def plot_decode_anatomy(anatomy):
+    """Per model, the two terms of the batch-1 step as stacked bars (the
+    bytes over the copy bandwidth, the kernels times the fixed cost) and
+    the measured eager, compiled and dedicated steps as markers, every
+    time as a share of the eager step.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    d2l.set_figsize((4.5, 3))
+    ax = d2l.plt.gca()
+    x, eager = np.arange(len(anatomy)), anatomy['eager'].to_numpy(float)
+    b = anatomy['bytes_ms'].to_numpy(float) / eager
+    f = anatomy['fixed_ms'].to_numpy(float) / eager
+    ax.bar(x, b, 0.6, color='C0', label='bytes ÷ bandwidth')
+    ax.bar(x, f, 0.6, bottom=b, color='C1', label='kernels × fixed cost')
+    for col, fmt, dx in (('eager', 'k_', 0), ('compiled', 'kv', -0.12),
+                         ('dedicated', 'kD', 0.12)):  # side by side
+        ax.plot(x + dx, anatomy[col].to_numpy(float) / eager, fmt,
+                ms=12 if col == 'eager' else 5, mew=2 if col == 'eager'
+                else 1, label=col, linestyle='none')
+    ax.set_xticks(x, [_short(m).replace('-', '\n', 1)
+                      for m in anatomy.index])
+    ax.set_ylabel('time ÷ eager step')
+    ax.legend(fontsize=8, loc='center left', bbox_to_anchor=(1, 0.5))
+    ax.grid(True, axis='y')
+
+def plot_ladder_fit(points, law, withheld, interval):
+    """Finished ladder points (loss against tokens, one colour per size),
+    the fitted law per size, and the withheld point (open circle) with its
+    prediction and interval.
+
+    Defined in :numref:`sec_lm_budgets`"""
+    d2l.set_figsize((4.5, 3))
+    ax = d2l.plt.gca()
+    D = np.logspace(np.log10(points['tokens'].min() / 1.5),
+                    np.log10(points['tokens'].max() * 1.5), 100)
+    for i, (size, g) in enumerate(points.groupby('size', sort=False)):
+        mask = g.index != withheld
+        ax.plot(D, law(g['N'].iloc[0], D), '-', color=f'C{i}', lw=1)
+        ax.plot(g['tokens'][mask], g['val_loss'][mask], 'o', color=f'C{i}',
+                label=size)
+    w = points.loc[withheld]
+    pred, lo, hi = interval
+    ax.errorbar(w['tokens'] * 1.04, pred, yerr=[[pred - lo], [hi - pred]],
+                fmt='s', color='black', capsize=3, markersize=4,
+                label='prediction')
+    ax.plot(w['tokens'], w['val_loss'], 'o', mfc='none', color='black',
+            label='withheld')
+    ax.set_xscale('log'), ax.set_xlabel('training tokens D')
+    ax.set_ylabel('validation loss (nats)')
+    ax.legend(fontsize=8, loc='center left', bbox_to_anchor=(1, 0.5))
+    ax.grid(True)
 
 
 ones_like = torch.ones_like

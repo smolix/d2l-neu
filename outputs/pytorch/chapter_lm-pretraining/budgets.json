@@ -1,0 +1,254 @@
+{
+  "schema": 1,
+  "source": "chapter_lm-pretraining/budgets.md",
+  "framework": "pytorch",
+  "provenance": {
+    "framework_version": "torch==2.11.0",
+    "d2l_lib_fingerprint": "sha256:d78b2216de62cc199ab60c3e73f2a8ab61f0d98fdb13b2a40c69effed825ff99",
+    "venv": "lm",
+    "packages": {
+      "transformers": "transformers==5.22.2"
+    },
+    "max_inline_bytes": 0
+  },
+  "cells": {
+    "budgets-imports": {
+      "code_fingerprint": "sha256:8a0aa9231c4f1dc0ea6f972c462d387fea4e5f75503e6a4f67819f9291e2aa89",
+      "kind": "text",
+      "outputs": []
+    },
+    "budgets-imports-extra": {
+      "code_fingerprint": "sha256:c654f17d471e408335837667fd8200cb1a326bc831eac1169c474f90ef6b605a",
+      "kind": "text",
+      "outputs": []
+    },
+    "budgets-opening": {
+      "code_fingerprint": "sha256:de1e24defee7c99dedca600c0cbe1bdecb558949c740921a42395284ab00b4d1",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "reference model: 138M parameters, 3.15B tokens, 22.7 tokens per parameter\ntraining-optimal at its compute: N* = 124M (Hoffmann), 132M (Besiroglu); D*/N* = 28, 25\nLlama 3 8B: ≈ 15T tokens / 8.0B ≈ 1,875 per parameter\n"
+        }
+      ]
+    },
+    "budgets-solve-optimum": {
+      "code_fingerprint": "sha256:0701ea35daff19830e674726365c73f74339b018d23c9cd0588dee6a4a08b12e",
+      "kind": "text",
+      "outputs": []
+    },
+    "budgets-optimum-checks": {
+      "code_fingerprint": "sha256:7ba8082a60bf75f7a298baae67f0d98be30b778b5ce5cedaa7536b8de4ff9062",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "      fit  D_inf      N*      D*  D*/N*  lifetime FLOPs\n Hoffmann      0   15.3B   1.21T     79        1.11e+23\n Hoffmann  1e+12   11.5B   1.65T    143        1.37e+23\n Hoffmann  1e+13    6.5B   3.89T    600        2.81e+23\nBesiroglu      0   48.3B   0.90T     19        2.62e+23\nBesiroglu  1e+12   35.6B   1.28T     36        3.43e+23\nBesiroglu  1e+13   20.8B   3.05T    147        7.95e+23\nclosed form at D_inf = 0: relative error 1.1e-15; N* decreasing in demand: True\n"
+        }
+      ]
+    },
+    "budgets-lifetime-cost": {
+      "code_fingerprint": "sha256:15cc4d67376ade8e29ff5afa043930a258026c59df20e56ba4fbf66d16d77ce3",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "budgets/budgets-lifetime-cost-1.svg",
+          "bytes": 41308,
+          "sha256": "sha256:0bd6a8bdc0302eb54cf434fe7492e2056bdf927964f740971d094f4aa1ada8a5"
+        }
+      ]
+    },
+    "budgets-ratio-band": {
+      "code_fingerprint": "sha256:7e6a7d3cfc44afcd05e9497358979a992b9098cb37959c896d44ab5756db0451",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "the fits differ by more than a 10× change in demand moves them: every D_inf up to 7×10^11\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "budgets/budgets-ratio-band-1.svg",
+          "bytes": 44498,
+          "sha256": "sha256:f38cdcb08b64bf048ee15ab8efd16d14585453236977e39c49be5ef5b12a6cc8"
+        }
+      ]
+    },
+    "budgets-decode-roofline": {
+      "code_fingerprint": "sha256:fea3a4265318f6559806f684e6b6b0d26de65e3e8fbfdc7340caaf1a54e92a58",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "KV cache per token: 18,432 bytes (reference model)\nroofline at batch 1, context 1,024 (tok/s): r2 3,408, Qwen3-0.6B 770, Qwen3-1.7B 283, Qwen3-4B 123\n"
+        }
+      ]
+    },
+    "budgets-decode-rates": {
+      "code_fingerprint": "sha256:8120268f3c2dfd141cedf6a848027428927159a054de5f09dd4f1b572789a0a8",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "      model   batch 1   batch 8  batch 32 batch 128   batch 1 ÷ roofline\n         r2       744     4,306    13,522    23,380   0.24\n Qwen3-0.6B       310     1,685     3,732     5,330   0.45\n Qwen3-1.7B       177     1,067     2,915     4,673   0.69\n   Qwen3-4B        89       581     1,684         —   0.80\ntokens per second; decode stack: eager + CUDA graph\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "budgets/budgets-decode-rates-1.svg",
+          "bytes": 36896,
+          "sha256": "sha256:26d5bb69294335ad5a8c163e0a1128a4753b297525e3745c0a62fb26c4685804"
+        }
+      ]
+    },
+    "budgets-anatomy-of-a-batch-1-step": {
+      "code_fingerprint": "sha256:56b6cdbfad49017375f1465ea0a73a9150b22c190a4215ed1527b57dc0704fed",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "copy bandwidth (read + write): 918 GB/s, IQR 918–918 (91% of datasheet)\nfixed cost per kernel in a CUDA graph: 0.85 µs, IQR 0.85–0.85\n     model weights MB kernels bytes/bw  n_k·c two-term  eager  (ms)\n        r2        277     770     0.32   0.66     0.98   1.34\nQwen3-0.6B      1,192   1,241     1.44   1.06     2.50   3.23\nQwen3-1.7B      3,441   1,236     3.89   1.05     4.95   5.66\n  Qwen3-4B      8,045   1,577     8.94   1.35    10.29  11.21\n     model  eager compiled kernels dedicated  ms; dedicated: vLLM 0.33.0\n        r2   1.34     0.64     234      1.42\nQwen3-0.6B   3.23     1.98     445      2.12\nQwen3-1.7B   5.66     4.36     435      4.50\n  Qwen3-4B  11.21     9.39     550      9.62\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "budgets/budgets-anatomy-of-a-batch-1-step-1.svg",
+          "bytes": 35745,
+          "sha256": "sha256:a41d7c54e3098428d24089fdbdbb52148621036a4cb22d0e213974c075919e00"
+        }
+      ]
+    },
+    "budgets-measured-optimum": {
+      "code_fingerprint": "sha256:99e3d1099ea0ba85b1870e1f18f02dee525def4d2657fbceed0cafaaea98e90f",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": " D_inf  N* (FLOPs)  N* (GPU-s)  ratio\n 10^11       14.7B       14.0B   0.96\n 10^12       11.5B        9.7B   0.84\n 10^13        6.5B        5.3B   0.81\ntraining at MFU 0.55; decode at batch 32: roofline × 0.77 (Qwen3-4B measured)\n"
+        }
+      ]
+    },
+    "budgets-repeated-data": {
+      "code_fingerprint": "sha256:f5ff07a205b5956fb1de8771a3d03adb60dc99de16cba641e75bf7fa6f84b74a",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "effective tokens at one epoch equal U: True\nderivative vs finite differences: 7.0e-11\nmarginal value dD'/dE at epoch 4 / 16 / 40: 0.82 / 0.38 / 0.08 of a fresh epoch\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "budgets/budgets-repeated-data-1.svg",
+          "bytes": 34479,
+          "sha256": "sha256:59a9b9efb90ae3880f96ab3cf0e99e7ad5453a11b713565edeb95dc86c91b997"
+        }
+      ]
+    },
+    "budgets-ladder-points": {
+      "code_fingerprint": "sha256:52af36a45e9a256f074dcde1e97526454fbb1c833022212bdc8c8765a7f21a1e",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "       size      N  tokens   D/N val loss\n ladder-25m    25M   0.13B   5.0    4.595\n ladder-25m    25M   0.25B  10.0    3.967\n ladder-25m    25M   0.50B  20.0    3.681\n ladder-54m    54M   0.27B   5.0    3.761\n ladder-54m    54M   0.54B  10.0    3.502\n ladder-54m    54M   1.09B  20.0    3.328\n ladder-88m    88M   0.44B   5.0    3.513\n ladder-88m    88M   0.88B  10.0    3.310\n ladder-88m    88M   1.76B  20.0    3.163\n         r2   138M   0.79B   5.7    3.378\n         r2   138M   1.57B  11.4    3.165\n         r2   138M   3.15B  22.7    3.015\n"
+        }
+      ]
+    },
+    "budgets-fitting-the-chinchilla-form-1": {
+      "code_fingerprint": "sha256:68f0cf6f9de89d2afe854deeb06b459c4a380c0e61691fe21a7a1a464d588991",
+      "kind": "text",
+      "outputs": []
+    },
+    "budgets-fit-law": {
+      "code_fingerprint": "sha256:d5a9744c8c1b686b5e3c0167f63d4da602e584a67ed46dd428df7bc15c50c0d0",
+      "kind": "text",
+      "outputs": []
+    },
+    "budgets-fitting-the-chinchilla-form-2": {
+      "code_fingerprint": "sha256:d551ec30de80ff3167e2bb2921f3e0721836584157276a7ccfff868b1f8f6b9e",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "E = 2.89, A = 1.01e+05, B = 5.78e+06, α = 0.74, β = 0.82\nresidual RMS: 0.0505 nats (7 degrees of freedom)\n"
+        }
+      ]
+    },
+    "budgets-recovery": {
+      "code_fingerprint": "sha256:dcd3971200baf7ce2e7ff6d380f561ac56ef2918829c1a137ec35df0a72bdfd3",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "recovered α: median 0.74 (true 0.74), 90% range [0.04, 2.44]; the ladder cannot pin this exponent\nrecovered β: median 0.84 (true 0.82), 90% range [0.63, 1.04]; the ladder cannot pin this exponent\n"
+        }
+      ]
+    },
+    "budgets-intervals": {
+      "code_fingerprint": "sha256:14775881df59ab409432b19e243fa08fb1b427f16a7292e0cf68affea08a4cb6",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "95% intervals from 1,000 resamples\nα: 0.74 [0.05, 2.45]; Hoffmann 0.34, Besiroglu 0.348\nβ: 0.82 [0.18, 0.99]; Hoffmann 0.28, Besiroglu 0.366\npublished value inside the 95% interval: α both fits; β both fits\n"
+        }
+      ]
+    },
+    "budgets-withheld": {
+      "code_fingerprint": "sha256:cd3d33b2753e9d54cdb04b56a9925b73d98993bc8b411ff5a3524f3a326ad652",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "predicted 3.096 [2.963, 3.245], measured 3.015 (286 resamples without it)\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "budgets/budgets-withheld-1.svg",
+          "bytes": 48053,
+          "sha256": "sha256:b48f6b54a3490c576236ba24ac7a9c5627123b6f5eaf438a70eae5c43bc797d1"
+        }
+      ]
+    },
+    "budgets-plateau": {
+      "code_fingerprint": "sha256:d2ab7df01386a2d3ac88d2a8043939dafea6ea889dec91fa3fe898d7f0624211",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "with 8 plateau points: α = 2.45, β = 0.63\nshift vs the finished-point fit: Δα = +1.71 (+2.1 bootstrap SDs), Δβ = -0.19 (-0.9 SDs)\n"
+        }
+      ]
+    },
+    "budgets-ladder-optimum": {
+      "code_fingerprint": "sha256:f6169e2570838ec3ff03dbb28adced2a6afdce0e8a355868ccf1bdf96dcbcec2",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": " D_inf    N*    95% range  D*/N*    95% range\n     0  258M   [22, 412]M     23   [4.5, 393]\n 10^11  151M   [11, 212]M    100  [51, 2,345]\n 10^12  123M    [8, 176]M    348 [177, 10,742]\n(946 of 1000 resamples reach the target loss)\n"
+        }
+      ]
+    }
+  }
+}

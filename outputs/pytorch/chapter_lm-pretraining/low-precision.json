@@ -47,7 +47,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-block-error-1.svg",
           "bytes": 33457,
-          "sha256": "sha256:f38baf2fdf59c01561c334b527dcefdc32e6676d0e8aad54649e32c2e2c80624"
+          "sha256": "sha256:2ead3c90c9e2a3ec5fcf6e8b9ff13563b313f7d8eca1c7c5ba3388db3a5c85d9"
         }
       ]
     },
@@ -58,12 +58,7 @@
         {
           "type": "stream",
           "name": "stdout",
-          "text": "  ρ   model  measured  zeroed\n  8  0.0370    0.0375     26%\n 16  0.1481    0.1480     49%\n 24  0.3333    0.3305     68%\n"
-        },
-        {
-          "type": "stream",
-          "name": "stdout",
-          "text": " 32  0.5926    0.5466     82%\n"
+          "text": "  ρ   model  measured  zeroed\n  8  0.0370    0.0375     26%\n 16  0.1481    0.1480     49%\n 24  0.3333    0.3305     68%\n 32  0.5926    0.5466     82%\n"
         }
       ]
     },
@@ -108,7 +103,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-sr-sum-1.svg",
           "bytes": 52925,
-          "sha256": "sha256:3013c03550d0ffe3ac3d8fc25d0e2b98726dbf3802d4cd0f99f9c414f2860f2d"
+          "sha256": "sha256:60a6ab8e60045eee4fd3071f691f3af3697747ab7b149005c63c404ca1697c8d"
         }
       ]
     },
@@ -169,7 +164,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-gemm-sweep-1.svg",
           "bytes": 40265,
-          "sha256": "sha256:b0e2b5ce42a3c3cb34e152bc1e63561212da6171b9d2ee9f8c4a951575a83970"
+          "sha256": "sha256:35cdf91d5b61e6edca05bb2c34b944108452a0e0a8527e0238808d07b16c1673"
         }
       ]
     },
@@ -209,7 +204,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-amdahl-1.svg",
           "bytes": 49817,
-          "sha256": "sha256:ee87955bb7ea4e6f03736a0cda72571aba477ac2cb33480afd47c8e92430e4d9"
+          "sha256": "sha256:cb5b159fea0e66fffc7f707c1014b93ba11d1449a7da481c24e15b81f63172a7"
         }
       ]
     },
@@ -238,7 +233,7 @@
           "mime": "image/svg+xml",
           "asset": "low-precision/low-precision-scaling-stats-1.svg",
           "bytes": 67522,
-          "sha256": "sha256:224dc9600fb66250d11a5a6454604af8944fe29229839a5427b9f98e18e91078"
+          "sha256": "sha256:9f0bff174e3c06a0e8da0743ee0122bba21104c2e768c07c1b2000264fabe620"
         }
       ]
     },

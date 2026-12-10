@@ -4,7 +4,7 @@
   "framework": "pytorch",
   "provenance": {
     "framework_version": "torch==2.11.0",
-    "d2l_lib_fingerprint": "sha256:7b544a430d72e622171ee1d8720cfbe500e7d315becd0c79a01fa20acc31ed1e",
+    "d2l_lib_fingerprint": "sha256:44ea655e06d98d92ad2db9a16426ef416a204d1e01b837fc1573e37a9367d0ca",
     "venv": "lm",
     "packages": {
       "transformers": "transformers==5.22.2"
@@ -47,7 +47,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-quadratic-1.svg",
           "bytes": 26206,
-          "sha256": "sha256:edbfd06fb5f311f05e0ea3142e12f6bf458c5717e02a895adb1ec400f7bcc00e"
+          "sha256": "sha256:81187021f3c37ceab0dac7a60ef79ac2def398eb9d3a8946f3ab22e69532f1d2"
         }
       ]
     },
@@ -129,7 +129,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-arms-1.svg",
           "bytes": 52629,
-          "sha256": "sha256:6dfda654d3070628b6a3d0e3ce8c48906b7d39777ad62f00b33a97809af8dc7d"
+          "sha256": "sha256:8b03086b7fa82ee4f715d0e2262cadfb2446429ef9171e229ee04136d4a96f7c"
         }
       ]
     },
@@ -174,7 +174,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-frontier-1.svg",
           "bytes": 38791,
-          "sha256": "sha256:fcaa67c804924d7b7f94e6b5e885d80a0b1af135c930c5356b31c9d3fc256831"
+          "sha256": "sha256:e4dbf83e4b92364e55e81b80c3554bd731128c1eb7817709c0d6c10cad233be8"
         }
       ]
     },
@@ -251,7 +251,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-smollm3-1.svg",
           "bytes": 70357,
-          "sha256": "sha256:44d096809180bbf71e14002cb3012249230ef9cc534703e4c0438e83c181e184"
+          "sha256": "sha256:bd080005bcfee068125b27e6d941ca2474f1923138a2eb13cb1946f046ab4986"
         }
       ]
     },
@@ -285,7 +285,7 @@
           "mime": "image/svg+xml",
           "asset": "continued-pretraining/continued-pretraining-smollm3-calibration-1.svg",
           "bytes": 36741,
-          "sha256": "sha256:20bfcdcd9f8f36c5b7b5342ea7938d78e5e22390b4e09b1ad1bd8de5e4524c3a"
+          "sha256": "sha256:a8706c34f54ed99744312c5af514f62f50d1113378878bdbf0ceb0e196618f9e"
         }
       ]
     },

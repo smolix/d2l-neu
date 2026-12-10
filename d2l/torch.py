@@ -28037,7 +28037,7 @@ def gsm8k_tables(gsm):
     a chat marker; per arm the change against the base in points with the
     95% interval of the paired item bootstrap; and per arm the 8-shot
     change apart on the items where its reply ended at a chat marker
-    (leaked, their number) and on the others (_leak_table), so the two
+    (leaked, their number) and on the others (_gsm8k_leak_table), so the two
     can be compared."""
     if not len(gsm):
         return None
@@ -28068,9 +28068,9 @@ def gsm8k_tables(gsm):
                          f'{100 * r.ci[1]:+.1f}]')
         rows.append(row)
     return rates, pd.DataFrame(rows, columns=['arm', '8-shot', 'chat',
-                                              'forced']), _leak_table(gsm)
+                                              'forced']), _gsm8k_leak_table(gsm)
 
-def _leak_table(gsm, min_items=10):
+def _gsm8k_leak_table(gsm, min_items=10):
     """Per arm of gsm (not the base): leaked, the number of items whose
     8-shot reply ended at a chat marker, and the arm's 8-shot change
     against the base in whole points with the paired bootstrap's 95%

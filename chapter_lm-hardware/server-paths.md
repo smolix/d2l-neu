@@ -927,10 +927,11 @@ for log in ('node-p2p', 't2pair-p2p'):
     d2l.show_fits(d2l.fit_collectives(d2l.hw_campaign_log(log)))
 ```
 
-Here is what we predict, stated so that the runs can prove us wrong. First,
-wherever peer access over NVLink is in use, the fitted $\beta$ of a large
-all-reduce lies between 240 and 300 GB/s, that is, at 80% or more of the
-300 GB/s per direction of NVLink 3. The band has no upper half. A value
+Before the logs exist we write down what they should show, and which result
+would contradict each expectation. First, wherever peer access over NVLink
+is in use, the fitted $\beta$ of a large all-reduce lies between 240 and
+300 GB/s, that is, at 80% or more of the 300 GB/s per direction of
+NVLink 3. The band has no upper half. A value
 above 300 would point to an error in the measurement, since the links
 cannot carry it. A value near the 2 to 4 GB/s of the box would mean that
 peer access was off, and the capability matrix and NCCL's transport line
@@ -976,7 +977,7 @@ $\beta$ per direction; PCIe rates follow from lanes and coding (31.5 GB/s
 for 16 lanes of the fourth generation), whereas vendors quote NVLink with
 both directions added, an order of magnitude above PCIe. On the box, whose
 driver refuses peer access, a copy between two cards is staged through host
-memory at 19.5 to 22 GB/s, and NCCL's collectives settle at 2 to 4 GB/s; a
+memory at 19.5 to 22 GB/s, and NCCL's collectives settle at 2 to 4 GB/s. A
 setting that hands NCCL's copies to the copy engines multiplies a bare
 all-reduce by about five, so the default path is limited by its SM-driven
 copy and not by the link. Between two groups of GPUs a ring all-reduce puts

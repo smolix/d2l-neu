@@ -18,7 +18,7 @@ bf16, a master copy of the weights in fp32, and the two moments of Adam in
 fp32. A common training server of the A100 generation has eight cards with
 40 GB each. As part of a cluster such a server is called a *node*. The cell
 below counts the nodes that the state needs, and compares what one card can
-send to its neighbours inside the node with what it can send to the world
+send to its neighbors inside the node with what it can send to the world
 outside.
 
 ```{.python .input #networks-imports}
@@ -90,7 +90,7 @@ Everything else on a vendor's page can be forgotten for now.
 The second number needs care. Vendors add both directions of a
 link (:numref:`sec_lm_server_paths`), as if the capacity of a road were its
 northbound and its southbound traffic combined, while a chip that sends a
-gradient to its neighbour uses one direction. All rates in this section are
+gradient to its neighbor uses one direction. All rates in this section are
 therefore per direction, and where a source gives the sum we halve it.
 
 `systems_table` loads a table with one row per system, transcribed in
@@ -130,22 +130,22 @@ of UALink 1.0 is the specification itself, which allows 1,024 accelerators
 in a domain, and not a machine.
 
 The TPU pod is built differently. No packet switch stands between its
-chips. Every chip has six links to its neighbours in a three-dimensional
+chips. Every chip has six links to its neighbors in a three-dimensional
 torus, which is assembled from cubes of $4 \times 4 \times 4$ chips. Optical
-circuit switches, which connect whole fibres and route no packets, join the
+circuit switches, which connect whole fibers and route no packets, join the
 cubes into a pod :cite:`Jouppi.Kurian.Li.ea.2023`. The generation in the
 table reaches 9,216 chips. A torus makes a very large domain out of short
-links, but most pairs of chips are not neighbours, and a message between
+links, but most pairs of chips are not neighbors, and a message between
 distant chips passes through the chips in between.
 
 What, then, is the rate of a chip in a torus? A group of chips that lies
-along one axis reaches its neighbours over the two links of that axis, and
+along one axis reaches its neighbors over the two links of that axis, and
 this is the 200 GB/s of the table. A group that spans two or three axes uses
 their links at once. The number in the table is thus a convention, and a
-cautious one. We will meet its consequences.
+cautious one. We shall meet its consequences.
 
 The box closes the table with about 2.4 GB/s, which is the rate of a
-software path and not of a wire. It is the *bus bandwidth* of NCCL's
+software path and not of a wire. It is the bus bandwidth of NCCL's
 all-reduce on all four cards, the rate per card at which the collective
 moves its bytes, measured in :numref:`sec_lm_server_paths`, where every byte
 between two cards is staged through host memory. It lies two orders of
@@ -166,10 +166,11 @@ faster into its domain than out of it.
 
 A fast port is of little use if every message has to pass through the
 operating system. The technique that avoids this is *remote direct memory
-access* (RDMA): the card of the sender places the bytes directly into the
-memory of the receiving process, and the kernel of neither machine handles
-them. RDMA is defined by what it removes, and what it removes can be
-measured on a single machine, as we will see shortly.
+access* (RDMA), which :numref:`subsec_lm_hw_p2p` met as a permission for a
+network card to read the memory of a GPU. The card of the sender places the
+bytes directly into the memory of the receiving process, and the kernel of
+neither machine handles them. RDMA is defined by what it removes, and what it removes can be
+measured on a single machine, as we shall see shortly.
 
 Two kinds of network offer RDMA. InfiniBand was built for supercomputers. A
 sender on an InfiniBand link transmits only when the receiver has announced
@@ -186,8 +187,8 @@ What does one message between two nodes cost? Follow $S$ bytes from a GPU in
 one node to a GPU in another. They pass through software and a NIC at each
 end, through every switch on the path and along the cables, and the bytes
 themselves need $S / \beta$ to pass a port of bandwidth $\beta$. The cable
-is the term to forget: light in a fibre needs 5 ns per metre, so thirty
-metres of cable cost 150 ns. The term $S / \beta$ is the one to remember for
+is the term to forget: light in a fiber needs 5 ns per meter, so thirty
+meters of cable cost 150 ns. The term $S / \beta$ is the one to remember for
 large messages. A mebibyte at 25 GB/s takes 42 µs, and a gradient is many
 thousands of mebibytes. Software, NICs and switches add up to a fixed cost
 that decides small messages. This is the line $\alpha + S / \beta$
@@ -251,7 +252,7 @@ are in good part about this: how to route few large flows over many paths,
 and what to do when queues build up all the same. For our purposes their
 subject shows up as a $\beta$ between leaves that falls below the rate of
 the port, and varies from run to run, whenever a job shares uplinks with its
-neighbours.
+neighbors.
 
 Training clusters add one idea to the construction, and it comes from the
 node having eight NICs. The eight are not plugged into the same leaf. Nodes
@@ -508,7 +509,9 @@ while the link moved one byte.
 
 Before we put in numbers, a word on $P_\textrm{eff}$. It is the rate that
 the chip achieves over a training step and not the peak of its datasheet,
-because a chip that computes more slowly leaves its links more time. For a
+because a chip that computes more slowly leaves its links more time.
+(:numref:`subsec_lm_hw_calibrate` used the same letter for the best single
+product of a measured card. The average over a step is lower.) For a
 cluster that we have not run we do not know it. We assume 0.4 of the dense
 bf16 peak throughout. Such a fraction is a model FLOPs utilization (MFU),
 and 0.4 is about what the report on Llama 3 gives for its largest
@@ -541,7 +544,7 @@ per message. In decoding it is the other way round. A step sends the
 activations of a few tokens, some kilobytes. The term $S / \beta$ vanishes,
 and the software floor is all that is left. That no batch size makes tensor
 parallelism cheaper is thus a statement about bytes: once the latency
-counts, a small batch makes it dearer.
+counts, a small batch makes it more expensive.
 
 ### The Other Three Axes
 
@@ -549,7 +552,7 @@ The other three ratios follow in the same way, and a sentence or two each
 will do here; an exercise asks for the details.
 
 Expert parallelism of degree $e$ sends each token to its experts and
-collects the results, forward and backward. These are four *all-to-all*
+collects the results, forward and backward. These are four all-to-all
 exchanges per layer, in which every chip sends a different piece to every
 other (:numref:`tab_collectives`). A token travels as $d\, b_\textrm{el}$
 bytes to each of its $K$ experts, and a fraction $1 - 1/e$ of the experts
@@ -700,7 +703,7 @@ pipeline. The $k$ replicas of data parallelism are counted differently. Each
 of the $e$ groups that share the experts works on its own part of the batch.
 It is a replica of everything but the experts, and it is counted among the
 $k$. A job therefore holds $t\,p\,k$ chips, and the `ep8 pp4 dp256` that we
-will meet below describes 1,024 of them, not 8,192.
+shall meet below describes 1,024 of them, not 8,192.
 
 An axis runs on the scale-up link if all the chips that it spans fit in one
 domain, and on the scale-out network otherwise. It *fits* if its ratio,
@@ -909,7 +912,7 @@ two tests, and the ratios are only one of them.
 
 In the plot the same verdicts appear as geometry. Every axis of every layout
 is a point. Its horizontal position is the ridge of the link that it lands
-on, and its height is the ratio after overlap. The colour names the axis and
+on, and its height is the ratio after overlap. The color names the axis and
 the marker the system. A filled marker lies on the scale-up link, an open
 one on the scale-out network. The points of tensor and expert parallelism
 lie within a factor of three below the dashed line, as they must wherever
@@ -966,11 +969,11 @@ and, as the NVL72 showed, with a tenth in a datasheet. The ratios are
 counts, and we stand by them. How far to push an axis whose count lies near
 the line is a question for a measurement.
 
-### Training across Datacenters
+### Training across Data Centers
 
 One link is slower still than a NIC: the line between two buildings, or two
 cities. Data parallelism survived the NIC because it speaks once per step.
-Training across datacenters, sometimes called *scale-across*, survives a
+Training across data centers, sometimes called *scale-across*, survives a
 long-distance line by speaking less often than that. In DiLoCo each site
 trains on its own for $H$ steps. Then the sites exchange how far their
 parameters have moved, a pseudo-gradient, which an outer optimizer averages
@@ -1027,7 +1030,7 @@ d2l.show_fits(d2l.fit_perftest(d2l.hw_campaign_log('cluster-nccl')))
 What do we expect of the run? Two things, and each of them can be refuted.
 The bandwidth of a rail lies within 20% of the rate of its port, so at least
 20 GB/s on a port of 200 Gb/s. A bandwidth well below that would send us
-first to the configuration of the NICs and to the neighbours on the
+first to the configuration of the NICs and to the neighbors on the
 switches, and we would repeat the run at another time of day before we
 believed it. The latency of a small write, which `ib_write_lat` reports for
 one direction, lies an order of magnitude below the 20 µs that one direction
@@ -1166,8 +1169,8 @@ behind the same link is granted a smaller one.
     1. Streaming DiLoCo sends its pseudo-gradients in 4 bits per parameter.
        What does this change in the previous part? Which term of our count
        changes when the exchange overlaps with the inner steps that follow?
-    1. The two sites are 3,000 km of fibre apart. What does the cable add
-       to one exchange, at the 5 ns per metre of this section? For which of
+    1. The two sites are 3,000 km of fiber apart. What does the cable add
+       to one exchange, at the 5 ns per meter of this section? For which of
        the four axes would the cable no longer be the term to forget?
    :exlabel:`ex_lm_hw_net-wan`
 
@@ -1276,7 +1279,7 @@ the two links of one axis.
 ::: {.d2l-note}
 From the A100 to the B200 node the rate tripled and the domain stayed at
 eight chips. Racks extend it to 72 and 144 chips, a TPU pod to thousands,
-over links that only neighbours share.
+over links that only neighbors share.
 :::
 :::
 
@@ -1306,7 +1309,7 @@ $\alpha + S / \beta$ of a link, with $\alpha$ taken apart:
 |---|---|---|
 | software and NIC at both ends | fixed | small messages |
 | switches on the path | fixed per hop | small messages |
-| cable | 5 ns per metre: 150 ns for 30 m | nothing |
+| cable | 5 ns per meter: 150 ns for 30 m | nothing |
 | the bytes, $S / \beta$ | 42 µs per MiB at 25 GB/s | gradients |
 :::
 
@@ -1557,7 +1560,7 @@ seconds and computes for one does not finish its step in less than two.
 :::
 :::
 
-::: {.slide title="Training across Datacenters"}
+::: {.slide title="Training across Data Centers"}
 [Scale-across]{.kicker}
 
 - **DiLoCo:** each site takes $H$ steps alone, then the sites exchange how
@@ -1585,7 +1588,7 @@ rows: RDMA writes of 2 bytes to 8 MiB on each rail in turn. Until then the
 
 | quantity | prediction | what would contradict it |
 |---|---|---|
-| bandwidth of one rail | within 20% of the port: at least 20 GB/s | far less, after NIC configuration and neighbours are ruled out |
+| bandwidth of one rail | within 20% of the port: at least 20 GB/s | far less, after NIC configuration and neighbors are ruled out |
 | latency of a small RDMA write, one way | an order of magnitude below the kernel's 20 µs, near 2.5 µs | tens of microseconds: the kernel is still in the path |
 
 ::: {.d2l-note}

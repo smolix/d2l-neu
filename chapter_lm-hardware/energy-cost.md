@@ -542,7 +542,7 @@ one matters most, and it has nothing to do with the choice of chip. The same
 card, the same model and the same settings differ by more than an order of
 magnitude in joules per token, depending only on how many users share a
 step. For a sense of scale, a million tokens at batch one take 0.67 MJ,
-enough to bring two litres of water from 20 °C to the boil. In a batch of 64
+enough to bring two liters of water from 20 °C to the boil. In a batch of 64
 the same million tokens warm the water by four degrees.
 
 The slopes are close to those of the formula. Averaged over the measured
@@ -792,7 +792,9 @@ step configuration as much as to a model and a chip.
 The second row cannot be had at any price, because the training state of
 Qwen3-8B does not fit a card with 24 GB. Its MFU of 0.71 comes from the
 truncated models of :numref:`sec_lm_workload_hardware`, extended to the full
-depth, and it is an upper bound, since a single card spends nothing on
+depth for a step of two sequences. (For a step of one sequence that section
+estimated about two thirds. The larger step takes a little less time per
+token.) The 0.71 is an upper bound, since a single card spends nothing on
 communication. The row shows what the arithmetic of a consumer card would
 cost if memory were no object: about a quarter of what the row of the H100
 shows. The row is no offer, since the run cannot happen. It tells us what
@@ -842,7 +844,9 @@ print(f'prefill of {n:,}-token prompts: ${C_prefill:.3f} per M tokens, '
 
 From batch 1 to batch 16 the price of a generated token falls to about a
 twelfth, while each user's stream slows from 52 to 38 tokens per second, by
-about a quarter. This is the energy result again, now in dollars, and the
+about a quarter. (These are measured points. The fitted line of
+:numref:`subsec_lm_hw_frontier`, which lies a few percent off them at either
+end, put the slowdown at a fifth.) This is the energy result again, now in dollars, and the
 advice is the same: fill the batch as far as the promised latency allows. On
 this card memory ends the descent before latency does, since 17 such
 sequences fill its 24 GB (:numref:`sec_lm_workload_hardware`). The sixteen
@@ -1353,7 +1357,7 @@ $$E_\textrm{tok} = \frac{\bar P}{\beta}\left(\frac{W}{b} + L k_\textrm{KV}\right
 
 ::: {.d2l-note}
 From batch 1 to 64 the rate rises 27-fold and the power 1.4-fold. A million
-tokens at batch one take 0.67 MJ, which boils two litres of water; at batch
+tokens at batch one take 0.67 MJ, which boils two liters of water; at batch
 64 they warm it by four degrees. Same card, same model, same settings.
 :::
 :::

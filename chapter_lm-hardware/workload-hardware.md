@@ -452,9 +452,9 @@ and only a few of its 36 layers.
 Prefill holds little beyond the weights and reads them once, and what it
 needs is $P$. The crossover prompt length is the 47,000 tokens that we
 computed by hand, so for a prompt of a few thousand tokens attention adds a
-few percent and the time is nearly proportional to the prompt: at least 180
-ms for 2,048 tokens on the RTX 4090 and 95 ms on the A100, in the ratio of
-their bf16 peaks, 165 and 312 TFLOP/s.
+few percent and the time is nearly proportional to the prompt. A prompt of
+2,048 tokens takes at least 180 ms on the RTX 4090 and 95 ms on the A100, in
+the ratio of their bf16 peaks, 165 and 312 TFLOP/s.
 
 Decode at batch one does almost no arithmetic. It holds the weights and 144
 KiB for every token of context, and it reads all of that at every step, so
@@ -1041,9 +1041,9 @@ head, and it is as large as five layers. Extended to 36 layers the line
 gives 0.94 s per step for the full Qwen3-8B. This is an extrapolation from
 three measured depths to a step that no card with 24 GB can run, and M3
 predicts 0.95 s for it. The step would process about 2,200 tokens per
-second. At nearly 50 GFLOP per token this is an MFU of a little under two
-thirds, in the two conventions named above. With two sequences both times
-double, to about 1.8 s.
+second. At nearly 50 GFLOP per token this is an MFU of about two thirds, in
+the two conventions named above. With two sequences the step takes about 1.8
+s, a little less than twice as long.
 
 ## The Throughput-Interactivity Frontier
 :label:`subsec_lm_hw_frontier`
@@ -1354,8 +1354,8 @@ it.
 
 1. **The full-depth training step.** The truncated series gave 22.9 ms per
    layer plus 118 ms for one sequence of 2,048 tokens.
-    1. The text estimated the MFU of the extrapolated 36-layer step as a
-       little under two thirds. Compute it with
+    1. The text estimated the MFU of the extrapolated 36-layer step as
+       about two thirds. Compute it with
        `d2l.TrainStepModel(cfg_8b, chip).mfu`. Recompute it against
        $P_\textrm{eff}$, and with causal attention counted in full
        (`d2l.mfu` takes the convention as an argument). Which of the three

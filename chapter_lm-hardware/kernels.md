@@ -540,7 +540,7 @@ The last two are not part of a kernel's code. They are passed when the
 kernel is launched, and one kernel can be compiled for any combination of
 them. Triton can also choose for us: the decorator `triton.autotune` takes a
 list of configurations, times each of them at the first call and keeps the
-fastest. We will search by hand instead, because the configurations that
+fastest. We shall search by hand instead, because the configurations that
 lose are the instructive ones.
 
 ### An RMSNorm Kernel
@@ -1030,8 +1030,8 @@ kernel. We make no prediction for the dip of the head product at 4,096 rows.
 It belongs to one library's choice for one shape on one chip.
 
 The measurements of this section, repeated on one A100 PCIe 40 GB, settle
-all three. Until that run exists, no number of this section stands in for an
-A100's.
+all three. Until then the numbers of this section are those of an RTX 4090
+and of no other chip.
 <!-- campaign: lm-hw-a100-microbench-v1 -->
 
 ```{.python .input #kernels-a100-twin}

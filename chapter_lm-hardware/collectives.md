@@ -100,9 +100,10 @@ the bytes that the busiest rank sends, because they all pass through one
 link of rate $\beta$. The rest of this subsection is this count, done four
 times.
 
-The ring we counted in :numref:`subsec_mg-ring`. It runs a reduce-scatter
-and an all-gather of $G - 1$ steps each, and in every step each rank passes
-$S/G$ bytes to its neighbor. Hence
+The ring we counted in :numref:`subsec_mg-ring`, and with a latency in
+:numref:`subsec_lm_hw_box_collectives`. It runs a reduce-scatter and an
+all-gather of $G - 1$ steps each, and in every step each rank passes $S/G$
+bytes to its neighbor. Hence
 
 $$
 T_\textrm{ring} = 2(G-1)\Bigl(\alpha + \frac{S}{G\beta}\Bigr)
@@ -271,7 +272,7 @@ node's sum for slice $i$ of the message, which is $S/g$ bytes. Second, the
 GPUs with the number $i$ in all nodes all-reduce their slices with one
 another. On a server built for training every GPU has a NIC of its own, and
 NIC $i$ of every node is attached to the same switches, which together are
-called rail $i$ (:numref:`subsec_lm_hw_scaleout`). The $g$ all-reduces of
+called rail $i$ (:numref:`subsec_lm_hw_fat_tree`). The $g$ all-reduces of
 the second stage therefore run side by side, each on its own rail. Third, an
 all-gather inside each node distributes the finished slices. If the middle
 stage is a ring over the $n$ nodes, the three stages take
@@ -412,7 +413,7 @@ The rest leaves through its NIC. But GPU $i$ of one node and GPU $j$ of
 another are attached to different rails, so a message between them has to
 change rails somewhere. It can do so in the upper level of the network,
 where the rails meet. Since version 2.12 NCCL prefers the route that
-:numref:`subsec_lm_hw_scaleout` described for rail-only networks, and calls
+:numref:`subsec_lm_hw_fat_tree` described for rail-only networks, and calls
 it PXN: the sender first hands the bytes over NVLink to GPU $j$ of its own
 node, whose NIC is on the right rail, and the message then stays on one
 rail. The detour through a neighbor is the shorter way. On either route a
@@ -602,8 +603,8 @@ than it sounds. Two GPUs communicate through a buffer that one of them
 writes and the other reads, and nothing interrupts the reader when the
 writer is done. The reader's threads have to keep looking. If they read too
 early, they add stale bytes to the sum, and no error message will say so. A
-*protocol* is the convention that tells the reader when the buffer is safe
-to read. NCCL has three :cite:`Hu.Shen.Bonato.ea.2025`.
+protocol is the convention that tells the reader when the buffer is safe to
+read. NCCL has three :cite:`Hu.Shen.Bonato.ea.2025`.
 
 *Simple* sends the data and the signal separately. The sender writes a large
 block and afterwards advances a counter, which the receiver watches. In
@@ -1072,12 +1073,11 @@ looks like a slow network. Read the transport lines of the log before you
 believe a slow result.
 
 Until that run exists, the crossover of ring and tree and the effect of
-rails remain counts, and no number of the box stands in for a number of the
-cluster. With the collective across nodes we have reached the last operation
-that this chapter had to time, and like every operation before it we
-measured it in seconds. Electricity and hardware are paid for in other
-units. :numref:`sec_lm_energy_cost` converts the seconds into joules and
-into money.
+rails remain counts. With the collective across nodes we have reached the
+last operation that this chapter had to time, and like every operation
+before it we measured it in seconds. Electricity and hardware are paid for
+in other units. :numref:`sec_lm_energy_cost` converts the seconds into
+joules and into money.
 
 ## Summary
 

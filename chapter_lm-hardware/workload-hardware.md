@@ -5,22 +5,24 @@ A language model meets a GPU in three ways. It is trained on it, it reads a
 prompt on it, and it writes on it, one token at a time. We know something
 about each. Training is large matrix products, and so is reading a prompt,
 which :numref:`subsec_hw-two-workloads` called *prefill*: both run on the
-compute roof. Writing, or *decode*, for one user is limited by memory
-bandwidth, because every token reads every weight. Batching helps:
-:numref:`sec_perf_model` measured that one weight matrix applied to a batch
-of tokens crosses the ridge point of an RTX 4090 near a batch of 164. And
-:numref:`sec_lm_kernels` has just shown how much care a kernel needs to
-reach the compute roof, and that all of the care is in vain for a product
-with a single row.
+compute roof, at the peak arithmetic rate of the chip. Writing, or *decode*,
+for one user is limited by memory bandwidth, because every token reads every
+weight. Batching helps. A chip has a *ridge point*, the number of FLOPs that
+it can perform in the time it reads one byte, which is 164 for an RTX 4090.
+:numref:`sec_perf_model` applied one weight matrix to a batch of tokens and
+found that the product turns compute-bound between a batch of 128 and one
+of 256, as the ridge point predicts. And :numref:`sec_lm_kernels` has just
+shown how much care a kernel needs to reach the compute roof, and that all
+of the care is in vain for a product with a single row.
 
 A decoder multiplies one row per user. Is it enough, then, to collect 164
 users and let the card run at its roof? Let us try the plan on Qwen3-8B and
-one RTX 4090, a card of *the box*, as this chapter calls the machine this
-book is built on: four such cards in one PCIe server
-(:numref:`fig_pcie_topology`). The plan fails twice. With one user the
-arithmetic units have nothing to do for more than 99% of a step. With many
-users the card runs out of memory long before the batch reaches the ridge,
-because every user brings a cache that nobody else can share.
+one RTX 4090 of the box, the server with four such cards on which this
+chapter measures (:numref:`fig_pcie_topology`). The problem is real: with
+one user the arithmetic units have nothing to do for more than 99% of a
+step. The cure fails all the same. With many users the card runs out of
+memory long before the batch reaches the ridge, because every user brings a
+cache that nobody else can share.
 
 The idea of this section is that training, prefill and decode sit on
 different sides of the ridge and fill memory in different ways, so each is
@@ -78,30 +80,31 @@ decode step for one user with 2,048 tokens of context takes at least 15.3
 ms, which is 65 tokens per second, and the matrix units are busy for 0.6% of
 it. With 8,192 tokens of context the largest batch that fits is four. The
 chip is nearly idle at batch one and full long before batch 164. Which
-datasheet number binds each workload, then, and what does the answer say
-about the cost of a token?
+number of the datasheet binds each workload, then?
 
 ## Requirements of the Three Workloads
 :label:`subsec_lm_hw_cards`
 
-For each workload we want a card of requirements: how many FLOPs a step
-needs, how many bytes it moves, and how many bytes it must hold. Everything
-on the three cards is counted from a model's configuration. Parameters
-follow from the shapes of the matrices, and bytes follow from the
-parameters. This subsection does the counting and fills in the cards for
-prefill and training. Decode has the next subsection to itself.
+Of each workload we ask three things: how many FLOPs a step needs, how many
+bytes it moves, and how many bytes the chip must hold. Whichever of the
+three meets a limit of the chip first is the number that binds the workload.
+All three are counted from a model's configuration. Parameters follow from
+the shapes of the matrices, and bytes follow from the parameters. This
+subsection does the counting and answers the three questions for prefill and
+training. Decode has the next subsection to itself.
 
-<!-- Figure slot: fig_lm_hw_three_workloads: the three requirement cards (FLOPs per step, bytes moved, bytes held) placed against the ridge -->
+<!-- Figure slot: fig_lm_hw_three_workloads: the requirements of the three workloads (FLOPs per step, bytes moved, bytes held) placed against the ridge -->
 
 ### Parameters and Bytes
 
 We collect the counts in the class `ServingModel` and add methods to it as
 we need them. An instance holds a configuration and one row of the chip
 table. From the row it takes the peak rate $P$ in FLOP/s, the memory
-bandwidth $\beta$ in bytes per second and the capacity $C$, of which it uses
-the fraction $\mu = 0.9$, as :numref:`subsec_lm_hw_sweep_floor` did. The
-argument `calib` will later replace the datasheet's rates by measured ones.
-The remaining arguments are needed only at the very end.
+bandwidth $\beta$ in bytes per second and the capacity $C$. Of the capacity
+it uses the fraction $\mu = 0.9$, as :numref:`subsec_lm_hw_sweep_floor` did,
+which leaves headroom for activations and for the allocator. The argument
+`calib` will later replace the datasheet's rates by measured ones. The
+remaining arguments are needed only at the very end.
 
 ```{.python .input #workload-hardware-serving-model}
 %%tab pytorch
@@ -131,8 +134,9 @@ fewer heads than the queries, 8 against 32 in Qwen3-8B. A mixture of experts
 (:numref:`sec_moe`) replaces the MLP by $E$ smaller ones and a router that
 sends each token to $K$ of them. `n_params` therefore returns two counts:
 every parameter that the model holds, and the parameters that one token
-uses. For a dense model the two agree. Two branches of the code serve an
-architecture that appears only in the last comparison of this section.
+uses. For a dense model the two agree. The branches for latent attention and
+for shared experts serve an architecture that appears only in the last
+comparison of this section.
 
 ```{.python .input #workload-hardware-n-params}
 %%tab pytorch
@@ -166,19 +170,28 @@ def n_params(self):
             base + n_moe * ((K + S) * 3 * d * f + d * E))
 ```
 
-Next the bytes. Three quantities matter, and they are easily confused. The
-weights that the card must hold are all of them, `weight_bytes`. The weights
-that a token is multiplied with are fewer: the input embedding is a table
-lookup, so `n_matmul` subtracts it. We write $N_\textrm{act}$ for this
-count. `n_body` also leaves out the output head, which a prefill needs for
-its last position only. The third quantity is the key–value cache, a key and
-a value for every layer, key–value head and token
-(:numref:`subsec_kv-cache-memory`):
+Next the bytes. Three numbers of a model matter here, and they are easily
+confused: the bytes that the card must hold, the parameters that a token is
+multiplied with, and the bytes that a step reads.
+
+The card must hold every weight, `weight_bytes`. Qwen3-8B has 8.2 billion
+parameters, which are 16.4 GB in bf16. A token is multiplied with fewer. The
+input embedding is a table lookup, so `n_matmul` subtracts its 0.6 billion
+parameters, and we write $N_\textrm{act}$ for the 7.6 billion that remain.
+`n_body` also leaves out the output head, which a prefill needs for its last
+position only. We write $N_\textrm{body}$ for this count, 6.95 billion for
+Qwen3-8B. The bytes read have the cell after this one to themselves.
+
+A fourth kind of byte belongs to the context and not to the model. The
+key–value cache holds a key and a value for every layer, key–value head and
+token (:numref:`subsec_kv-cache-memory`):
 $k_\textrm{KV} = 2\, n_\textrm{layers} H_\textrm{kv}\, d_h\, b_\textrm{el}$
 bytes per token for $H_\textrm{kv}$ heads of width $d_h$ at $b_\textrm{el}$
 bytes per number. (That section wrote $L$ for the number of layers. In this
-chapter $L$ is the context length in tokens.) For Qwen3-8B in bf16 this is
-the 144 KiB per token of :numref:`subsec_lm_hw_sweep_floor`.
+chapter $L$ is the context length in tokens.) Qwen3-8B has 36 layers and 8
+key–value heads of width 128, so in bf16 one token occupies
+$2 \cdot 36 \cdot 8 \cdot 128 \cdot 2 = 147{,}456$ bytes. This is the 144
+KiB per token of :numref:`subsec_lm_hw_sweep_floor`.
 
 ```{.python .input #workload-hardware-bytes}
 %%tab pytorch
@@ -210,10 +223,10 @@ def n_body(self):
     return self.n_matmul() - self.cfg.vocab_size * self.cfg.hidden_size
 ```
 
-The last count is the weight bytes that one decode step reads: every weight
-except the embedding table for a dense model, and fewer for a mixture of
-experts, by an amount that depends on the batch. We return to the `coverage`
-argument when we need it.
+The third number is the weight bytes that one decode step reads: every
+weight except the embedding table for a dense model, which is 15.1 GB for
+Qwen3-8B, and fewer for a mixture of experts, by an amount that depends on
+the batch. We return to the `coverage` argument when we need it.
 
 ```{.python .input #workload-hardware-three-workloads-three-requirement-cards-1}
 %%tab pytorch
@@ -264,13 +277,13 @@ n_\times \;=\; \frac{N_\textrm{body}}{n_\textrm{layers} H d_h}.
 $$
 
 A wide model has many matrix parameters for each attention dimension, so its
-crossover comes late. We will see in a moment that for Qwen3-8B it lies
-beyond 47,000 tokens. Far below the crossover the time of a prefill grows
-nearly in proportion to the prompt, and what a chip needs for it is FLOP/s.
-Bandwidth hardly enters. This is the reasoning behind accelerators that pair their
-arithmetic with GDDR memory in place of HBM for the compute-bound part of
-inference. Rubin CPX, the announced part that we could not place in the
-plane of :numref:`subsec_lm_hw_plane`, is one of them.
+crossover comes late. Qwen3-8B has 36 layers and 32 query heads of width
+128, and $6.95 \cdot 10^9 / (36 \cdot 32 \cdot 128)$ is about 47,000 tokens.
+Far below the crossover the time of a prefill grows nearly in proportion to
+the prompt, and what a chip needs for it is FLOP/s. Bandwidth hardly enters.
+This is the reasoning behind accelerators that pair their arithmetic with
+GDDR memory in place of HBM for the compute-bound part of inference.
+NVIDIA's announced Rubin CPX is such a part.
 
 `prefill_time` takes the larger of the time of the FLOPs and the time to
 read the weights once and write the cache. The second wins only for prompts
@@ -313,31 +326,38 @@ an untied input embedding is a lookup, and the chunked loss computes the
 forward pass of the head twice.
 
 The state is counted per parameter. Weights, gradients and both moments of
-AdamW in bf16 take 8 bytes. The mixed-precision recipe of
-:numref:`subsec_mp-anatomy` adds master weights in fp32 and keeps both
-moments in fp32, which makes 16 bytes in our count. The two are different
-algorithms. A bf16 weight cannot absorb an update much smaller than a
-hundredth of its own size, and the master copy exists to keep such updates
-(:numref:`sec_numerics`). On top of the state come the activations that the
-forward pass keeps for the backward pass.
+AdamW in bf16 take 8 bytes. The mixed recipe keeps the weights and gradients
+in bf16 and adds master weights and both moments in fp32, which makes
+$2 + 2 + 4 + 4 + 4 = 16$ bytes per parameter
+:cite:`Rajbhandari.Rasley.Ruwase.ea.2020`. (:numref:`subsec_mp-anatomy`
+counted 18, because its recipe keeps the gradients in fp32 as well.) The two
+are different algorithms. A bf16 weight cannot absorb an update much smaller
+than a hundredth of its own size, and the master copy exists to keep such
+updates (:numref:`sec_numerics`). On top of the state come the activations
+that the forward pass keeps for the backward pass.
 
 The memory traffic is the part that a count of FLOPs misses. After the
-backward pass the optimizer reads every weight, gradient and moment and
-writes three of the four back: 14 bytes per parameter in pure bf16 and 28 in
-the mixed recipe. The update is elementwise, so it runs at the bandwidth
-$\beta$ and gains nothing from the tensor cores. A second stream of bytes is
-easy to overlook. The loss works on logits in fp32, of which Qwen3 has
-$V = 151{,}936$ per token, and the softmax, its gradient and the
-recomputation in the backward pass read or write each logit about ten times.
-That is about 40 bytes per logit, 6 MB per token and 12 GB for a step of
-2,048 tokens, three quarters of what the weights of the whole model occupy.
-Without this term we could not describe training and prefill with one
-efficiency for the arithmetic.
+backward pass the optimizer of the pure recipe reads every weight, gradient
+and moment and writes three of the four back, 14 bytes per parameter. The
+mixed recipe moves 28. The update is elementwise, so it runs at the
+bandwidth $\beta$ and gains nothing from the tensor cores. Our benchmark
+below times the pure recipe, the cheaper of the two.
+
+A second stream of bytes is easy to overlook. The loss works on logits in
+fp32, of which Qwen3 has $V = 151{,}936$ per token. The head computes them,
+the backward pass computes them a second time, and the softmax and its
+gradient pass over them again. By our count each logit is read or written
+about ten times. That is some 40 bytes per logit, 6 MB per token and 12 GB
+for a step of 2,048 tokens, three quarters of what the weights of the whole
+model occupy. This is a count and not a measurement. When we timed the loss
+by itself during the build, it moved more bytes than the count says, and the
+fits below change little when the constant is raised. The model keeps the
+count.
 
 The number that is not on the chip is the network. Once the state is spread
-over several chips, every step also exchanges gradients, $2N$ bytes per
-replica in bf16, over the links that the second half of this chapter
-examines.
+over several chips, every step also exchanges the gradients, $2N$ bytes in
+bf16, which an all-reduce moves about twice for every replica, over the
+links that the second half of this chapter examines.
 
 `TrainStepModel` adds up the times of a step on one chip: the FLOPs at $P$,
 the traffic of the optimizer and of the loss at $\beta$, and the launches,
@@ -395,11 +415,11 @@ def mfu(self, tokens_per_s, s):
                    T=s, causal_half=True)
 ```
 
-### Three Requirement Cards
+### Qwen3-8B on Two Chips
 
-We can now fill in the cards for Qwen3-8B on the two chips. The A100 column,
-like every number for the A100 in this section, is computed from a quoted
-datasheet. Nothing in it was measured.
+We can now answer the three questions for Qwen3-8B on the two chips. The
+A100 column, like every number for the A100 in this section, is computed
+from a quoted datasheet. Nothing in it was measured.
 
 ```{.python .input #workload-hardware-cards}
 %%tab pytorch
@@ -429,15 +449,18 @@ is the first number to check, and no amount of FLOP/s makes up for it. This
 is also why our training measurements below keep the full width of the model
 and only a few of its 36 layers.
 
-Prefill is a matter of $P$. The crossover prompt length is 47,000 tokens, so
-for a prompt of a few thousand tokens attention adds a few percent and the
-time is nearly proportional to the prompt: at least 180 ms for 2,048 tokens
-on the RTX 4090 and 95 ms on the A100, in the ratio of their bf16 peaks, 165
-and 312 TFLOP/s.
+Prefill holds little beyond the weights and reads them once, and what it
+needs is $P$. The crossover prompt length is the 47,000 tokens that we
+computed by hand, so for a prompt of a few thousand tokens attention adds a
+few percent and the time is nearly proportional to the prompt: at least 180
+ms for 2,048 tokens on the RTX 4090 and 95 ms on the A100, in the ratio of
+their bf16 peaks, 165 and 312 TFLOP/s.
 
-Decode at batch one is a matter of $\beta$: at least 15.3 ms against 9.9 ms,
-in the ratio of the two bandwidths. One chip has three datasheet numbers,
-and each workload reads a different one.
+Decode at batch one does almost no arithmetic. It holds the weights and 144
+KiB for every token of context, and it reads all of that at every step, so
+its number is $\beta$: at least 15.3 ms against 9.9 ms, in the ratio of the
+two bandwidths. One chip has three datasheet numbers, and each workload
+reads a different one.
 
 ## The Decode Step
 :label:`subsec_lm_hw_decode_step`
@@ -447,11 +470,11 @@ us derive it from the simplest assumption that could be right: a step takes
 as long as the slower of its arithmetic and its memory traffic.
 
 A step serves $b$ sequences, each with $L$ tokens of context, and produces
-one new token for each of them. (:numref:`sec_perf_model` wrote $B$ for the
-batch. The outputs of this chapter print $b$.) The arithmetic is $b$ tokens
-times the matrix parameters, $2 N_\textrm{act}\, b$ FLOPs. The memory
-traffic is what :numref:`subsec_lm_hw_sweep_floor` counted: the weights
-once, $W$ bytes whatever the batch, and for each sequence its own cache of
+one new token for each of them. (We write $b$ for the batch, which
+:numref:`sec_perf_model` called $B$.) The arithmetic is $b$ tokens times the
+matrix parameters, $2 N_\textrm{act}\, b$ FLOPs. The memory traffic is what
+:numref:`subsec_lm_hw_sweep_floor` counted: the weights once, $W$ bytes
+whatever the batch, and for each sequence its own cache of
 $L k_\textrm{KV}$ bytes. And the bytes that are read must also fit, in the
 usable part $\mu C$ of memory:
 
@@ -463,32 +486,35 @@ $$
 :eqlabel:`eq_lm_hw_decode_step`
 
 The first argument of the maximum is the compute regime, the second is the
-bandwidth regime, and the constraint is the wall. At $b = 1$ the arithmetic
+bandwidth regime, and the constraint is the wall. One simplification hides
+in the notation. The formula writes $W$ twice, although a step of Qwen3-8B
+reads 15.1 GB and the card holds 16.4 GB. The difference is the embedding
+table of 1.2 GB, and the code keeps the two apart. At $b = 1$ the arithmetic
 is negligible and the formula reduces to the single-stream bound of
 :numref:`subsec_hw-two-workloads`, the bytes per token divided by $\beta$.
-This is the one model of a decode step in this part of the book, and later
-chapters refer to it by this equation.
+The formula is worth remembering, since later chapters build on it.
 :citet:`Yuan.Shang.Zhou.ea.2024` survey the same roofline view of inference
 across many models and chips.
 
-Two remarks before we use it. The formula leaves out the arithmetic of
-attention itself, and it may. For each byte of cache that a decode step
-reads, attention performs $2g / b_\textrm{el}$ FLOPs, where $g$ is the
-number of query heads that share one key–value head. For Qwen3-8B this is 4
-FLOPs per byte, against a ridge of 164. Attention's time is the time of its
-reads, which the second term already counts.
+The formula leaves out the arithmetic of attention itself, and it may. Let
+$g$ be the number of query heads that share one key–value head. Each cached
+number meets each of these $g$ heads in one multiplication and one addition,
+so attention performs $2g$ FLOPs for every cached number and
+$2g / b_\textrm{el}$ for every byte of cache that the step reads. For
+Qwen3-8B, with $g = 4$ and two bytes per number, this is 4 FLOPs per byte,
+against a ridge of 164. Attention's time is the time of its reads, which the
+second term already counts.
 
-The second remark concerns a phrase. "Decode is memory-bound" is true, and
-it means two different things. At a small batch the memory in question is
-the weights, and batching shares them, since one read serves every sequence.
-At a long context it is the caches, and batching shares nothing
-(:numref:`subsec_kv-cache-batching`). The first kind of memory-bound decode
-gets cheaper per token with every user who joins. The second does not.
+The formula also takes a common phrase apart. "Decode is memory-bound" is
+true, and it means two different things. At a small batch the memory in
+question is the weights, and batching shares them, since one read serves
+every sequence. At a long context it is the caches, and batching shares
+nothing (:numref:`subsec_kv-cache-batching`). The first kind of memory-bound
+decode gets cheaper per token with every user who joins. The second does
+not.
 
-In the code the bytes that a step reads and the bytes that the card holds
-differ by the embedding table, 1.2 GB for Qwen3-8B; the formulas write $W$
-for both. Two names in the next cell, `eta_kv` and `launch`, belong to the
-calibration further down. Until then they are one and zero.
+The names `eta_kv` and `launch` in the next cell belong to the calibration
+further down. Until then they are one and zero.
 
 ```{.python .input #workload-hardware-decode-step}
 %%tab pytorch
@@ -533,13 +559,13 @@ bytes of reading time and uses $L k_\textrm{KV}$ of them on its own cache.
 What is left over goes toward the weights, and $b^*$ is the number of
 sequences whose leftovers add up to $W$.
 
-Two consequences follow. Take no context at all, $L = 0$, and bf16 weights.
-The step reads two bytes for each of the $N_\textrm{act}$ parameters, so
-$W = 2 N_\textrm{act}$ and $b^* = R$. The batch at which decode turns
-compute-bound is the ridge point, counted in sequences. This is the
-crossover near 164 that :numref:`sec_perf_model` measured for one matrix,
-and it now holds for a whole model. With enough context, on the other hand,
-nothing is left over. Beyond the critical context
+Take no context at all, $L = 0$, and bf16 weights. The step reads two bytes
+for each of the $N_\textrm{act}$ parameters, so $W = 2 N_\textrm{act}$ and
+$b^* = R$. The batch at which decode turns compute-bound is the ridge point,
+counted in sequences. :numref:`sec_perf_model` found this turn for one
+matrix, between a batch of 128 and one of 256, and it now holds for a whole
+model. With enough context, on the other hand, nothing is left over. Beyond
+the critical context
 
 $$
 L_\textrm{crit} \;=\; \frac{2 N_\textrm{act}}{R\, k_\textrm{KV}}
@@ -605,9 +631,9 @@ tokens for Qwen3-8B on the RTX 4090 and 512 tokens by the datasheet of the
 A100. The row below counts the embedding table among the multiplied
 parameters, as one does when the parameter count comes from a model card;
 the answer moves by less than a tenth. For Qwen3-0.6B the critical context
-is 63 tokens. The small model has a fourteenth of the weights and almost the
-same cache per token, 112 KiB, so its budget is spent after one paragraph of
-text.
+is 63 tokens. The small model has a fourteenth of the weights and more than
+three quarters of the cache per token, 112 KiB, so its budget is spent after
+one paragraph of text.
 
 Now compare $b^*$ with the wall. At 512 tokens of context the RTX 4090 would
 turn compute-bound at a batch of 898, and it holds 69. At 2,048 tokens no
@@ -618,16 +644,23 @@ remembered, it is this one. At the context lengths that a conversation or a
 document produces, decode never reaches the compute roof. It is bound by
 bandwidth until it is stopped by capacity.
 
+The result has two conditions, and each is a way out. The formula assumes
+one new token for each sequence in a step. A step that verifies several
+drafted tokens at once does more arithmetic for the same bytes, which a
+later chapter exploits. And it assumes a cache of this size: a smaller cache
+per token moves both $L_\textrm{crit}$ and the wall.
+
 ### Mixtures of Experts
 :label:`subsec_lm_hw_moe_bytes`
 
-For a dense model the bytes held, the bytes read and the parameters
-multiplied are nearly one number. A mixture of experts pulls them apart, and
-that is its purpose. All experts must be held, so the total parameters set
-the capacity. A token is multiplied with $K$ experts only, so the active
-parameters set the FLOPs (:numref:`sec_moe`). The bytes of a step fall
-between the two, at a place that depends on the batch, because different
-tokens choose different experts.
+The three numbers that we kept apart in the first subsection were nearly
+one number for a dense model: 8.2 billion parameters held, 7.6 billion
+multiplied, and two bytes read for each of the latter. A mixture of experts
+pulls them apart, and that is its purpose. All experts must be held, so the
+total parameters set the capacity. A token is multiplied with $K$ experts
+only, so the active parameters set the FLOPs (:numref:`sec_moe`). The bytes
+of a step fall between the two, at a place that depends on the batch,
+because different tokens choose different experts.
 
 Let us start from a particularly simple router and check it against a real
 one afterwards. Suppose each of $b$ tokens picks its $K$ experts out of $E$
@@ -678,9 +711,9 @@ gap does not close at the largest batches that we drew.
 
 How many bytes is that? The next cell evaluates `read_bytes` and the step
 time for Qwen3-30B-A3B at 2,048 tokens of context, with the uniform formula
-and with the measured coverage of prose. The times are predictions from the
-datasheet rates of one RTX 4090, and we did not measure them. They ignore
-capacity, since 61 GB do not fit one such card.
+and with the measured coverage of prose. The times are not measurements.
+They apply the datasheet bandwidth of one RTX 4090 to the bytes read, as if
+the card had room for 61 GB, which it has not.
 
 ```{.python .input #workload-hardware-moe-bytes}
 %%tab pytorch
@@ -699,10 +732,12 @@ d2l.show_table(table.rename_axis('b'), headers={
 ```
 
 One stream reads 6.1 GB of the 61 GB. That is less than half of what the
-dense Qwen3-8B reads per token, in a model nearly four times its size. At a
-batch of 8 the step reads 21 GB where uniform routing would read 26, and at
-64 it reads 42 GB where the formula says 60, which is nearly everything. A
-mixture of experts thus needs three numbers where a dense model needs one:
+dense Qwen3-8B reads per token, in a model nearly four times its size, and
+the predicted step is 6.2 ms where the dense model needed 15.3. At a batch
+of 8 the step reads 21 GB where uniform routing would read 26, and at 64 it
+reads 42 GB where the formula says 60, which is nearly everything. There the
+real router saves about a quarter of the step, 55 against 72 ms. A mixture
+of experts thus needs three numbers where a dense model needs one:
 its total parameters for capacity, its active parameters for FLOPs, and its
 coverage at the batch in question for bytes. Exercise
 :exref:`ex_lm_hw_work-moe-limits` derives the limits that follow.
@@ -721,12 +756,12 @@ The first step replaces the datasheet's $P$ and $\beta$ by what this card
 delivers. `hw_calibrate` reads three numbers from the microbenchmarks of the
 previous two sections. $P_\textrm{eff}$ is the fastest bf16 product in the
 shape sweep of :numref:`subsec_lm_hw_gemm_shapes`. $\beta_\textrm{eff}$ is
-the rate of the largest copy on the bandwidth ladder of
+the rate of the largest copy among the bandwidth measurements of
 :numref:`subsec_lm_hw_measure`, with read and write both counted.
 $\alpha_k$ is the fixed cost of one kernel inside a CUDA graph: the
 intercept of the line $t(s) = \alpha + s / \beta$ of
-:numref:`subsec_hw-bytes`, fitted to the copy times against their sizes
-with the fitting function that :numref:`sec_lm_memory_tiers` introduces.
+:numref:`subsec_hw-bytes`, fitted by least squares to the copy times against
+their sizes.
 
 ```{.python .input #workload-hardware-hw-calibrate}
 %%tab pytorch
@@ -755,12 +790,12 @@ d2l.show_calib(calib, chip, live=d2l.hw_calibrate())
 
 The best product runs at 172 TFLOP/s, 4% above the datasheet. This is no
 error of measurement. A datasheet peak is a rate at one clock, and during
-the shape sweep the card chose clocks above the datasheet's 2.52 GHz. (The
+the shape sweep the card chose clocks above the datasheet's 2.52 GHz. The
 160 TFLOP/s of :numref:`sec_lm_accelerator_design` belong to another
-product, with 8,192 rows and columns.) A large copy moves
-about 920 GB/s, 91% of the datasheet, and a kernel in a CUDA graph costs 0.8
-µs before it has moved a byte. The line about the all-reduce belongs to a
-later section; the dictionary carries it for the chapters that follow.
+product, the one with 8,192 rows and columns. A large copy moves about 920
+GB/s, 91% of the datasheet, and a kernel in a CUDA graph costs 0.8 µs before
+it has moved a byte. (The line about the all-reduce is for the second half
+of the chapter.)
 
 ### Three Benchmarks
 
@@ -799,9 +834,8 @@ def hw_decode_bench(model, b, L, steps=64):  #@save
 The prefill benchmark runs one prompt of random tokens through the forward
 pass and keeps the logits of the last position only, with `hf_prefill` of
 :numref:`sec_lm_hf_models`. The interval ends when those logits exist. We
-call this quantity the *prefill latency of the model forward*. The time to
-first token of a service is longer, by tokenization and by the time that a
-request waits in a queue.
+call this quantity the *prefill time*. The time to first token of a service
+is longer, by tokenization and by the time that a request waits in a queue.
 
 ```{.python .input #workload-hardware-prefill-bench}
 %%tab pytorch
@@ -867,19 +901,23 @@ the card, by `max_batch`, is cut and listed.
 grid = d2l.hw_workload_grid('box')
 ```
 
-The run has 51 points. Six points of the Qwen3-8B grid do not exist because
-the card is full: this is the wall of the previous subsection, met by a
-benchmark.
+The run has 51 points. Six points of the Qwen3-8B grid and one of Qwen3-0.6B
+do not exist because the card is full: this is the wall of the previous
+subsection, met by a benchmark.
 
-Two of the lines concern launches. In PyTorch's default *eager* execution,
+The output then turns to launches. In PyTorch's default *eager* execution,
 Python launches every kernel. An eager decode step takes twice as long as
 the replayed graph for Qwen3-8B and seven times as long for Qwen3-0.6B. An
-eager step of a small model measures the CPU. The last line quantifies this
-for the steps that we do run eagerly, prefill and training. A copy of each
-model with the same layers and kernels but a width of 256, which the output
-calls a narrow twin, leaves the GPU almost nothing to do, so its time is the
-time that the CPU needs to launch the kernels. This *launch floor* is about
-35 ms for a prefill of Qwen3-8B and about 100 ms for a training step of
+eager step of a small model measures the CPU.
+
+Prefill and training we nevertheless run eagerly, as they are run in
+practice. Each of their kernels works on hundreds or thousands of rows, so
+for a large model the launches are a small share of the step. For a small model they are
+not, and the line about the launch floor says how much. A copy of each model
+with the same layers and kernels but a width of 256, which the output calls
+a narrow twin, leaves the GPU almost nothing to do, so its time is the time
+that the CPU needs to launch the kernels. This *launch floor* is about 35 ms
+for a prefill of Qwen3-8B and about 100 ms for a training step of
 Qwen3-0.6B. No prompt, however short, is prefilled faster than its floor.
 
 Do random weights behave like trained ones? The control times Qwen3-8B at
@@ -894,15 +932,17 @@ control = d2l.hw_weight_control('Qwen/Qwen3-8B', b=1, L=2048)
 
 All three arms take 19.3 ms and run the same 2,189 kernels. The released
 weights differ from the random ones by a few microseconds, less than the
-noise. The GPU does not know whether the weights mean anything, and this is
-what permits the chapter to work from configurations.
+noise. For a dense model the GPU does not know whether the weights mean
+anything, and this is what permits the chapter to work from configurations.
+A router is the exception, since its choices are what it has learned, which
+is why we recorded a trained one above.
 
 The control has also produced our first comparison with the datasheet: 19.3
 ms measured, where the opening cell computed a bound of 15.3. Four
 milliseconds, a fifth of the measured step, are unaccounted for. Which
 assumption of the model is responsible?
 
-### A Ladder of Models
+### Four Models of a Step
 :label:`subsec_lm_hw_model_ladder`
 
 We answer with four models, each of which adds one term to the one before,
@@ -915,13 +955,15 @@ and we score every model on points that it has not seen.
 - **M2** adds the launches, which are measured and not fitted. A decode step
   in a CUDA graph costs its number of kernels times $\alpha_k$, and an eager
   step takes at least its launch floor.
-- **M3** adds three fitted efficiencies: $\eta_\textrm{compute}$ scales
+- **M3** adds three fitted factors: $\eta_\textrm{compute}$ scales
   $P_\textrm{eff}$ for the kernels that a model really runs,
   $\eta_\textrm{kv}$ scales the rate at which the attention kernel reads the
   cache, and $\kappa$ scales $\alpha_k$.
 
 The three parameters of M3 are fitted on every third point of the grid, 17
-of the 51. All errors below are errors on the other 34.
+of the 51. All errors below are errors on the other 34. The method `launch`
+is the term that M2 adds to a step, and `fit_workload_models` then fits and
+scores the four models.
 
 ```{.python .input #workload-hardware-launch}
 %%tab pytorch
@@ -943,26 +985,44 @@ Each entry of the table is the median and the largest relative error on the
 held-out points. The datasheet roofline misses by a quarter to a third in
 the median and by up to 95%. Now look at the second row. Replacing the
 datasheet's rates by measured ones sounds like the most scientific of the
-three improvements, and it changes almost nothing. For prefill it even makes
-matters slightly worse, since the best product of the card is faster than
-its datasheet and a real prefill is slower.
+three improvements, and it helps one workload of the three. The median error
+of decode falls from 27 to 20%, because decode waits for memory and the card
+copies at 91% of its datasheet. Training does not change, and prefill gets
+slightly worse, since the best product of the card is faster than its
+datasheet and a real prefill is slower. The predictions of a datasheet are
+bounds and err on the fast side, so a measured rate helps only where it is
+lower than the datasheet's.
 
 The roofline counts FLOPs and bytes. It does not count kernels, and the
 third row shows what the omission costs. With the measured launches the
 largest error falls from between 60 and 95% to between 30 and 40%, and the
-median error of decode nearly halves. Our batch-one step is a good example.
-Its 2,189 kernels at 0.8 µs come to 1.8 ms, and reading 15.1 GB at the
-measured 920 GB/s takes 1.4 ms longer than at the datasheet rate. Three of
-the four missing milliseconds are found without fitting anything.
+median error of decode falls again, from 20 to 12%. Our batch-one step is a
+good example. Reading 15.1 GB at the measured 920 GB/s takes 1.4 ms longer
+than at the datasheet rate, which is the contribution of M1. The 2,189
+kernels of the step at 0.8 µs each come to 1.8 ms, the contribution of M2.
+Three of the four missing milliseconds are found without fitting anything.
 
-M3 brings the median error to about 3% for training and decode and 9% for
-prefill. It predicts all 18 held-out points of Qwen3-8B within 15%, and 10
-of 11 for Qwen3-0.6B. The datasheet model manages none of them. Five more
-points of the small model are set by the launch floor, where the prediction
-is itself a measurement; the cell counts them apart, and four of them are
-within 15%. The largest errors that remain, 30% on one training point and
-16% on one prefill, both belong to Qwen3-0.6B. The small model, whose steps
-consist largely of launches, is the harder of the two to predict.
+M3 brings the median error to 3% for training and decode and 9% for prefill.
+It predicts all 18 held-out points of Qwen3-8B within 15%, and 10 of 11 for
+Qwen3-0.6B. The datasheet model manages none of them. Five more held-out
+points are eager steps of Qwen3-0.6B for which the model's prediction is the
+launch floor itself, as we measured it on the narrow copy. These points test
+the floor and not the model, so the cell counts them separately: four of the
+five are within 15%.
+
+The two largest errors that remain both belong to Qwen3-0.6B, and at both
+the model predicts too short a time. The output does not name the points.
+The record of the run does. One is the prefill of 8,192 tokens, predicted
+16% too short. That prompt lies beyond the small model's own crossover
+length, where attention does more arithmetic than the matrix products. The
+other is a training step, one of the five that the model can only bound by
+the launch floor, and the floor is 30% below the measured step. The model
+has no term for traffic that is neither weights nor cache: the activations
+that every layer writes, the elementwise work between the products, and in
+training the activations that are kept and read back. A small model, with
+little arithmetic in each product, is where such an omission shows. We take
+it to be the cause of both misses, although we have not added the term to
+see.
 
 What did the three parameters absorb? The products of a real model, and the
 elementwise work around them, run at about 0.7 of the rate of the best
@@ -975,11 +1035,14 @@ it on another chip and not to carry its numbers there.
 The last lines of the output check the truncated training series. The time
 of a step is a straight line in the number of layers to within 0.4 ms: 22.9
 ms per layer plus 118 ms, for one sequence of 2,048 tokens. The intercept is
-the part of the step that does not depend on the depth, namely the
-embedding, the head and the loss, and it is as large as five layers.
-Extended to 36 layers the line gives 0.94 s per step for the full Qwen3-8B.
-This is a measurement, by extrapolation, of a step that no card with 24 GB
-can run, and M3 predicts 0.95 s for it. With two sequences both figures
+the part of the step that does not depend on the depth, mostly the head and
+the loss, together with the optimizer's pass over the embedding and the
+head, and it is as large as five layers. Extended to 36 layers the line
+gives 0.94 s per step for the full Qwen3-8B. This is an extrapolation from
+three measured depths to a step that no card with 24 GB can run, and M3
+predicts 0.95 s for it. The step would process about 2,200 tokens per
+second. At nearly 50 GFLOP per token this is an MFU of a little under two
+thirds, in the two conventions named above. With two sequences both times
 double, to about 1.8 s.
 
 ## The Throughput-Interactivity Frontier
@@ -1059,20 +1122,21 @@ Along each series the throughput rises and the interactivity falls with the
 batch, as the cell asserts. The compute roof lies at 8,200 tokens per second
 with the fitted rate, about three times the throughput of the best point
 that the card can hold at 512 tokens, so it caps nothing here. On the ten
-held-out points
-the step time of the model lies between 7% below and 4% above the
-measurement. That is close. It is not on the line, and we should say in
-which two ways it is not.
+held-out points the step time of the model lies between 7% below and 4%
+above the measurement. That is close. It is not on the line, and the output
+shows where the points leave it.
 
-First, going from one sequence to two adds between one and a little over two
+The step from one sequence to two adds between one and a little over two
 milliseconds, about a millisecond more than the cache of the second sequence
-explains. A trace of the kernels shows the cause. At $b = 1$ the library
-multiplies each weight matrix with a vector, in a kernel that reads the
-weights at the copy rate. From $b = 2$ on it switches to its matrix kernel
-for the tensor cores, which reads the same bytes somewhat more slowly. The
-roofline counts bytes. Which kernel reads them is decided by the library.
+explains. A kernel trace that we took during the build, and that this page
+does not show, gives the cause. At $b = 1$ the library multiplies each
+weight matrix with a vector, in a kernel that reads the weights at the copy
+rate. From $b = 2$ on it switches to a matrix kernel for the tensor cores,
+which splits each product into parts and adds them up afterwards, and which
+reads the same bytes somewhat more slowly. The roofline counts bytes. Which
+kernel reads them is decided by the library.
 
-Second, each further sequence costs more than the read of its cache: 0.12 ms
+Each further sequence then costs more than the read of its cache: 0.12 ms
 against the model's 0.09 at 512 tokens of context, 0.39 against 0.35 at
 2,048 and 1.49 against 1.39 at 8,192. The excess is largest in relative
 terms at the short context, about 40%, where the measured series bends to
@@ -1099,37 +1163,50 @@ One interactive user alone on the card costs 20,100 GPU-seconds per million
 tokens, which is five and a half GPU-hours. At the capacity limit of 17
 sequences the same context costs 1,500, a factor of 13, and each stream is
 about a fifth slower. At 512 tokens of context and 64 sequences the cost is
-400. :numref:`sec_lm_energy_cost` turns GPU-seconds into joules and dollars.
-Here we note what the line says about hardware.
+400. The last section of this chapter turns GPU-seconds into joules and
+dollars.
 
-Prefill needs $P$ and uses all of it, while decode leaves the arithmetic
-units idle and needs $\beta$ and $C$. A fleet can therefore give each phase
+## Predictions for Other Chips
+
+The model was fitted to one card, but its formulas take any row of the chip
+table, and they say which number of a chip each workload presses against.
+Prefill needs $P$ and keeps the arithmetic units busy, while decode leaves
+them idle and needs $\beta$ and $C$. A fleet can therefore give each phase
 its own pool of chips
-:cite:`Patel.Choukse.Zhang.ea.2023,Zhong.Liu.Chen.ea.2024`, an idea that
-:numref:`sec_lm_disaggregation` develops. The point $u = \beta / W$ limits
-what one user can get, and only a shorter sweep moves it, which is the case
-for the SRAM-only parts of :numref:`sec_lm_accelerator_design` wherever
-latency matters more than the number of chips. At long contexts the line is
-short, because $b_\textrm{max}$ is a handful of sequences, and only capacity
-lengthens it, which is the case for parts with very large memory. And a chip
-chosen for training is chosen for its FLOP/s and its network links, both of
-which decode leaves largely unused. A training cluster is rarely the
-cheapest place to serve.
+:cite:`Patel.Choukse.Zhang.ea.2023,Zhong.Liu.Chen.ea.2024`, an idea to which
+the chapter on serving systems returns.
 
-### Other Chips from Their Datasheets
+The frontier adds two statements about decode. The point $u = \beta / W$
+limits what one user can get. On the hardware side only a chip that reads
+its weights faster moves it, which is the case for the SRAM-only parts of
+:numref:`sec_lm_accelerator_design` wherever latency matters more than the
+number of chips. (In software, a step that verifies several drafted tokens
+moves it as well.) At long contexts the line is short, because
+$b_\textrm{max}$ is a handful of sequences. More capacity lengthens it,
+which is the case for parts with very large memory, and so does a smaller
+cache per token (:numref:`sec_kv-cache-reduction`).
+
+A chip chosen for training, finally, is chosen for its FLOP/s and its
+network links. A dense model that fits one node leaves both largely unused
+in decode. A large mixture of experts served over many nodes does not, since
+its experts exchange tokens over the network at every step
+:cite:`Liu.Feng.Xue.ea.2024`.
+
+### A Datasheet Bound and a Public Benchmark
 :label:`subsec_lm_hw_other_chips`
 
-`ServingModel` accepts any row of the chip table, so it predicts chips that
-we do not own. Is such a prediction worth anything? A public benchmark
-offers a check.
+For a chip that we do not own, `ServingModel` returns a bound from its
+datasheet, with no launches and no fitted factor. How far below such a bound
+does a real serving system run? A public benchmark lets us look.
 [InferenceX](https://github.com/SemiAnalysisAI/InferenceX) of SemiAnalysis
 publishes decode throughput per GPU against interactivity for open models on
 current accelerators. We use a snapshot of its results for DeepSeek-R1-0528,
 a model with the architecture of DeepSeek-V3 :cite:`Liu.Feng.Xue.ea.2024`,
 with 8-bit weights and cache on eight chips, at 45 tokens per second per
 user and a context of about 8,700 tokens. That architecture is a mixture of
-experts with a shared expert and a compressed attention cache, and the two
-extra branches of `n_params` and `kv_bytes_per_token` exist for it.
+experts with a shared expert and with multi-head latent attention, the
+compressed cache of :numref:`sec_kv-cache-reduction`, and the extra branches
+of `n_params` and `kv_bytes_per_token` exist for it.
 
 ```{.python .input #workload-hardware-other-chips}
 %%tab pytorch
@@ -1138,27 +1215,34 @@ ranks = d2l.rank_against(snap, specs)
 ```
 
 The snapshot contains two chips of our table at this setting, the H200 and
-the MI355X, and the model ranks them as the benchmark does. That is one
-pair, and the datasheet decides it without any model: the MI355X leads in
-bandwidth, in capacity and in 8-bit arithmetic alike. In absolute terms the
-predictions are 6 and 11 times above the measured rates, 514 against 85 and
-1,744 against 166 tokens per second per GPU. The model takes the largest
-batch that still gives every user 45 tokens per second and knows no
-overhead, while the benchmark ran 16 and 32 concurrent requests. We
-therefore claim the order and nothing else. Of the other rows, the B200 is
-predicted and not ranked, because the snapshot does not contain it at this
-setting; the H100 and the RTX 4090 cannot hold the model on eight chips; and
-the Groq row is a bound from bandwidth alone, without a compute term and
-without the links between its 3,647 chips, which we do not interpret.
+the MI355X. Their bounds are 514 and 1,744 tokens per second per GPU, and
+the benchmark measured 85 and 166. The real systems run 6 and 11 times below
+the bound, and we cannot divide the factor between its two sources. The
+bound takes the largest batch that still gives every user 45 tokens per
+second, while the benchmark ran 16 and 32 concurrent requests. And the bound
+knows none of the overheads of a serving system, of which the launches that
+we measured above are only the first.
 
-### The Same Grid on an A100
+The model does rank the two chips as the benchmark does. That is one pair,
+and the datasheet decides it without any model, since the MI355X leads in
+bandwidth, in capacity and in 8-bit arithmetic alike. A datasheet bound,
+then, is no estimate of a rate, and whether it gives an order we cannot say
+from one pair. Of the other rows, the B200 has a bound and no rank, because
+the snapshot does not contain it at this setting, and the H100 and the RTX
+4090 cannot hold the model on eight chips. The Groq row is weaker than the
+others: it counts the SRAM bandwidth of 3,647 chips and neither their
+arithmetic nor the links between them.
+
+### The Grid on an A100
 :label:`subsec_lm_hw_workloads_a100`
 
 Everything measured in this section was measured on an RTX 4090. The
 experiments were designed for a data-center card, the A100 PCIe with 40 GB,
-and the cell below is ready to fit the four models to the same grid there.
-Its status line prints our internal name for that run. Until the run exists,
-the A100 column of this section remains a datasheet.
+and the cell below is ready to fit the four models to the Qwen3-8B part of
+the grid there, with a training series of two, four and six layers, since
+that card holds more. Its status line says that the run does not exist yet
+(C-T2 is the code of that planned run). Until it does, the A100 column of
+this section remains a datasheet.
 <!-- campaign: lm-hw-a100-workloads-v1 -->
 
 ```{.python .input #workload-hardware-a100-twin}
@@ -1172,21 +1256,20 @@ datasheet: a critical context near 510 tokens; 64 sequences at 2,048 tokens
 of context, so that the two grid points at batches of 32 and 64 that the RTX
 4090 had to cut are measured; a batch-one step of at least 9.9 ms and a
 prefill of 2,048 tokens of at least 95 ms. From the method: a calibrated
-model, with its three efficiencies fitted anew on a third of the A100's
-points, that lands within 15% on the held-out ones, and a datasheet roofline
-that misses by more, because launches do not shrink when a chip gets faster.
-One run of this section's grid on one A100 PCIe card with 40 GB settles all
-of it. If the calibrated model fails there in the way M0 fails here, the
-three efficiencies were an accident of one card and the ladder is not a
-method. Until then no number of the RTX 4090 stands in for one of the A100.
+model, with its three factors fitted anew on a third of the A100's points,
+that lands within 15% on the held-out ones, and a datasheet roofline that
+misses by more, because launches do not shrink when a chip gets faster. One
+run of that grid on one A100 PCIe card with 40 GB settles all of it. If the
+calibrated model fails there in the way M0 fails here, the three factors
+were an accident of one card, and calibrating in these four steps is not a
+method.
 <!-- campaign: lm-hw-a100-workloads-v1 -->
 
-Two results of this section were about bytes that do not fit. Capacity
-stopped the decode batch long before compute could, and the training state
-of an 8B model exceeded the card several times over. A server has far more
-memory than its GPUs, only slower and farther away. Which bytes may live
-there without stalling the chip is the question of
-:numref:`sec_lm_memory_tiers`.
+Twice in this section the bytes did not fit. Capacity stopped the decode
+batch long before compute could, and the training state of an 8B model
+exceeded the card several times over. A server has far more memory than its
+GPUs, only slower and farther away. Which bytes may live there without
+stalling the chip is the question of :numref:`sec_lm_memory_tiers`.
 
 ## Summary
 
@@ -1201,13 +1284,13 @@ which it never does. A mixture of experts separates the bytes held, the
 bytes read and the parameters multiplied, and its bytes per step grow with
 the batch, more slowly for a real router than for uniform routing. Against
 measurements on one RTX 4090 a datasheet roofline misses by a quarter to a
-third; measured rates alone hardly help, measured launch costs do, and three
-fitted efficiencies bring the median error on held-out points to a few
-percent. In the bandwidth regime the throughput per GPU against the tokens
-per second per user is a straight line, along which batching lowers the cost
-of a token by an order of magnitude. Measured points lie within a few
-percent of the line and are slower than it at short contexts and large
-batches.
+third in the median; measured rates help only decode, measured launch costs
+help every workload, and three fitted factors bring the median error on
+held-out points to 3% for training and decode and 9% for prefill. In the
+bandwidth regime the throughput per GPU against the tokens per second per
+user is a straight line, along which batching lowers the cost of a token by
+an order of magnitude, and the measured points lie within a few percent of
+it.
 
 ## Exercises
 
@@ -1228,19 +1311,22 @@ batches.
        :eqref:`eq_lm_hw_decode_step` are equal numerically, once with
        uniform coverage and once with `cov.coverage`. By what factor is the
        value of `b_star` too small, and why does the measured router give
-       the smaller $b^*$ of the two?
+       the smaller $b^*$ of the two? (`cov.coverage` holds its value beyond
+       the largest batch that was drawn, 256 sequences of prose. Say what
+       that assumes about the router.)
    :exlabel:`ex_lm_hw_work-moe-limits`
 
 1. **The crossover prompt length.**
-    1. Derive $n_\times$ by setting the attention term of
-       $F_\textrm{prefill}$ equal to the term of the matrix products, and
-       reproduce the 47,000 tokens of the table from
-       `d2l.ServingModel(cfg_8b, chip).n_body()` and the shapes of
-       Qwen3-8B: 36 layers and 32 heads of width 128.
     1. How does $n_\times$ change when the width of a model doubles while
        its depth and its attention heads stay the same? Compute
-       $n_\times$ for Qwen3-0.6B. What share of the FLOPs of a prompt of
-       16,384 tokens is attention, for each of the two models?
+       $n_\times$ for Qwen3-0.6B with
+       `d2l.ServingModel(cfg_06b, chip).prefill_crossover()`. Which prompt
+       lengths of this section's grid lie beyond it?
+    1. What share of the FLOPs of a prompt of 16,384 tokens is attention,
+       for Qwen3-8B and for Qwen3-0.6B? The fitted factor
+       $\eta_\textrm{compute}$ is one number for both kinds of arithmetic.
+       What do you expect of its predictions for the long prompts of the
+       small model, and what did the text report?
     1. Below which prompt length is a prefill of Qwen3-8B on the RTX 4090
        bound by bandwidth in `prefill_time`? Express the answer through
        the ridge point.
@@ -1258,27 +1344,32 @@ batches.
     1. Show that a launch time $t_\ell$ that does not depend on the batch
        leaves the frontier a straight line, and give its new slope and the
        point where it reaches zero.
-    1. A service promises every user at least 50 tokens per second. By the
-       datasheet, what is its cheapest operating point at 2,048 and at
-       8,192 tokens of context, and which of the two constraints, the
-       promise or the capacity, binds in each case?
+    1. A service promises every user at least $u_0$ tokens per second. Show
+       that the promise and the capacity both limit the bytes of cache,
+       $b L k_\textrm{KV}$, by amounts that do not depend on $L$, so that
+       the same one of them binds at every context. At which $u_0$ do they
+       switch? Give the cheapest operating point at 2,048 and at 8,192
+       tokens of context for $u_0 = 40$ and for $u_0 = 60$.
    :exlabel:`ex_lm_hw_work-frontier`
 
 1. **The full-depth training step.** The truncated series gave 22.9 ms per
    layer plus 118 ms for one sequence of 2,048 tokens.
-    1. How many cards of 24 GB, and how many of 40 GB, hold the training
-       state of Qwen3-8B at $\mu = 0.9$ under each of the two recipes,
-       before any activations?
-    1. Compute the tokens per second of the extrapolated 36-layer step and
-       its MFU with `d2l.TrainStepModel(cfg_8b, chip).mfu`. Recompute the
-       MFU against $P_\textrm{eff}$, and with causal attention counted in
-       full (`d2l.mfu` takes the convention as an argument). Which of the
-       three would you report, and what would you write next to it?
+    1. The text estimated the MFU of the extrapolated 36-layer step as a
+       little under two thirds. Compute it with
+       `d2l.TrainStepModel(cfg_8b, chip).mfu`. Recompute it against
+       $P_\textrm{eff}$, and with causal attention counted in full
+       (`d2l.mfu` takes the convention as an argument). Which of the three
+       would you report, and what would you write next to it?
     1. The model has 8.2 billion parameters. At the measured copy rate,
        how long does AdamW's traffic of 14 bytes per parameter take, and
        how long the loss's 40 bytes per logit? Which share of the 0.94 s
        is each? Propose one change to the training step that shrinks the
        larger of the two.
+    1. Repeat the estimate of the step for the mixed recipe, whose
+       optimizer moves 28 bytes per parameter. How many cards of 40 GB
+       would have to share its state at $\mu = 0.9$, before any
+       activations, and which traffic does the step then gain that one
+       card did not have?
    :exlabel:`ex_lm_hw_work-train-step`
 
 1. [code] **The growth of the cache.** Build
@@ -1344,15 +1435,17 @@ batches.
 ::: {.cover}
 [Dive into Deep Learning · §22.3]{.kicker}
 
-Training, Prefill and Decode Workloads<br>**requirement cards · the decode step · compute-bound batch · critical context · expert coverage · calibration · the frontier**
+Training, Prefill and Decode Workloads<br>**requirements · the decode step · compute-bound batch · critical context · expert coverage · calibration · the frontier**
 :::
 :::
 
 ::: {.slide title="Idle at Batch One, Full Long before the Ridge"}
 [The question]{.kicker}
 
-One weight matrix crosses the ridge of an RTX 4090 near a batch of 164. Can a
-decode server collect 164 users and run Qwen3-8B at the compute roof?
+An RTX 4090 performs 164 FLOPs in the time it reads one byte, its ridge
+point, and one weight matrix turns compute-bound between a batch of 128 and
+256. Can a decode server collect 164 users and run Qwen3-8B at the compute
+roof?
 
 @!workload-hardware-opening
 
@@ -1371,7 +1464,7 @@ memory in different ways, so each is bound by a different number of one chip.
 | workload | one step | bound by | Qwen3-8B on an RTX 4090 |
 |---|---|---|---|
 | training | $6N$ FLOPs per token; 8 or 16 bytes of state per parameter | capacity $C$, then $P$ | 65.5 GB of state for a 24 GB card |
-| prefill | $2 N_\textrm{body}$ FLOPs per prompt token | $P$ | at least 180 ms for 2,048 tokens |
+| prefill | 2 FLOPs per matrix parameter of the layers, for every prompt token | $P$ | at least 180 ms for 2,048 tokens |
 | decode | reads the weights and every sequence's cache | $\beta$, then $C$ | at least 15.3 ms per token for one user |
 :::
 
@@ -1383,10 +1476,11 @@ weights are needed.
 
 | count | meaning | Qwen3-8B, bf16 |
 |---|---|---|
-| weights held | every parameter | 16.4 GB |
-| $N_\textrm{act}$ | parameters a token is multiplied with: the active ones less the embedding table, which is a lookup | 15.1 GB read per step |
-| $N_\textrm{body}$ | $N_\textrm{act}$ less the output head | the products of a prefill |
-| $k_\textrm{KV}$ | $2\, n_\textrm{layers} H_\textrm{kv} d_h b_\textrm{el}$ bytes of cache per token | 144 KiB |
+| weights held | every parameter | 8.2 billion, 16.4 GB |
+| $N_\textrm{act}$ | parameters a token is multiplied with: the active ones less the embedding table, which is a lookup | 7.6 billion |
+| $W$ | weight bytes a decode step reads: all but the embedding table | 15.1 GB |
+| $N_\textrm{body}$ | $N_\textrm{act}$ less the output head: the products of a prefill | 6.95 billion |
+| $k_\textrm{KV}$ | $2\, n_\textrm{layers} H_\textrm{kv} d_h b_\textrm{el}$ bytes of cache per token, at $b_\textrm{el}$ bytes per number | 144 KiB |
 | $\mu C$ | usable memory, $\mu = 0.9$ | 21.6 GB of 24 GB |
 :::
 
@@ -1406,8 +1500,8 @@ $$F_\textrm{prefill}(n) = 2 N_\textrm{body}\, n + 2\, n_\textrm{layers} H d_h\, 
   and needs FLOP/s, not bandwidth.
 
 ::: {.d2l-note}
-We time the prefill latency of the model forward. A service's time to first
-token adds tokenization and queueing.
+We time the forward pass up to the last position's logits, the prefill
+time. A service's time to first token adds tokenization and queueing.
 :::
 :::
 
@@ -1422,14 +1516,14 @@ algorithms: a bf16 weight loses updates far below 1% of its size.
 |---|---|---|
 | FLOPs | $6N$ per token plus attention | 50 GFLOP per token at 4,096 tokens |
 | state, pure bf16 | 8 bytes per parameter | 65.5 GB |
-| state, mixed precision | 16 bytes per parameter | 131 GB |
+| state, mixed precision | 16 bytes per parameter: bf16 weights and gradients, fp32 master weights and moments | 131 GB |
 | optimizer traffic, at $\beta$ | 14 or 28 bytes per parameter per step | elementwise: no tensor cores |
-| loss traffic, at $\beta$ | about 40 bytes per fp32 logit | 6 MB per token, 12 GB per 2,048 tokens |
-| gradients over the network | $2N$ bytes per replica | on several chips only |
+| loss traffic, at $\beta$ | 40 bytes per fp32 logit by count; timed alone, the loss moves more | 6 MB per token, 12 GB per 2,048 tokens |
+| gradients over the network | $2N$ bytes, moved about twice per replica | on several chips only |
 :::
 
-::: {.slide title="Requirement Cards of Qwen3-8B on Two Chips"}
-[The cards]{.kicker}
+::: {.slide title="Requirements of Qwen3-8B on Two Chips"}
+[Two datasheets]{.kicker}
 
 The RTX 4090 is the card we measure. The A100 column is computed from a
 quoted datasheet.
@@ -1451,9 +1545,10 @@ context:
 $$t(b, L) = \max\left(\frac{2 N_\textrm{act}\, b}{P},\; \frac{W + b L k_\textrm{KV}}{\beta}\right) \quad\textrm{subject to}\quad W + b L k_\textrm{KV} \le \mu C$$
 
 - **Arithmetic:** $b$ tokens times the matrix parameters.
-- **Memory:** the weights once, whatever the batch, and each sequence's own
-  cache.
-- **The wall:** what is read must also fit.
+- **Memory:** the weights once, $W$ bytes whatever the batch, and each
+  sequence's own cache.
+- **The wall:** what is read must also fit. (The card holds 16.4 GB of
+  weights and a step reads 15.1 GB. The formula writes $W$ for both.)
 
 ::: {.d2l-note .rule}
 At $b = 1$ this is the single-stream bound, bytes per token over $\beta$:
@@ -1465,8 +1560,9 @@ At $b = 1$ this is the single-stream bound, bytes per token over $\beta$:
 [A pitfall]{.kicker}
 
 "Decode is memory-bound" is true and means two things. Attention's own
-arithmetic can be left out: it does $2g / b_\textrm{el}$ FLOPs per byte of
-cache read, 4 for Qwen3-8B against a ridge of 164.
+arithmetic can be left out: each cached number meets the $g$ query heads of
+its group in one multiply-add, $2g / b_\textrm{el}$ FLOPs per byte of cache,
+4 for Qwen3-8B against a ridge of 164.
 
 | | small batch | long context |
 |---|---|---|
@@ -1503,7 +1599,8 @@ token, so the budget is spent after about 630 tokens.
 
 ::: {.d2l-note}
 At 512 tokens the RTX 4090 would turn compute-bound at a batch of 898 and
-holds 69. Decode is bound by bandwidth until it is stopped by capacity.
+holds 69. With one new token per sequence and step, decode is bound by
+bandwidth until it is stopped by capacity.
 :::
 :::
 
@@ -1537,8 +1634,9 @@ routing and with the measured coverage of prose.
 
 ::: {.d2l-note}
 One stream reads 6.1 GB, less than half of what the dense Qwen3-8B reads. At
-a batch of 64 a step reads 42 GB where the formula says 60. The times are
-predictions from one RTX 4090's datasheet, not measurements.
+a batch of 64 a step reads 42 GB where the formula says 60, a quarter of the
+step saved. The times apply one RTX 4090's datasheet bandwidth to these
+bytes. They are not measurements, and the card could not hold the model.
 :::
 :::
 
@@ -1568,8 +1666,8 @@ this load. A datasheet peak is a rate at one clock.
 @!workload-hardware-real-weights
 
 ::: {.d2l-note}
-The GPU does not know whether the weights mean anything. For timing, a
-configuration with random weights is enough.
+For a dense model the GPU does not know whether the weights mean anything.
+For timing, a configuration with random weights is enough.
 :::
 :::
 
@@ -1585,7 +1683,7 @@ floor, about 35 ms for a prefill of Qwen3-8B.
 :::
 :::
 
-::: {.slide title="A Ladder of Four Models"}
+::: {.slide title="Four Models of a Step"}
 [Where do four milliseconds go?]{.kicker}
 
 The batch-one step takes 19.3 ms measured and at least 15.3 ms by the
@@ -1596,17 +1694,18 @@ datasheet. Each model adds one term, and all are scored on held-out points.
 | M0 | the datasheet's $P$ and $\beta$ | nothing |
 | M1 | measured rates: 172 TFLOP/s and 921 GB/s | nothing |
 | M2 | launches: kernels times $\alpha_k$ in a graph, the launch floor for eager steps | nothing, measured |
-| M3 | $\eta_\textrm{compute}$, $\eta_\textrm{kv}$ and $\kappa$ | 3 parameters on 17 of 51 points |
+| M3 | factors on the arithmetic rate ($\eta_\textrm{compute}$), on the rate of cache reads ($\eta_\textrm{kv}$) and on the cost of a kernel ($\kappa$) | 3 parameters on 17 of 51 points |
 :::
 
-::: {.slide title="Held-Out Errors: Launches Matter, Rates Hardly" layout="tall-output"}
+::: {.slide title="Held-Out Errors: Launches Matter Most" layout="tall-output"}
 [The roofline does not count kernels]{.kicker}
 
 @!workload-hardware-ladder
 
 ::: {.d2l-note}
-Measured rates (M1) change almost nothing. Measured launches (M2) find 3 of
-the 4 missing milliseconds: 2,189 kernels at 0.8 µs, and 1.4 ms of bandwidth.
+Measured rates (M1) help decode only: the card copies at 91% of its
+datasheet, 1.4 ms on the batch-one step. Measured launches (M2) add 1.8 ms,
+2,189 kernels at 0.8 µs. Three of the 4 missing milliseconds, nothing fitted.
 :::
 :::
 
@@ -1635,8 +1734,9 @@ $$T_\textrm{gpu} = \frac{\beta - W u}{L k_\textrm{KV}}$$
 - Lines: the calibrated model up to $b_\textrm{max}$. Dots: measured.
 - On 10 held-out points the model's step time is 7% below to 4% above the
   measurement.
-- From one sequence to two: about 1 ms extra. The library switches from a
-  vector kernel to its tensor-core matrix kernel.
+- From one sequence to two: about 1 ms extra. A kernel trace (not shown)
+  finds the library switching from a vector kernel to a tensor-core matrix
+  kernel.
 - Each further sequence costs 0.12 ms against the model's 0.09 at 512
   tokens. The cause is not measured.
 :::
@@ -1668,21 +1768,22 @@ Each feature of the frontier points at one kind of chip.
 
 | observation | consequence |
 |---|---|
-| prefill uses all of $P$; decode leaves it idle and wants $\beta$ and $C$ | separate pools of chips for prefill and for decode |
+| prefill keeps $P$ busy; decode leaves it idle and wants $\beta$ and $C$ | separate pools of chips for prefill and for decode |
 | no batch gives a user more than $\beta / W$ | SRAM-only parts where latency matters more than the number of chips |
 | at long contexts $b_\textrm{max}$ is a handful of sequences | parts with very large memory for long contexts |
-| a training chip is chosen for FLOP/s and network links | a training cluster is rarely the cheapest place to serve |
+| a training chip is chosen for FLOP/s and network links | decode of a dense model on one node leaves both idle; a mixture of experts spread over many nodes uses the links |
 :::
 
-::: {.slide title="Other Chips: One Pair, One Order"}
-[Datasheet predictions against a public benchmark]{.kicker}
+::: {.slide title="A Datasheet Bound against a Public Benchmark"}
+[Other chips]{.kicker}
 
 InferenceX, DeepSeek-R1-0528, 8-bit weights and cache on eight chips, 45
-tokens per second per user. The order agrees on the one pair both rank, and
-the datasheet alone decides that order. We claim nothing else: the model
-takes the largest batch that meets the rate and knows no overhead.
+tokens per second per user. Real systems run 6 and 11 times below the
+datasheet bound, which takes the largest batch that meets the rate and knows
+no overhead. The order agrees on the one pair both rank, and the datasheet
+alone decides it.
 
-| chip | predicted tokens/s per GPU | InferenceX | rank in both |
+| chip | bound, tokens/s per GPU | InferenceX | rank in both |
 |---|---|---|---|
 | MI355X | 1,744 | 166 | 1 |
 | H200 SXM | 514 | 85 | 2 |
@@ -1690,11 +1791,11 @@ takes the largest batch that meets the rate and knows no overhead.
 | H100 SXM, RTX 4090 | the model does not fit eight chips | | |
 :::
 
-::: {.slide title="Pending: the Same Grid on an A100 PCIe 40 GB"}
+::: {.slide title="Pending: the Grid on an A100 PCIe 40 GB"}
 [A prediction to check]{.kicker}
 
-Not run yet. One run of this grid on one A100 PCIe 40 GB settles every row,
-and no RTX 4090 number stands in for an A100's.
+Not run yet. One run of the Qwen3-8B grid on one A100 PCIe 40 GB settles
+every row. Until then the A100 is a datasheet.
 
 | quantity | source | prediction |
 |---|---|---|

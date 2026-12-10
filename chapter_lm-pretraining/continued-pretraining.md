@@ -4,14 +4,14 @@
 We have treated the last checkpoint of a run as a finished model. The run
 of :numref:`sec_lm_reference_model` stopped after 6,000 steps with its
 learning rate at zero, and :numref:`sec_lm_low_precision` changed the
-arithmetic of such a run without touching its shape. Released models are
-seldom finished in this sense. The people who trained a base model on web
-text want it to be better at mathematics, or to read a language of which
-the web holds little, or to work through a problem before it answers.
-Nobody trains for another month from nothing to get there. One loads the
-checkpoint and trains on, with the same loss and the same loop, on a
-different stream of text. This is *continued pretraining*, a practice
-that already helped encoders on the tasks of a new domain
+arithmetic of such a run without touching its shape. A released model is
+seldom the end of its own training. The people who trained a base model
+on web text want it to be better at mathematics, or to read a language of
+which the web holds little, or to work through a problem before it
+answers. Nobody trains for another month from nothing to get there. One
+loads the checkpoint and trains on, with the same loss and the same loop,
+on a different stream of text. This is *continued pretraining*, a
+practice that already helped encoders on the tasks of a new domain
 :cite:`Gururangan.Marasovic.Swayamdipta.ea.2020`.
 
 The worry that comes with it is as old as training networks by gradient
@@ -55,14 +55,16 @@ import pandas as pd
 Let us see the effect once before we study it. The base model is
 Qwen3-0.6B-Base, which :numref:`sec_lm_hf_models` loaded and
 :numref:`sec_lm_eval_suites` evaluated. The new domain is *reasoning
-traces*: a question, followed by the long think-aloud solution of a
-larger model, between the chat markers of :numref:`subsec_lm_templates`.
-The cell reads the first evaluation of one of this section's runs, 15
-steps and 3.9 million tokens after its start. It prints the loss on
-traces that the run has not trained on, the loss on general web text, and
-the mean accuracy on six multiple-choice tasks of the kind used in
-:numref:`sec_lm_reference_model`. The run is called arm A, an *arm* being
-one run of an experiment whose runs differ in a single setting.
+traces*. A trace is a question followed by the long think-aloud solution
+of a larger model, written as a conversation between chat markers, the
+strings `<|im_start|>` and `<|im_end|>` that open and close each turn
+(:numref:`subsec_lm_templates`). The cell reads an early evaluation of
+one of this section's runs, 15 steps and 3.9 million tokens after its
+start. It prints the loss on traces that the run has not trained on, the
+loss on general web text, and the mean accuracy on a suite of six
+multiple-choice tasks like that of :numref:`sec_lm_reference_model`. The
+output calls the run arm A. As in that section, an arm is one of the runs
+that an experiment compares.
 
 ```{.python .input #continued-pretraining-opening}
 %%tab pytorch
@@ -83,7 +85,7 @@ that amount lowered its loss on traces by 0.17 nats per token and raised
 its loss on web text by 0.14. The six tasks did not notice. These are the
 three observations that will run through the section: the new domain is
 learned quickly, the loss on old text rises at once, and a suite of
-multiple-choice tasks is too coarse an instrument to see either.
+multiple-choice tasks is too coarse an instrument to see the damage.
 
 ## Re-Warming a Finished Model
 
@@ -175,13 +177,15 @@ $$
 $$
 :eqlabel:`eq_lm_cpt_frontier`
 
-The curve rises steeply from the origin and flattens. Its slope is
-$1/\sqrt{\phi} - 1$, infinite at $\phi = 0$ and zero at $\phi = 1$. A
-model that moves a tenth of the way has 19% of the gain for 1% of the
-forgetting, and one that moves half the way has 75% for 25%. The reason
-is that the base model sits at a minimum of the old loss, where that loss
-is flat, and far from a minimum of the new one. The first steps away from
-a minimum are nearly free. It is the last ones that are expensive.
+For every level of forgetting this curve gives the largest gain that the
+model allows, and we call such a curve a *frontier*. It rises steeply
+from the origin and flattens. Its slope is $1/\sqrt{\phi} - 1$, infinite
+at $\phi = 0$ and zero at $\phi = 1$. A model that moves a tenth of the
+way has 19% of the gain for 1% of the forgetting, and one that moves half
+the way has 75% for 25%. The reason is that the base model sits at a
+minimum of the old loss, where that loss is flat, and far from a minimum
+of the new one. The first steps away from a minimum are nearly free. It
+is the last ones that are expensive.
 
 How does a run choose its $s$? Replay with a share $r$ of general data
 minimizes the mixture $(1 - r)\,\ell_{\textrm{d}} + r\,\ell_{\textrm{g}}$,
@@ -189,11 +193,13 @@ whose minimum lies at
 
 $$s = \frac{(1 - r)\,h_{\textrm{d}}}{(1 - r)\,h_{\textrm{d}} + r\,h_{\textrm{g}}}.$$
 
-Stopping early, or training at a lower rate for the same number of steps,
-also ends at some $s < 1$. With one weight there is a single road from
-$0$ to $\Delta$, and every method picks a point of the same curve. Replay
-is then no better than stopping early, which is a little disappointing.
-One dimension is too few to show what replay is for.
+The weight stops earlier the larger the share of replay and the steeper
+the general loss is against that of the domain. Stopping early, or
+training at a lower rate for the same number of steps, also ends at some
+$s < 1$. With one weight there is a single road from $0$ to $\Delta$, and
+every method picks a point of the same curve. Replay is then no better
+than stopping early, which is a little disappointing. One dimension is
+too few to show what replay is for.
 
 Two are enough. For a weight vector $\boldsymbol{\theta}$ with Hessians
 $\mathbf{H}_{\textrm{g}}$ and $\mathbf{H}_{\textrm{d}}$, the base at the
@@ -212,8 +218,9 @@ diagonal, each weight follows the formula for one weight with its own
 curvature, and at $r = 0.25$ the first weight goes 23% of the way and the
 second 97%. Training without replay knows nothing of
 $\mathbf{H}_{\textrm{g}}$. Its gradient points straight at
-$\boldsymbol{\theta}_{\textrm{d}}$, and a run that stops early has moved
-both weights by the same fraction.
+$\boldsymbol{\theta}_{\textrm{d}}$, because $\mathbf{H}_{\textrm{d}}$ is
+the identity here, and a run that stops early has moved both weights by
+the same fraction.
 
 The next cell checks :eqref:`eq_lm_cpt_frontier` numerically for
 $h_{\textrm{g}} = 10$ and $h_{\textrm{d}} = 1$ and then follows both
@@ -254,21 +261,26 @@ level: at a forgetting of 0.2 it reaches 0.66 of the possible gain, and
 the straight road 0.36. At that level both roads have moved the first
 weight about a fifth of the way, which is all that the forgetting allows.
 Replay has moved the second weight almost all the way as well, at next to
-no cost, while the straight road has moved it a fifth too. This is what
-the model has to teach us. Replay does not hold the model back. It tells
-the optimizer in which directions the old loss is steep, and the model
-goes far in the others.
+no cost, while the straight road has moved it a fifth too. Replay does
+not hold the model back. It tells the optimizer in which directions the
+old loss is steep, and the model goes far in the others.
+
+Nothing can do better. A point with as little forgetting as a minimum of
+the mixture and with more gain would give the mixture a smaller value
+than its minimum. The replay solutions are therefore the frontier of the
+model with two weights, and the straight road lies below it.
 
 How much of this should we believe of a transformer? The model assumes
 two fixed bowls and a run that reaches the bottom of their mixture. Our
 runs last 305 steps and reach no minimum, and nobody has measured the
 curvatures of two losses in half a billion dimensions. We take two things
 from it, and no numbers. One is a prediction: a run with replay should
-lie above the curve that runs without replay trace when their learning
-rate or their length is varied. The other is the shape of that curve. The
-straight road of the cell is concave like the curve for one weight, and a
-concave curve lies on or above every chord between two of its points.
-This will let us test the prediction with two runs without replay.
+lie above the curve that the runs without replay trace out as their
+learning rate or their length varies. The other is the shape of that
+curve. The straight road of the cell is concave like the curve for one
+weight, and a concave curve lies on or above every chord between two of
+its points. This will let us test the prediction with two runs without
+replay.
 
 ### Replay as a Seeded Mixture
 
@@ -447,7 +459,7 @@ assert est.gain_lo < 0.05 < est.gain_hi
 The estimate is 0.047, and its interval from 0.042 to 0.053 contains the
 0.05 that we planted.
 
-## Four Continued Runs of Qwen3-0.6B-Base
+## Continued Runs of Two Models
 
 ### Base Model and Data
 
@@ -485,45 +497,74 @@ d2l.lm_free()
 The logits are identical, and the two losses differ by less than a
 thousandth of a nat.
 
-Now the data. It helps to know what a reasoning trace looks like. A
-document is one conversation: a question between the markers of a user
-turn, then an assistant turn that opens a block with `<think>`, reasons
-for hundreds or thousands of tokens, closes the block with `</think>` and
-states its answer. Every document of ours closes its block, because a
-model trained on traces that were cut off learns to write replies that
-never finish thinking.
+Now the data. A document is one conversation: a question between the
+markers of a user turn, then an assistant turn that opens a block with
+`<think>`, reasons for hundreds or thousands of tokens, closes the block
+with `</think>` and states its answer. Here is one of the shortest
+documents of our training stream, with most of its working left out.
+
+```text
+<|im_start|>user
+Alex has 4 new shirts. Joe has 3 more new shirts than Alex. If Ben has
+eight more new shirts than Joe, how many new shirts does Ben have?<|im_end|>
+<|im_start|>assistant
+<think> Let's break this down step by step.
+
+1. **Alex has 4 new shirts.**
+[...]
+</think>
+
+$\boxed{15}$<|im_end|>
+```
+
+Every document of ours closes its think block, because a model trained on
+traces that were cut off learns to write replies that never finish
+thinking.
 
 The training stream mixes two kinds of trace. About 60% of its tokens are
 long traces from OpenThoughts3-1.2M :cite:`Guha.Marten.Keh.ea.2025`, a
-public collection of 1.2 million questions that a larger reasoning model
-answered at length. We keep complete traces of at most 8,192 tokens. The
-other 40% are short worked solutions that we generated for this section.
-Qwen3-8B, a model of the same family with 8 billion parameters, solved
-the training problems of three collections written by people: GSM8K
-:cite:`Cobbe.Kosaraju.Bavarian.ea.2021`, MATH
+public collection of 1.2 million long solutions, sixteen to each of about
+75,000 questions, all written by the reasoning model QwQ-32B. We keep
+complete traces of at most 8,192 tokens. The other 40% are short worked
+solutions that we generated for this section. Qwen3-8B, a model of the
+same family with 8 billion parameters, solved the training problems of
+three collections: GSM8K :cite:`Cobbe.Kosaraju.Bavarian.ea.2021`, MATH
 :cite:`Hendrycks.Burns.Kadavath.ea.2021` and AQuA-RAT
 :cite:`Ling.Yogatama.Dyer.ea.2017`. A solution was kept only if its final
 answer agreed with the reference, a filter that admits several correct
 solutions of one problem :cite:`Yuan.Yuan.Li.ea.2023`. Each solution is
 wrapped like a trace, with the working inside the think block and the
-boxed answer after it. Why two kinds? Small models do not consistently
-benefit from the long reasoning of a strong teacher, and a mixture of
-long and short chains serves them better :cite:`Li.Yue.Xu.ea.2025`.
+boxed answer after it, as in the example. Why two kinds? Small models do
+not consistently benefit from the long reasoning of a strong teacher, and
+a mixture of long and short chains serves them better
+:cite:`Li.Yue.Xu.ea.2025`.
 
-The stream is filtered against the tests that follow. A document that
-shares a run of thirteen words with a test problem of GSM8K or of
-MATH-500, the two sets on which we will examine the models, is dropped,
-and so is every trace whose question occurs in the held-out set. That set
-consists of 500 conversations of OpenThoughts3 whose questions no
-training document asks, and the losses below are computed on the first
-196 of them. They are long, about 11,000 tokens on average, and they are
-scored in windows of 2,048 tokens, so most windows begin in the middle of
-a solution. The trace loss of this section is for the most part the loss
-of continuing a line of reasoning whose beginning is out of sight. The
+Anyone who builds training data from generated text has three questions
+to answer. Who wrote the problems? For the short solutions people did, in
+all three collections. The questions of OpenThoughts3 are of both kinds:
+its authors took some from human sources and others from collections that
+models had written. Which model wrote the solutions, and under which
+licence? QwQ-32B wrote the long ones and Qwen3-8B the short ones, and the
+table below lists the licences. And could a test set have slipped in?
+This question needs a filter. A document that shares a run of thirteen
+words with a test problem of GSM8K or of MATH-500, the two sets on which
+we will examine the models, is dropped, and so is every trace whose
+question occurs in the held-out set.
+
+That set consists of 500 conversations of OpenThoughts3 whose questions
+no training document asks. With sixteen solutions to every question in
+the collection, holding out documents would not be enough, so the set is
+held out by question. The losses below read the first two million tokens
+of the 196 conversations in the table, and thus nearly all of them. The
+conversations are long, about 11,000 tokens on average and up to about
+15,000, where no training trace has more than 8,192. They are scored in
+windows of 2,048 tokens, so most windows begin in the middle of a
+solution. The trace loss of this section is for the most part the loss of
+continuing a line of reasoning whose beginning is out of sight. The
 general set is validation text of FineWeb-Edu
-:cite:`Penedo.Kydlicek.BenAllal.ea.2024`, web pages of the kind that the
-replay stream draws from another file. A third set is neither old nor new
-domain: the held-out sections of this book
+:cite:`Penedo.Kydlicek.BenAllal.ea.2024`, web pages from the same corpus
+as the replay stream and from a different file of it. A third set is
+neither old nor new domain: the held-out sections of this book
 (:numref:`subsec_lm_book_corpus`), technical prose on which no arm
 trains. The cell prints the five streams, with their sizes in tokens of
 the Qwen3 tokenizer.
@@ -537,14 +578,11 @@ print(data.table.rename(columns=dict(documents='docs')).to_string(
 ```
 
 The traces amount to 84 million tokens in 75,545 documents, a little more
-than one arm reads, so no arm sees a document twice. The licences in the
-last column are those of the sources: Apache-2.0 for OpenThoughts3, for
-AQuA-RAT and for the model that wrote the solutions, MIT for GSM8K and
-MATH, ODC-By for FineWeb-Edu. Anyone who builds training data from
-generated text has to answer the three questions behind this table. Who
-wrote the problems? People did, in all three collections. Which model
-wrote the solutions, and under which licence? And could a test set have
-slipped in?
+than one arm reads, so no arm sees a document twice. In the source column
+CoT stands for chain of thought, the written-out working of the short
+solutions. The licences in the last column are those of the sources:
+Apache-2.0 for OpenThoughts3, for AQuA-RAT and for the model that wrote
+the short solutions, MIT for GSM8K and MATH, ODC-By for FineWeb-Edu.
 
 ### The Arms
 
@@ -576,11 +614,12 @@ document masks. The schedule is the one announced above, 10 steps of
 warmup and a cosine decay to a tenth of the peak, and the moments start
 from zero. The losses on half a million tokens of each evaluation set are
 recorded every 3 steps for the first 30 steps, where the bump should be,
-and every 15 steps after that. At the end each arm is scored on the full
-sets, on the six tasks and on a test of arithmetic that we come to
-shortly. An arm takes about two hours on one of our GPUs. The cell loads
-the stored results, after checking that they were produced by the
-configuration it states.
+and every 15 steps after that. At the end each arm is scored on two
+million tokens of each set (the book is shorter and is read whole), on
+the suite and on a test of arithmetic that we come to shortly. An arm
+takes about two hours on one of our GPUs. The cell loads the stored
+results, after checking that they were produced by the configuration it
+states.
 
 ```{.python .input #continued-pretraining-arms}
 %%tab pytorch
@@ -603,10 +642,12 @@ d2l.plot_cpt_curves(runs)
 
 The table gives the final losses in nats per token, and the plot shows
 how they came about. Without replay the loss on held-out traces falls
-from 1.66 to 1.35, and the loss on web text rises from 2.65 to 2.86. At a
-tenth of the rate the trace loss falls to 1.40 and the web loss rises to
-2.70. More rate gives more of both. Arms A and A′ agree to within 0.002
-in every loss, so these differences are dozens of times the yardstick.
+from 1.66 to 1.35, and the loss on web text rises from 2.65 to 2.86. (The
+opening read the first half million tokens of the traces, on which the
+base model stands at 1.63.) At a tenth of the rate the trace loss falls
+to 1.40 and the web loss rises to 2.70. More rate gives more of both.
+Arms A and A′ agree to within 0.002 in every loss, so these differences
+are dozens of times the yardstick.
 
 In the curves the trace loss does most of its falling within the first
 ten million tokens. The web loss of arm A jumps in the first steps, comes
@@ -624,12 +665,14 @@ than half.
 
 ### GSM8K in Two Formats
 
-A lower loss on held-out traces is not yet a skill. The traces are
-solutions of problems, so the direct question is whether the arms solve
-problems better, and for this we take a test set: 500 problems of GSM8K,
-the grade-school word problems of :numref:`subsec_lm_generative`, the
-same 500 for every model. We ask in two formats, because the arms were
-trained in one that the base model hardly knows.
+Before we test the prediction about replay, one question about the gain
+cannot wait. A lower loss on held-out traces is not yet a skill. The
+traces are solutions of problems, so the direct question is whether the
+arms solve problems better, and for this we take a test set: 500 problems
+of GSM8K, the grade-school word problems of
+:numref:`subsec_lm_generative`, the same 500 for every model. We ask in
+two formats, because the format of the traces is not the one in which a
+base model is normally asked.
 
 The *completion* format is the way to ask a base model. The prompt holds
 eight worked examples, each a line `Q:` with a question and a line `A:`
@@ -638,11 +681,14 @@ after the last `A:` (:numref:`subsec_lm_protocol_example`). Decoding is
 greedy, with at most 256 new tokens. The *chat* format is that of the
 traces: one user turn with the question and nothing else, after which the
 model may think. Here a reply may take 16,384 new tokens, and it is
-sampled, at a temperature of 0.6 with a seed per problem, because greedy
-decoding of long reasoning falls into loops that repeat a passage until
-the budget is spent. The answer of a chat reply is the boxed number after
-its `</think>`. A reply that reaches the budget, or one that ends without
-closing its think block, has no answer and counts as wrong.
+sampled, because greedy decoding of long reasoning falls into loops that
+repeat a passage until the budget is spent. The sampler
+(:numref:`sec_decoding`) runs at a temperature of 0.6 with top-p 0.95 and
+top-k 20, the settings that the model card of Qwen3 recommends for
+thinking, and with a seed per problem. The answer of a chat reply is the
+boxed number after its `</think>`. A reply that reaches the budget, or
+one that ends without closing its think block, has no answer and counts
+as wrong.
 
 Under this rule the chat score depends on the length of the thinking as
 well as on its quality, so we add a second reading. For a reply without
@@ -651,22 +697,21 @@ answer is" and an open box, and let the model write a number. This is
 *budget forcing* :cite:`Muennighoff.Yang.Shi.ea.2025`. With it every
 problem has an answer, and the column `forced` reports the accuracy.
 
-The completion format has a trap, and we walked into it. A model that has
-trained on chat-formatted documents may end a plain answer the way those
-documents end. Our short solutions end with `</think>`, a boxed answer
-and the end-of-turn marker `<|im_end|>`, and a model that has read tens
-of thousands of them will sometimes finish its answer to the ninth
-question with the same tail, and then write on. What happens next is
-decided by the evaluation code. If generation stops only at the next
-`Q:`, the tail is part of the reply. A scorer that takes the last number
-of the reply may still find the right one. A scorer that expects the
-phrase "The answer is" near the end may find nothing, and then the model
-scores zero on problems that it has solved. The authors of Olmo 3 met the
-effect at full strength. With chat markers in the data of a late
-pretraining stage their base model wrote the markers at inference, and
-its GSM8K score fell from 49 to 0, mostly because the answers could no
-longer be parsed. They took the markers out of that data
-:cite:`OLMo3.2025`.
+The completion format has a trap. A model that has trained on
+chat-formatted documents may end a plain answer the way those documents
+end. Our short solutions end with `</think>`, a boxed answer and the
+end-of-turn marker `<|im_end|>`, and a model that has read tens of
+thousands of them will sometimes finish its answer to the ninth question
+with the same tail, and then write on. What happens next is decided by
+the evaluation code. If generation stops only at the next `Q:`, the tail
+is part of the reply. A scorer that takes the last number of the reply
+may still find the right one. A scorer that expects the phrase "The
+answer is" near the end may find nothing, and then the model scores zero
+on problems that it has solved. The authors of Olmo 3 met the effect at
+full strength. With chat markers in the data of a late pretraining stage
+their base model wrote the markers at inference, and its GSM8K score fell
+from 49 to 0, mostly because the answers could no longer be parsed. They
+took the markers out of that data :cite:`OLMo3.2025`.
 
 On the side of evaluation the remedy has three parts, and the standard
 harnesses implement the first two.
@@ -676,25 +721,25 @@ harnesses implement the first two.
    chat marker that the model may have seen. The GSM8K tasks of
    lm-evaluation-harness stop at the delimiter, at the end-of-document
    token and at `<|im_end|>`
-   :cite:`Biderman.Schoelkopf.Sutawika.ea.2024`, and OLMES adds a blank
-   line :cite:`Gu.Tafjord.Kuehl.ea.2025`. We add the two think markers.
+   :cite:`Biderman.Schoelkopf.Sutawika.ea.2024`, and OLMES, the
+   evaluation standard of :numref:`sec_lm_scoring`, adds a blank line
+   :cite:`Gu.Tafjord.Kuehl.ea.2025`. We add the start-of-turn marker
+   `<|im_start|>` and the two think markers.
 2. Score only the text before the stop.
 3. Report how many replies ended at a chat marker. Before blaming a
    change of the score on them, check whether those replies are less
    accurate than the others.
 
-The third part is there because we needed it. In an earlier version of
-these runs, whose short solutions came from another source, between an
-eighth and a quarter of the arms' completion replies ended at a chat
-marker, and our generation did not stop there. The completion scores of
-two arms had fallen, and the leak was the obvious suspect. It was
-innocent. Our scorer read only the text before the first marker. When we
-added the stops, neither the score nor the extracted answer of a single
-reply changed, for any model. And on the problems where a reply had
-leaked, the arms were no less accurate than on the others. The leak cost
-nothing in accuracy here. Under another scorer it could have cost
-everything, so look for it whenever a model that has seen chat-formatted
-text is asked with a plain prompt.
+The third part is there because the obvious inference can be wrong. In
+runs of ours whose short solutions came from another source, between
+about an eighth and a quarter of the arms' completion replies ended at a
+chat marker, and yet the arms were not measurably less accurate on those
+problems than on the others. The scorer read only the text before the
+first marker, so the leak changed no score. Under another scorer it could
+have cost everything, as it did for Olmo 3. A leak of chat markers is
+therefore an issue to look for, and to report, whenever a model that has
+seen chat-formatted text is asked with a plain prompt. What it costs is a
+separate question, which the stops and the scorer decide.
 
 The cell prints three tables. The first gives, per model, the accuracy in
 the completion format (`8-shot`), in the chat format and with forced
@@ -703,8 +748,9 @@ budget, the share that never close their think block, and the share of
 completion replies that ended at a chat marker. The second gives each
 arm's change against the base in points, with a 95% interval from
 resampling the problems in pairs (:numref:`subsec_lm_eval_paired`). The
-third is the check of part 3: per arm the number of leaked replies and
-the change against the base on those problems and on the others.
+third is the check of part 3: per arm the number of replies that ended at
+a chat marker, which it calls leaked, and the change against the base on
+those problems and on the others.
 
 ```{.python .input #continued-pretraining-gsm8k}
 %%tab pytorch
@@ -718,24 +764,34 @@ else:
     print(tables[2].to_string(index=False))  # 8-shot: leaked items or not
 ```
 
-Take the chat columns first. The base model, asked a bare question in a
-format on which it was not trained, gets 12% and runs to the budget in
-72% of its replies. Arms A, B and A′ get 64 to 68%. They close their
-think block and stop, and 1% of their replies are cut. This is a gain of
-more than 50 points from 80 million tokens, and the replay of arm B took
-nothing from it that 500 problems can show, since B lies between A and
-A′. Arm C gets 35%, and its last columns say why. It never runs out of
-budget, but 27% of its replies end inside the think block. A tenth of the
-rate was enough to learn much of the reasoning and not enough to learn
-where it ends: with forced answers arm C reaches 52%.
+Take the chat columns first. The base model, asked a bare question in the
+chat format, gets 12% and runs to the budget in 72% of its replies. Arms
+A, B and A′ get 64 to 68%. They close their think block and stop, and 1%
+of their replies are cut. This is a gain of more than 50 points from 80
+million tokens, and the replay of arm B took nothing from it that 500
+problems can show, since B lies between A and A′. Arm C gets 35%, and its
+last columns say why. It never runs out of budget, but 27% of its replies
+end inside the think block. A tenth of the rate was enough to learn much
+of the reasoning and not enough to learn where it ends: with forced
+answers arm C reaches 52%.
 
 The completion format tells a more sober story. The base model gets 60%,
 and every arm is 2 to 4 points lower with an interval that contains zero,
-which is no measurable change. The arms answer a chat question about as
-often as the base model answered with eight worked examples before it,
-and their own accuracy with eight examples has not moved. What 80 million
-tokens taught this model is a format in which to use what it knew. The
-tables hold no evidence that it learned more arithmetic.
+which is no measurable change. The training has left its mark on this
+format all the same. At the high rate and without replay, about one
+8-shot reply in eight now thinks aloud in the manner of the long traces
+until its 256 tokens are spent, against about one in thirty for the base
+model, and a reply that is cut is seldom right. The table has no column
+for this share. It means that the budget is part of the 8-shot score as
+well.
+
+What, then, did 80 million tokens teach this model? The arms answer a
+chat question somewhat more often than the base model answered with eight
+worked examples, 64 to 68% against 60%, under another decoder and with 64
+times the budget. With eight examples their own accuracy has not
+measurably moved. The tables hold no evidence that the model learned more
+arithmetic. What they show it learned is a format in which to use what it
+knew.
 
 The third table has little to work on in these runs. Between 1 and 16 of
 the 500 replies ended at a chat marker, too few for any estimate in two
@@ -799,19 +855,36 @@ print(bump[list(cols)].rename(columns=cols).to_string(
 The prediction holds in direction and fails in proportion. At a peak rate
 of $10^{-4}$ the web loss rises by 0.17 and 0.19 nats in the two arms,
 and at $10^{-5}$ by 0.05. Ten times the rate gives between three and four
-times the bump, where the formula for SGD would give ten. The bumps at
-the high rate peak at step 6, before the warmup is over, which suggests
-that the cold optimizer has its part in them beside the noise.
+times the bump, where the formula for SGD would give ten. A warmup too
+short for the noise to build up does not rescue the formula, since it
+then predicts a ratio above ten
+(Exercise :exref:`ex_lm_continued_pretraining-warmup`).
 
-One would expect a bump that the rate caused to heal as the rate decays.
-For arm C it does, by a few thousandths of a nat. Arms A and A′ end
-*above* their bump, by 0.04 and 0.02 nats. Their transient is over after
-a dozen steps, and what follows is forgetting, which the decay does not
-take back. Arm B has no bump by our definition, because its web loss is
-still rising at the end of the first 40 steps. But recall where its curve
-went afterwards: with replay in the stream the web loss came down again
-while the rate decayed, and without replay it did not. A decaying rate
-gives back what the rate took. What the data took, only data gives back.
+The curves show what the formula leaves out, and it is more than a
+factor. A noise excess lasts for as long as the rate is high. The bumps
+of arms A and A′ peak at step 6, before the warmup is over, and are past
+by step 12, with the rate at its peak. Only a fifth to a quarter of the
+rise comes back. The rest stays, and the loss climbs on from there. Now
+look at arm B, which has the rate, the warmup and the cold optimizer of
+arm A. At step 6 its web loss has risen by a quarter as much. Its first
+steps were as large and as cold as those of arm A. They pointed
+elsewhere. Most of what we called a bump is therefore neither noise nor a
+disturbed optimizer. It is better read as forgetting in a hurry: large
+first steps in the direction of the new text, which a quarter of old text
+in the batch is enough to turn.
+
+One would still expect that whatever the rate caused heals as the rate
+decays. The last column says otherwise. Arms A and A′ end *above* their
+bump, by 0.04 and 0.02 nats. Arm C ends a few thousandths of a nat below
+its peak, but its loss was lowest between steps 45 and 60, at nearly the
+full rate, and has crept up since. In none of the three arms without
+replay did the web loss fall during the decay. Arm B has no bump by our
+definition. Its web loss was still rising at step 30, the last evaluation
+inside the window, which the table therefore lists as its peak. But
+recall where its curve went afterwards: it turned around after a quarter
+of the run, with the rate still at nine tenths of its peak, and came down
+until the end. If the decay gave anything back, the forgetting that went
+on beside it used it up. What the data took, only data gives back.
 
 ### Replay on the Frontier
 
@@ -847,25 +920,25 @@ a quarter, but arm C gives up more of the gain for it: 0.27 against the
 better on both axes, and the intervals of the two arms do not overlap in
 either coordinate.
 
-Is this what the quadratic model predicted, a run with replay above the
-curve of the runs without? We do not know that curve. We know three of
-its points, the base at the origin, C and A, which the plot joins by a
-dashed line. One argument needs no model. Among the runs without replay a
-higher rate gave more gain and more forgetting. If that holds below the
-rate of arm C as well, then a run without replay that forgets as little
-as B gains less than C, and hence less than B.
+The quadratic model predicted that a run with replay lies above the curve
+which the runs without replay trace out as their rate varies. We do not
+know that curve for runs of this length. We know three of its points, the
+base at the origin, C and A, which the plot joins by a dashed line. They
+suffice to bound the answer from both sides.
 
-The next cell puts a number on the distance, and here the concavity of
-the quadratic model is of use. A concave curve lies on or above its
-chords, so the straight segments between our three points are a lower
-bound on what runs without replay reach: what one would get by
-interpolating between the runs we made. The cell compares arm B with the
-segment at its own forgetting. B forgets less than C, so this is the
-segment from the base to C. Lying above a segment is necessary for lying
-above the curve and not sufficient, since the true curve may bulge above
-the segment. What we must not do is extend the line from the base through
-C beyond C. A concave curve lies below that extension, and so would
-almost any run.
+The bound from below needs no model. Among the runs without replay a
+higher rate gave more gain and more forgetting. If that holds below the
+rate of arm C as well, then a run without replay of the same length that
+forgets as little as B gains less than C. Arm B gains 0.035 nats more
+than C, so it lies at least that far above the curve.
+
+For the bound from above the concavity of the quadratic model is of use.
+If the curve is concave, it lies on or above its chords, and the straight
+segments between our three points are the least that runs without replay
+reach: what one would get by interpolating between the runs we made. B
+forgets less than C, so the segment at its forgetting is the one from the
+base to C. The curve passes between this segment and B, and the next cell
+measures the whole distance.
 
 ```{.python .input #continued-pretraining-frontier-chord}
 %%tab pytorch
@@ -884,10 +957,11 @@ if alt.note:
 
 Arm B lies 0.08 nats above the segment, with an interval from 0.07 to
 0.09 and a seed spread of the gain that rounds to zero. The second line
-of the output would repeat the test with the chord to A′ in place of A,
-and says that with B to the left of C neither chord is used. A quarter of
-replay beats every interpolation of our runs without it. The quadratic
-model predicted the direction, which is all we asked of it.
+of the output would repeat the test with A′ in place of A. Since B
+forgets less than C, the segment in use ends at C either way. At equal
+forgetting, then, a quarter of replay is worth between 0.035 and 0.08
+nats of gain over a run without it, where the whole gain is 0.3. The
+quadratic model predicted the direction, which is all we asked of it.
 
 ### Equal-Token Accounting
 
@@ -922,24 +996,26 @@ At 60 million trace tokens the three trace losses are 1.36, and they
 differ by about as much as the two seeds do. The tokens account for the
 3%. On web text arm B is 0.17 nats lower at this point.
 
-The third line is a warning about the first. Arm A is caught in the
-middle of its run, at 24% of its peak rate, whereas arm B has finished
-its decay, and a model at a higher rate carries a larger noise excess.
-The comparison therefore flatters B. We can bound by how much. Twenty
-million more tokens and the rest of the decay lowered the trace loss of
-arm A by a further 0.01 nats. A fully decayed arm A at 60 million tokens
-would therefore lie at most 0.01 nats below the value that we measured.
-What survives is this: whatever replay costs per domain token, it is at
-most about a hundredth of a nat, on a gain of 0.3.
+The third line is a warning about the first. Arm A is caught three
+quarters into its run, at 24% of its peak rate, whereas arm B has
+finished its decay, and the last part of a decay still lowers the loss.
+The comparison therefore flatters B. We can bound by how much.
+Twenty million more tokens and the rest of the decay lowered the trace
+loss of arm A by a further 0.01 nats, so a fully decayed arm A at 60
+million tokens would lie at most 0.01 nats below the value that we
+measured. Whatever replay costs per domain token, it is at most about a
+hundredth of a nat, on a gain of 0.3.
 
 ### The Cloze Suite
 
 The six tasks of the opening are multiple-choice tasks scored by
-likelihood. The model never writes, and we take the option to which it
-gives the highest probability (:numref:`subsec_lm_loglik`). They test
-general knowledge, none of it about reasoning traces, and are thus a
-third instrument for forgetting beside the two losses. The cell gives
-each arm's change of the mean accuracy against the base, every task
+likelihood. The model never writes. Each option is offered in turn as the
+continuation of the question, and we take the one to which the model
+gives the highest probability. This is the *cloze* format of
+:numref:`subsec_lm_loglik`, and we call the six tasks the cloze suite.
+They test general knowledge, none of it about reasoning traces, and are
+thus a third instrument for forgetting beside the two losses. The cell
+gives each arm's change of the mean accuracy against the base, every task
 weighing the same, with an interval from resampling the items in pairs.
 
 ```{.python .input #continued-pretraining-suite-deltas}
@@ -978,11 +1054,12 @@ Two claims from the beginning of the section are still untested: that a
 cold start harms a trained model, and that a saved state with its moments
 avoids the harm. A released model can test neither, because it comes
 without moments and without a state from its constant phase. Our
-reference model has both. We therefore repeat the experiment in small,
-with the reference model of 138 million parameters as the base (`r2` in
-the code), the same traces as plain text for its tokenizer, windows of
-1,024 tokens and 12 million tokens per arm. The dictionary `ARMS_T1`
-holds seven arms.
+reference model has both. We therefore repeat the experiment on a small
+scale, with the reference model of 138 million parameters as the base
+(`r2` in the code). Its traces are of the same kind, long ones from
+OpenThoughts3 without the short solutions, written as plain text for its
+tokenizer. A window has 1,024 tokens, and an arm reads 12 million. The
+dictionary `ARMS_T1` holds seven arms.
 
 - A, A′ and A″ start from the final checkpoint with fresh moments, 10
   steps of warmup to a peak of $3 \times 10^{-4}$ and a cosine decay, as
@@ -1042,20 +1119,27 @@ against 3.68, and has learned the traces no better.
 
 The cold restart from the final checkpoint, which is the first claim, is
 worse still: 0.94 nats in one step, where arm A with its ten steps of
-warmup shows no bump. This
-comparison is less clean, since `cold` also runs at twice the peak rate
-of A, but the size of the gap leaves little doubt about the advice. Never
-restart a decayed checkpoint at its old peak rate. Warm up, or better,
-branch from a saved state if there is one.
+warmup shows no bump. This comparison is less clean, since `cold` also
+runs at twice the peak rate of A, but the size of the gap leaves little
+doubt about the advice. Never restart a decayed checkpoint at its old
+peak rate. Warm up, or branch from a saved state with its moments if
+there is one.
+
+A branch avoids the shock, and the table also shows what it does not do.
+The state of step 5,100 was saved before the decay of the reference run,
+so `branch` started from a worse model than arm A, and it then ran at
+twice A's rate. It ended 0.11 nats above arm A on web text, 3.68 against
+3.57, and 0.01 nats below it on the traces. A saved state spares a run
+the cold start. It does not make the run forget less.
 
 The rest of the table repeats the findings for Qwen3 on a model a quarter
-of its size with another tokenizer. A quarter of replay leaves about a
-fifth of the forgetting, 0.1 nats instead of 0.5, at 0.03 nats of trace
-loss. One column behaves differently. The loss on the book *falls* in
-every arm, by 0.3 to 0.5 nats. A likely reason is that traces full of
-mathematics and code resemble a textbook on deep learning more than the
-pages of this model's corpus did. Whether a text counts as old or as new
-domain depends on the model.
+of its size, with another tokenizer and with long traces only. A quarter
+of replay leaves about a fifth of the forgetting, 0.1 nats instead of
+0.5, at 0.03 nats of trace loss. One column behaves differently. The loss
+on the book *falls* in every arm, by 0.3 to 0.5 nats. A likely reason is
+that traces full of mathematics and code resemble a textbook on deep
+learning more than the pages of this model's corpus did. Whether a text
+counts as old or as new domain depends on the model.
 
 ## Mid-Training Stages
 
@@ -1063,32 +1147,32 @@ What we did to Qwen3-0.6B-Base for two hours, the laboratories that train
 base models do for weeks, and several times in a row. Their recipes
 divide pretraining into stages that differ in mixture and schedule, and
 the later stages have come to be called *mid-training*: after the bulk of
-pretraining, before any training on instructions. The word covers two
-operations, which are worth keeping apart.
+pretraining, and before the supervised stages that turn a base model into
+an assistant. The word covers two operations, which are worth keeping
+apart.
 
-The first is a late stage on a better mixture that still contains general
-text, with the learning rate decaying. Llama 3 tested candidate datasets
-by annealing a half-trained model on 40 billion tokens, 30% from the
-candidate and 70% from the default mixture
+The first is a late stage on a richer mixture that still contains general
+text, with the learning rate decaying. Llama 3 used such a stage as an
+instrument. To judge a candidate dataset, its authors *annealed* a
+half-trained model: they decayed its learning rate to zero over 40
+billion tokens, 30% of them from the candidate and 70% from the default
+mixture, and evaluated what came out
 :cite:`Grattafiori.Dubey.Jauhri.ea.2024`. OLMo 2 calls its second stage
-mid-training. It trains 50 to 300 billion tokens of filtered web text and
-mathematics with the rate decaying linearly to zero, which is 5 to 10% of
-the compute of the whole run :cite:`OLMo.2025`. Its successor Olmo 3
-spends 100 billion tokens on such a stage, a third of them web pages and
-papers :cite:`OLMo3.2025`. The second stage of Qwen3 has about 5
-trillion tokens with a larger share of science, code and reasoning data
-and a faster decay :cite:`Yang.Li.Yang.ea.2025`. The third stage of
-SmolLM3 is the decay of its schedule, on a mixture with more code and
-mathematics and with its first reasoning data
-:cite:`Bakouch.Patino.Lozhkov.ea.2025`.
+mid-training. The stage takes 5 to 10% of the compute of the whole run.
+It trains on 50 to 300 billion tokens, about half of them filtered web
+text and the rest papers, encyclopedia articles, instruction data and
+mathematics, while the rate decays linearly to zero :cite:`OLMo.2025`.
+The late stages of Olmo 3, Qwen3 and SmolLM3 are of the same kind
+:cite:`OLMo3.2025,Yang.Li.Yang.ea.2025,Bakouch.Patino.Lozhkov.ea.2025`,
+and :numref:`tab_lm_cpt_stages` lists them.
 
 The second operation changes the format and the task. The *reasoning
 stage* of SmolLM3 takes the base model after all of the above and trains
 it on 35 billion tokens of reasoning traces, among them the collection
 from which our arms drew. It reads them four times over, in the chat
 format and with no general text at all. In the two properties that
-:numref:`tab_lm_cpt_stages` lists, it is our arm A with some two thousand
-times the tokens.
+:numref:`tab_lm_cpt_stages` lists, it is our arm A with nearly two
+thousand times the tokens.
 
 :Late pretraining stages of released models and the two arms of this section, by the two properties that decide what a stage costs on general text.
 :label:`tab_lm_cpt_stages`
@@ -1096,7 +1180,7 @@ times the tokens.
 | Stage | Tokens | General text in the mixture | Chat markers in the data |
 |---|---|---|---|
 | Llama 3, annealing experiments | 40B | 70% default mixture | not stated |
-| OLMo 2, stage 2 | 50B to 300B per run | nearly all filtered web text | not stated |
+| OLMo 2, stage 2 | 50B to 300B per run | about half web, plus papers and encyclopedia | not stated |
 | Qwen3, stage 2 | about 5T | not published | not published |
 | Olmo 3, stage 2 | 100B | a third web pages and papers | no: tested and removed |
 | SmolLM3, stage 3 | 1.1T | 63% web | not stated |
@@ -1106,8 +1190,8 @@ times the tokens.
 
 ### The SmolLM3 Trajectory
 
-A table of recipes says what was done. What it did, a reader could for a
-long time only take on trust, from the final model. SmolLM3, a model of 3
+A table of recipes says what was done. What each stage did to the model
+could long be judged only from the final model. SmolLM3, a model of 3
 billion parameters, is among the few releases that let us look. Its
 authors published a checkpoint at the end of every stage, with the
 configuration and the training logs of each. We read six of them. Three
@@ -1119,13 +1203,15 @@ that follow are no longer base models, and we leave them aside.
 
 Each checkpoint is read with the instruments of the arms.
 
-- `cloze` is the mean accuracy on six multiple-choice tasks, five of
-  which are those of the arms.
+- `cloze` is the mean accuracy on a cloze suite of six tasks. Five are
+  those of the arms, and MMLU takes the place of SciQ.
 - GSM8K is asked in the two formats, with the columns of the arms. The
   chat budget is 4,096 new tokens here, a quarter of the arms'.
-- Bits per byte (:numref:`subsec_lm_bpb`) are measured on web text, on
-  scientific papers, on the held-out sections of the book, and on the
-  first 2,048 tokens of each of our 500 held-out traces.
+- Bits per byte (:numref:`subsec_lm_bpb`) are the loss in bits divided by
+  the bytes of the text, a unit that does not depend on the tokenizer.
+  They are measured on web text, on scientific papers, on the held-out
+  sections of the book, and on the first 2,048 tokens of each of our 500
+  held-out traces.
 - Three checkpoints also get a harder test: the 376 problems of MATH-500
   :cite:`Lightman.Kosaraju.Burda.ea.2024` whose answer is a number, with
   four worked examples in the completion format
@@ -1211,23 +1297,28 @@ follows: 19%, 41%, 70%. The third stage, the decay, is the only stage
 that improves everything. The cloze mean rises by 2.5 points, and the
 bits per byte fall on web text, on papers and on the book, by 2 to 7%.
 
-*The long-context stages.* These 100 billion tokens leave the
-short-context scores where they were. The cloze mean and the 8-shot score
-change by less than their intervals, and the bits per byte on general
-text by tenths of a percent. On MATH-500 the completion score rises by 5
-points, with an interval that reaches down to 1. The chat column jumps
-from 0 to 65%, and this is not a jump in ability. At the end of stage 3
-the model answers a chat question by thinking without end, and 99% of its
-replies are cut. One stage later it closes the block and answers. The
-format was learned here, and the 8-shot column shows that the arithmetic
-was there before.
+*The long-context stages.* These 100 billion tokens leave the cloze mean
+and the 8-shot score of GSM8K where they were: both change by less than
+their intervals. The bits per byte on general text rise by tenths of a
+percent. On MATH-500 the completion score rises by 5 points, with an
+interval that reaches down to 1. The chat column jumps from 0 to 65%, and
+this is not a jump in ability. At the end of stage 3 the model answers a
+chat question by thinking without end, and 99% of its replies are cut.
+One stage later it closes the block and answers. Why should a longer
+window teach a model to stop thinking? We cannot tell from outside, but
+the window is an unlikely teacher. Both long-context stages also raised
+the share of mathematics, code and reasoning data in their mixture
+:cite:`Bakouch.Patino.Lozhkov.ea.2025`, and reasoning data had entered
+the recipe only one stage earlier. In which format it came, the published
+description does not say. What we can say is that the format was learned
+here, and the 8-shot column shows that the arithmetic was there before.
 
 *The reasoning stage.* On general text the last stage is expensive. The
-cloze mean falls by 7 points, and each of the six tasks falls, by 5 to 10
-points (the thin lines of the plot). Bits per byte rise by about 30% on
-web text and on papers and by about 70% on the book, the same sections
-whose loss our arm A raised by 7%. On the traces, which the stage has
-shown the model four times, they fall by 30%.
+cloze mean falls by 7 points, and each of the six tasks falls, by about 5
+to 10 points (the thin lines of the plot). Bits per byte rise by about
+30% on web text and on papers and by about 70% on the book, the same
+sections whose loss our arm A raised by 7%. On the traces, which the
+stage has shown the model four times, they fall by 30%.
 
 What did the stage give in return? In the completion format GSM8K rises
 by 7 points. In the chat format it does not rise: 72% before and 68%
@@ -1235,34 +1326,35 @@ after, a difference whose interval contains zero. The other columns say
 why. The median reply has grown from about 800 tokens to about 2,500, and
 the share of cut replies from 7% to 30%. Of the replies that do finish,
 about 96% are right, against 77% before. With forced answers the accuracy
-rises from 83% to 92%, and this change of 9 points is resolved. The model
-has learned to think three times as long. On grade-school problems and
-within 4,096 tokens that is of no use, and the model needs to be told to
-stop. On the harder problems of MATH-500, with twice the budget, the
-longer thinking counts: the chat score rises by 12 points and the forced
-score by 14, while the completion score stays where it was.
+rises from 83% to 92%, and this change of 9 points is resolved.
+
+The model has learned to think three times as long. On grade-school
+problems and within 4,096 tokens that is of no use, and the model needs
+to be told to stop. On the harder problems of MATH-500, with twice the
+budget, the longer thinking counts: the chat score rises by 12 points and
+the forced score by 14, while the completion score stays where it was.
 
 A budget is therefore part of a score. The same two checkpoints are tied,
 or 9 points apart, or 12, depending on the task and on what is done with
 a reply that is still thinking when its tokens run out. The decoding
-belongs to the score as well: under greedy decoding, which we tried
-first, the same comparison on GSM8K gave a resolved loss of 15 points. A
-comparison of
+belongs to the score as well. With greedy decoding in place of sampling,
+in a run that we do not show, the same comparison on GSM8K came out as a
+loss of 15 points with an interval that excluded zero. A comparison of
 reasoning models that does not state budget, decoding and the treatment
 of cut replies has not said what it measured.
 
 Set beside our four arms, the reasoning stage looks familiar. It is the
-one stage of :numref:`tab_lm_cpt_stages` without general text, and it is
-the one stage that lost on general text. The third stage, with 63% web
-text, lost nothing while it added mathematics. Arms A and B showed the
-same contrast in small, and they are the evidence for what replay does,
-because they differ in nothing else. The trajectory cannot tell us that
-replay would have spared SmolLM3 this loss, since nobody ran the stage
-twice. Nor is the loss a price of reasoning data as such. Olmo 3 put
-thinking traces and instruction data, 8% and 6% of the tokens, into a
-stage with a third of general text. Its authors report that the base
-model then scored better on every one of their measures than without them
-:cite:`OLMo3.2025`.
+one stage of SmolLM3 without general text, and the one whose loss on
+general text is more than a fraction of a percent. The third stage, with
+63% web text, lost nothing while it added mathematics. Arms A and B
+showed the same contrast on a small scale, and they are the evidence for
+what replay does, because they differ in nothing else. The trajectory
+cannot tell us that replay would have spared SmolLM3 this loss, since
+nobody ran the stage twice. Nor is the loss a price of reasoning data as
+such. Olmo 3 put thinking traces and instruction data, 8% and 6% of the
+tokens, into a stage with a third of general text. Its authors report
+that the base model then scored better on every one of their measures
+than without them :cite:`OLMo3.2025`.
 
 ### Calibration
 
@@ -1275,8 +1367,8 @@ training.
 
 The tool is the temperature of :numref:`subsec_lm_hf_generate`, a
 constant by which the logits are divided before the softmax. A
-temperature above one flattens every prediction and one below one
-sharpens it. No temperature changes the order of the tokens, so it can
+temperature above one flattens every prediction, and a temperature below
+one sharpens it. No temperature changes the order of the tokens, so it can
 repair confidence and nothing else. Whether there is confidence to repair
 shows in two averages over a text: the loss, which is the surprise that
 the model meets, and the entropy of its predictions, which is the
@@ -1328,12 +1420,13 @@ After the stage the model expects 1.66 nats of surprise per token of web
 text and meets 2.88. On the book it expects 0.98 and meets 2.94. This is
 overconfidence on a large scale, and a higher temperature does help: 1.25
 on web text and 1.5 on the book. But it takes back only a quarter to a
-third of the rise. The rest is ranking. The most probable token is right
-46% of the time on web text, where it was right 52% of the time before,
-and no temperature changes which token comes first. Both readings were
-true, then, and we can give their sizes. Of the loss that the reasoning
-stage cost on general text, up to a third is misplaced confidence, which
-a single number repairs, and the larger part is knowledge.
+third of the rise. The rest is beyond the reach of one temperature, and
+much of it is ranking. The most probable token is right 46% of the time
+on web text, where it was right 52% of the time before, and no
+temperature changes which token comes first. Both readings were true,
+then, and we can give their sizes. Of the loss that the reasoning stage
+cost on general text, a quarter to a third is confidence that a single
+number repairs. The larger part is not.
 
 Where does the confidence come from? The last row answers. On the traces
 the model has a loss of 0.71 and an entropy of 0.70 after the stage: on
@@ -1393,41 +1486,37 @@ happen to be hard ones for that checkpoint, and one near miss among four
 intervals of 95% is no cause for alarm. What the cell establishes is
 narrower and firmer: the stored replies can be generated again.
 
-The authors of SmolLM3 found one more cost of the reasoning stage, one
-that our instruments could not see. The model had become worse at using
-long inputs. They traced this loss to the reasoning stage and released a
+One cost of the reasoning stage escaped every instrument of this section.
+The authors of SmolLM3 found that the model had become worse at using
+long inputs. They traced the loss to the reasoning stage and released a
 weighted average of two checkpoints to undo it
 :cite:`Bakouch.Patino.Lozhkov.ea.2025`. The ability in question was only
 one stage old. It came from the 100 billion tokens of the long-context
 stages, and :numref:`sec_lm_long_context` runs such a stage on the
-reference model. Of those stages we have measured only what they left
-alone. What they taught, the use of a window sixteen times as long, we
-have not tested at all.
+reference model. Of those stages we have measured what they left alone
+and the chat format that appeared in them. What they were for, the use of
+a window sixteen times as long, we have not tested at all.
 
 ## Summary
 
 A finished model that is continued on new text learns the new domain
-quickly and forgets general text at the same time. We measure the two as
-gain and forgetting, differences of held-out losses against the base
-model with intervals over documents. A continued run starts with a cold
-optimizer and a learning rate that has to rise again. Both raise the old
-loss in the first steps; warmup softens the start and stored moments
-remove it, but the forgetting that follows comes from the data and stays.
-In a quadratic model the gain is a concave function of the forgetting, so
-small moves are nearly free, and replay beats stopping early whenever the
-old loss is steeper in some directions than in others. On Qwen3-0.6B-Base
-a quarter of replay kept 97% of the gain on reasoning traces with a fifth
+quickly and starts to forget general text within its first steps. We
+measured the two as gain and forgetting, differences of held-out losses
+against the base model with intervals over documents. How much is
+forgotten depends on the directions in which the model moves, and replay
+tells the optimizer which directions are costly: on Qwen3-0.6B-Base a
+quarter of replay kept 97% of the gain on reasoning traces with a fifth
 of the forgetting, and did better on both counts than a tenfold lower
-learning rate. What the arms learned was the chat format of their data:
-more than 50 points on GSM8K in that format and none in the format of a
-base model. A suite of cloze tasks moved by no more than two seeds
-differ. A model that has seen chat-formatted text must be evaluated with
-stops at the prompt's delimiter, the end of the document and the chat
-markers. The public stages of SmolLM3 show the same trade-off at full
-size. The one stage without general text raised the bits per byte of
-general text by 30 to 70%, at most a third of it through overconfidence
-that a temperature repairs. In the chat format its gain in reasoning
-showed only where the longer thinking had the budget.
+learning rate. The schedule matters at the start, where a cold optimizer
+needs warmup or its stored moments, but no schedule took back what the
+data had caused. What the arms learned was a format in which to use what
+the model knew, and it took the right instruments to see that: losses
+where a cloze suite moved by no more than two seeds differ, and for
+generated answers a stated budget, decoding and list of stops. The public
+stages of SmolLM3 show the same trade-off at full size, where the one
+stage without general text raised the bits per byte of general text by 30
+to 70%, a quarter to a third of it through overconfidence that one
+temperature repairs.
 
 ## Exercises
 
@@ -1474,14 +1563,15 @@ showed only where the longer thinking had the budget.
     1. Two runs differ tenfold in their peak rate. Which ratio of their
        bumps does each regime predict? We measured between 3 and 4. What
        does this say about the bump of our arms?
+   :exlabel:`ex_lm_continued_pretraining-warmup`
 
 1. **The first step of a cold restart.** AdamW starts with both moments at
    zero and with bias correction.
     1. Show that the first update moves every weight by $\eta$ in the
        direction opposite to the sign of its gradient, as long as the
        gradient is large against $\epsilon$.
-    1. In the stable phase of the reference run the RMS of an update was
-       somewhat below 0.23 times the learning rate
+    1. In the stable phase of the reference run the RMS of an update was a
+       little less than a quarter of the learning rate
        (:numref:`sec_lm_reference_model`). By which factor is the first
        step of the arm `cold` larger than a step of that phase? Name a
        second property, apart from its size, in which this step differs
@@ -1509,9 +1599,9 @@ showed only where the longer thinking had the budget.
        which direction the best temperature lies, and say why the grid
        cannot show it.
     1. Temperature scaling is the standard repair for a miscalibrated
-       classifier :cite:`Guo.Pleiss.Sun.Weinberger.2017`. It took back at
-       most a third of the loss that the reasoning stage cost on general
-       text. Describe a model for which it would take back all of it, and
+       classifier :cite:`Guo.Pleiss.Sun.Weinberger.2017`. It took back a
+       quarter to a third of the loss that the reasoning stage cost on
+       general text. Describe a model for which it would take back all of it, and
        one for which it would take back nothing.
    :exlabel:`ex_lm_continued_pretraining-calibration`
 
@@ -1551,12 +1641,15 @@ showed only where the longer thinking had the budget.
        them against $r$ with their intervals. Does the forgetting fall
        fastest at small shares, as the model says? Is the arm at
        $r = 0.5$ still above the chord of the others at equal total
-       tokens, and at equal domain tokens?
+       tokens, and at equal domain tokens? For the second comparison read
+       the losses of arm A from `t1.logs` at the step where its
+       `domain_tokens` match those of the replay arm at its end. The logs
+       hold the three losses of every arm at every fifth step.
 
 1. **A stage for long inputs.** The long-context stages of SmolLM3 left
-   its short-context scores unchanged, and its reasoning stage lowered
-   them. Design a stage that teaches the reference model windows of 16K
-   tokens with the three choices of this section.
+   its cloze scores unchanged, and its reasoning stage lowered them.
+   Design a stage that teaches the reference model windows of 16K tokens
+   with the three choices of this section.
     1. Which share of the stream should be long documents, and which
        short replay? What would each extreme cost?
     1. From which state would you start, and with which schedule?
@@ -1586,7 +1679,7 @@ ten-millionth of its pretraining tokens:
 
 ::: {.d2l-note .rule}
 The new domain is learned quickly, the loss on old text rises at once, and
-six multiple-choice tasks see neither. Two decisions are ours: the learning
+six multiple-choice tasks see none of it. Two decisions are ours: the learning
 rate, which has to start again, and the data, where a share of old text
 (*replay*) decides how much is forgotten.
 :::
@@ -1604,9 +1697,7 @@ its AdamW moments are not in the files.
   keeps the first moves small.
 - **The rate itself:** at a constant rate $\eta$ the weights fluctuate
   around a minimum. For SGD on a quadratic the loss exceeds its minimum by
-
-$$\mathbb{E}[\ell] - \ell^* \approx \frac{\eta\,\textrm{tr}\,\boldsymbol{\Sigma}}{4b}$$
-
+  $$\mathbb{E}[\ell] - \ell^* \approx \frac{\eta\,\textrm{tr}\,\boldsymbol{\Sigma}}{4b}$$
 - **Prediction:** early in a continued run the loss on the *old* data
   rises, and more at a higher peak rate. This is the *re-warm bump*.
 
@@ -1628,10 +1719,9 @@ ends at a fraction $s$ of the way.
 - **Forgetting** (rise of the general loss, as a fraction of its value at
   $s = 1$): $\phi = s^2$. **Gain** (fall of the domain loss, normalized
   alike): $\gamma = 2s - s^2$.
-- **Frontier**, free of both curvatures and of the distance:
-
-$$\gamma = 2\sqrt{\phi} - \phi$$
-
+- **Frontier**, the largest gain at a given forgetting, free of both
+  curvatures and of the distance:
+  $$\gamma = 2\sqrt{\phi} - \phi$$
 - **Concave**, with slope $1/\sqrt{\phi} - 1$: a tenth of the way gives 19%
   of the gain for 1% of the forgetting, half the way 75% for 25%.
 
@@ -1653,10 +1743,10 @@ an average of the two optima, each weighted by its share and its curvature.
 - **Example:** the general loss has curvatures 10 and 0.1, the domain loss
   1 and 1, and the domain optimum is $(1, 1)$.
 - **Replay at $r = 0.25$:** the steep weight goes 23% of the way, the flat
-  one 97%.
-- **Stopping early** moves both weights by the same fraction.
+  one 97%. **Stopping early** moves both by the same fraction.
 - **At a forgetting of 0.2:** replay has 0.66 of the possible gain,
   stopping early 0.36.
+- **Frontier:** no point has more gain than replay at the same forgetting.
 :::
 
 ::: {.col .fig}
@@ -1706,17 +1796,38 @@ and gets through three quarters as many.
 @!continued-pretraining-estimator-check
 :::
 
+::: {.slide title="A Reasoning Trace Is One Conversation"}
+[Four runs]{.kicker}
+
+Every training document is a chat conversation. One of the shortest, with
+most of its working left out:
+
+- **User turn:** `<|im_start|>user`, the question (Alex has 4 new shirts,
+  Joe has 3 more than Alex, Ben has eight more than Joe; how many has
+  Ben?), then `<|im_end|>`.
+- **Assistant turn:** `<|im_start|>assistant`, then `<think>` and the
+  working, hundreds to thousands of tokens of it in a long trace.
+- **End:** `</think>`, the boxed answer 15 and `<|im_end|>`.
+
+::: {.d2l-note}
+The model learns this tail along with the reasoning. Every document closes
+its think block, because a model trained on traces that were cut off writes
+replies that never finish thinking.
+:::
+:::
+
 ::: {.slide title="The Data: Long Traces and Short Solutions"}
 [Four runs]{.kicker}
 
 @!continued-pretraining-data
 
 - **60% of the tokens** are complete traces of at most 8,192 tokens from
-  OpenThoughts3-1.2M. **40%** are short solutions that Qwen3-8B wrote for
-  the human-written training problems of GSM8K, MATH and AQuA-RAT, kept
-  only when the answer matched the reference.
-- **Every document closes its think block.** Documents that share 13 words
-  in a row with a test problem of GSM8K or MATH-500 are dropped.
+  OpenThoughts3-1.2M, where QwQ-32B wrote 16 solutions to each of 75,000
+  questions. **40%** are short solutions that Qwen3-8B wrote for the
+  human-written training problems of GSM8K, MATH and AQuA-RAT, kept only
+  when the answer matched the reference.
+- **Filter:** documents that share 13 words in a row with a test problem of
+  GSM8K or MATH-500 are dropped.
 - **Three evaluation sets:** held-out traces (the new domain), FineWeb-Edu
   (general text), and held-out sections of this book, on which no arm trains.
 :::
@@ -1782,21 +1893,22 @@ Look for it whenever a model that has seen chat-formatted text is asked
 with a plain prompt.
 :::
 
-| | Olmo 3: base model after a stage with chat markers | this section: an earlier version of the arms |
+| | Olmo 3: base model after a stage with chat markers | this section: the four arms |
 |---|---|---|
-| symptom | chat markers written at inference | 13 to 26% of 8-shot replies ended at a chat marker |
-| scorer | answers could no longer be parsed | read only the text before the first marker |
-| GSM8K | 49 → 0 | no score changed when stops were added |
-| leaked replies | not reported | no less accurate than the others |
-| remedy | markers removed from the data | stops added, the check kept |
+| symptom | chat markers written at inference | up to 3% of 8-shot replies end at a chat marker |
+| stops and scorer | answers could no longer be parsed | generation stops at the marker; the text before it is scored |
+| GSM8K | 49 → 0 | 8-shot 2 to 4 points lower, intervals contain zero |
+| leaked replies | not reported | 1 to 16 of 500 per arm, too few to stand apart |
+| remedy | markers removed from the data | stops at every chat marker, and the check kept |
 :::
 
 ::: {.slide title="GSM8K: a Format Learned, No Arithmetic Gained"}
 [Results]{.kicker}
 
 500 test problems. 8-shot: greedy, 256 new tokens. Chat: one user turn,
-sampled, 16,384 new tokens; a reply that is cut or leaves its think block
-open has no answer. Forced: such a reply is closed and asked for a number.
+16,384 new tokens, sampled (temperature 0.6, top-p 0.95, top-k 20); a reply
+that is cut or leaves its think block open has no answer. Forced: such a
+reply is closed and asked for a number.
 
 ::: {.d2l-note}
 In chat A, B and A′ gain 52 to 56 points and C gains 23. In the 8-shot
@@ -1821,10 +1933,10 @@ Bump: the largest rise of the web loss over its starting value in the first
 @!continued-pretraining-bump-table
 
 ::: {.d2l-note .warn}
-Ten times the rate gives three to four times the bump, not ten. Arms A and
-A′ end *above* their bump: the transient passes in a dozen steps, and what
-follows is forgetting. A decaying rate gives back what the rate took. What
-the data took, only data gives back.
+Ten times the rate gives three to four times the bump, not ten. Arm B, with
+the same rate and the same cold optimizer, has no bump: most of the early
+rise is forgetting. Arms A and A′ end *above* their bump, and the decay
+brings none of it back. What the data took, only data gives back.
 :::
 :::
 
@@ -1838,9 +1950,10 @@ the data took, only data gives back.
 - **B, 25% replay:** 97% of A's gain and 19% of its forgetting.
 - **C, a tenth of the rate:** gain 0.27, forgetting 0.05. B is better on
   both axes.
-- **Test:** a concave curve of runs without replay lies on or above the
-  dashed segments. B lies 0.08 nats above the segment at its own forgetting
-  (interval 0.07 to 0.09).
+- **From below:** a run without replay that forgets as little as B gains
+  less than C, so B lies at least 0.035 nats above the curve of such runs.
+- **From above:** a concave curve lies on or above the dashed segments, and
+  B lies 0.08 nats above its segment (interval 0.07 to 0.09).
 :::
 
 ::: {.col .fig}
@@ -1849,8 +1962,8 @@ the data took, only data gives back.
 :::
 
 ::: {.d2l-note}
-Replay beats every interpolation of the runs without it. The true curve may
-bulge above the segments, so the segments are a necessary test only.
+At equal forgetting a quarter of replay is worth between 0.035 and 0.08
+nats of gain over a run without it, where the whole gain is 0.3.
 :::
 :::
 
@@ -1865,16 +1978,17 @@ run.
 
 ::: {.d2l-note}
 At equal domain tokens the trace losses agree to within the seed spread:
-the 3% of gain that B lacks are its missing tokens. Arm A is caught at 24%
-of its peak rate, which flatters B by at most 0.01 nats.
+the 3% of gain that B lacks are its missing tokens. Arm A is caught three
+quarters into its run, at 24% of its peak rate, which flatters B by at most
+0.01 nats.
 :::
 :::
 
 ::: {.slide title="A Suite Moves by as Much as a Seed"}
 [Results]{.kicker}
 
-Change of the mean accuracy on six multiple-choice tasks against the base,
-items resampled in pairs:
+Change against the base of the mean accuracy on the cloze suite, six
+multiple-choice tasks scored by likelihood; items resampled in pairs:
 
 @!continued-pretraining-suite-deltas
 
@@ -1889,22 +2003,23 @@ say how much the checkpoint owes to its seed.
 ::: {.slide title="Cold Restart, Warmup and Branch"}
 [Small scale]{.kicker}
 
-The reference model (138M parameters) is continued on the traces for 12M
-tokens. The saved state is that of step 5,100 in its constant phase, at the
-peak rate of $6 \times 10^{-4}$.
+The reference model (138M parameters) is continued on long traces for 12M
+tokens. The saved state is that of step 5,100 in its constant phase, before
+the decay, at the peak rate of $6 \times 10^{-4}$.
 
 ::: {.d2l-note .warn}
 Fresh moments cost 0.6 nats at the first step and 0.2 nats at the end; the
 largest gap between two seeds is 0.035 nats. Never restart a decayed
-checkpoint at its old peak rate. Warm up, or branch.
+checkpoint at its old peak rate. Warm up, or branch with the moments. The
+branch avoids the shock, but it does not forget less than arm A.
 :::
 
-| arm | start | rise of the web loss at step 1 | web loss at the end |
+| arm | start | bump of the web loss | web loss at the end |
 |---|---|---|---|
-| A, three seeds | final checkpoint, 10 steps of warmup to $3 \times 10^{-4}$ | no bump | 3.57 to 3.58 |
+| A, three seeds | final checkpoint, 10 steps of warmup to $3 \times 10^{-4}$ | none | 3.57 to 3.58 |
 | `cold` | final checkpoint at $6 \times 10^{-4}$, no warmup, fresh moments | 0.94 nats | 3.91 |
 | `cold-plateau` | weights of the saved state, fresh moments | 0.62 nats | 3.88 |
-| `branch` | the saved state with its moments | no bump | 3.68 |
+| `branch` | the saved state with its moments | none | 3.68 |
 :::
 
 ::: {.slide title="Mid-Training: Two Operations under One Name"}
@@ -1917,7 +2032,7 @@ checkpoint on a shifted mixture with a schedule set anew.
 | stage | tokens | general text | chat markers |
 |---|---|---|---|
 | Llama 3, annealing experiments | 40B | 70% default mixture | not stated |
-| OLMo 2, stage 2 | 50B to 300B | nearly all filtered web | not stated |
+| OLMo 2, stage 2 | 50B to 300B | about half web, plus papers | not stated |
 | Qwen3, stage 2 | about 5T | not published | not published |
 | Olmo 3, stage 2 | 100B | a third web and papers | tested and removed |
 | SmolLM3, stage 3 | 1.1T | 63% web | not stated |
@@ -1944,8 +2059,8 @@ per byte; "n.r." marks an interval that contains zero.
 
 | transition | cloze | GSM8K 8-shot | GSM8K chat | bits per byte, general text |
 |---|---|---|---|---|
-| stage 1 → 2 (math 3% → 10%) | +1.3 | +22 | 0 | under 1% on web and papers, book −3% |
-| stage 2 → 3 (decay, math 13%) | +2.5 | +29 | 0 | −2 to −7% |
+| stage 1 → 2 (math 3% → 10%) | +1.3 | +22 | n.r. | under 1% on web and papers, book −3% |
+| stage 2 → 3 (decay, math 13%) | +2.5 | +29 | n.r. | −2 to −7% |
 | stage 3 → 32K window | n.r. | n.r. | +65: the format appears | under +0.5% |
 | 32K → 64K window | n.r. | n.r. | +7 | under +0.3% |
 | 64K → reasoning stage | −7.0 | +7 | n.r. | +28 to +71% |
@@ -1956,8 +2071,8 @@ per byte; "n.r." marks an interval that contains zero.
 
 ::: {.d2l-note .warn}
 State the budget, the decoding and the treatment of cut replies, or a
-comparison of reasoning models has not said what it measured. Under greedy
-decoding the first row read −15 points, resolved.
+comparison of reasoning models has not said what it measured. The changes
+are paired differences, computed before rounding.
 :::
 
 | | before | after the reasoning stage | change |
@@ -1966,7 +2081,7 @@ decoding the first row read −15 points, resolved.
 | replies cut at that budget | 7% | 30% | median reply 800 → 2,500 tokens |
 | GSM8K chat, forced answers | 83% | 92% | +9 |
 | MATH-500 chat, 8,192 tokens | 72% | 83% | +12 |
-| MATH-500, 4-shot completion | 43% | 43% | −1, interval contains zero |
+| MATH-500, 4-shot completion | 43% | 43% | none resolved |
 | cloze mean | 68.8% | 61.8% | −7.0 |
 :::
 
@@ -1984,8 +2099,8 @@ are equal, no temperature helps.
 - **After:** 1.66 expected and 2.88 met on web text; 0.98 and 2.94 on the
   book. The best temperature, 1.25 and 1.5, takes back a quarter to a third
   of the rise.
-- **The rest is ranking:** the top prediction is right 46% of the time on
-  web text, down from 52%.
+- **Much of the rest is ranking:** the top prediction is right 46% of the
+  time on web text, down from 52%.
 - **On its training traces** the model is calibrated (0.71 and 0.70).
 :::
 
@@ -2012,7 +2127,7 @@ are equal, no temperature helps.
 its state at 80M tokens, where it is still in mid-decay at a higher rate
 than the finished arm. (3) The temperature with the lowest loss and the
 loss there, and the top-1 accuracy before and after: what the temperature
-takes back was confidence, the rest is ranking.
+takes back was confidence, and a lower top-1 accuracy is lost ranking.
 :::
 :::
 
@@ -2021,7 +2136,7 @@ takes back was confidence, the rest is ranking.
 
 | choice | what it does | measured here |
 |---|---|---|
-| warmup | softens the cold first steps | no bump with 10 steps; a cold restart costs 0.94 nats in one step |
+| warmup | softens the cold first steps | small scale: no bump with 10 steps, 0.94 nats in one step without |
 | stored moments | remove the cold start | 0.6 nats at step 1 and 0.2 nats at the end |
 | peak rate | more gain, more forgetting | 10 times the rate: gain 0.27 → 0.31, forgetting 0.05 → 0.21 |
 | replay share | spares the directions in which the old loss is steep | 25%: 97% of the gain, 19% of the forgetting |

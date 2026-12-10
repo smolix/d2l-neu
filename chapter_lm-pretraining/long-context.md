@@ -1,43 +1,38 @@
 # Long-Context Training
 :label:`sec_lm_long_context`
 
-<!-- Author brief, copied verbatim from the Language Models part plan
-(docs/llm/language_models_part_plan.md, "4.5 Long-Context Training · T2").
-Blueprint: docs/llm/blueprints/ch04_pretraining.md section 4.6.
-The plan is a specification, not book text; this comment is replaced
-when the section is written.
+The reference model of :numref:`sec_lm_reference_model` has read three
+billion tokens and never more than 4,096 of them at a time. We write 4K for
+this length, and 8K and 16K for its multiples. Most of what the model read
+was shorter still: the median document of its corpus is a web page of some
+six hundred tokens. A novel has eighty thousand or more. Suppose that we
+want the model to read a few chapters of a novel at once, say 16K tokens.
+What has to change?
 
-**Idea:** A longer window is trained in stages on data that needs it, and measured on tasks that need it, because perplexity at a length is not use of that length.
-**Opening:** After the RoPE extension of `sec_positional-information` the reference model accepts 16K tokens, and a cell shows its loss by position bucket flat beyond 4K while a recall probe that asks for a value stored 12K tokens earlier sits at chance. The reader knows which frequencies interpolation compresses and why YaRN leaves the fast pairs alone; what remains is the training and the measurement. The closing question is the road from 16K to a million tokens.
-**Teaches:**
-- Progressive length schedules (a stage at 8K before 16K; the attention share of FLOPs rises from 0.45 at 4K to 0.77 at 16K, so the schedule saves compute as well as helping optimization) and the learning-rate recipe for extension (a low constant rate with a short decay).
-- Data with real long-range dependencies: books and long papers mixed half and half with short replay under document masks, against concatenated unrelated documents that teach no long-range dependence and cost 2.3 times the FLOPs per token.
-- Effective context measured three ways at 4K, 8K, 12K and 16K: perplexity by position bucket, a synthetic recall task over a length-by-depth grid (RULER's design), and the long-context gain on repeated rare words (the loss drop from the distant occurrence); effective context as the largest length whose lower confidence bound clears a threshold; natural tasks (HELMET) stated as the next tier, not run.
-- The gap to the million-token flagships and what closes it, in one paragraph: sparse and linear mixing (14.5, 14.6), context parallelism (6.5), and KV tiers (5.4, 13.6); no new experiment.
-**Derivation:** none (position interpolation, NTK-aware scaling and YaRN are restated, not re-derived). The one small computation kept: the attention share $a(T)$ of $F(T) = 6N_{\textrm{mm}} + 12LdT$ for the reference model gives $F = 1.51$, $2.19$ and $3.55$ GFLOP per token at 4K, 8K and 16K, so 40M of 100M tokens spent at 8K save 15% of the stage's compute; checked against `FlopCounterMode` within 3%.
-**Notebook:**
-1. Question: extended from 4K to 16K with interpolation and with YaRN on long-dependency data, which scheme keeps more of the 4K accuracy, and does perplexity or recall say so first?
-2. Model and data: the reference model's final checkpoint (`lm-r2-s6000`) with `d2l.rope_inv_freq(scheme=...)` and `rope_mscale=d2l.yarn_mscale(4)` on PG-19 books (`deepmind/pg19`, Apache-2.0, public-domain texts) plus long peS2o papers, half long and half FineWeb-Edu replay with document masks; three trained arms of 100M tokens at $T = 16384$: interpolation, YaRN, and YaRN progressive (40M tokens at 8K with scale 2, then 60M at 16K with scale 4); peak learning rate 1e-4, warmup 20, constant, final 15% linear to zero; batch 262,144 tokens, micro-batch 2; about 2.1 to 2.7 h on one A100 40 GB plus 30 minutes of evaluation (fallback 50M tokens per arm). Zero-shot cells for each scheme precede training. T1: the `t1` checkpoint from 1K to 4K with 16M tokens per arm (`lm-pg19-30m`, `lm-fwedu-replay-12m`), three seeds for interpolation and YaRN.
-3. Check: `d2l.rope_inv_freq` at scale 1 returns the base frequencies to `1e-7`; interpolation by position scaling equals dividing the frequencies by $s$; YaRN's ramp gives the expected pair counts (9 interpolated, 12 blended, 11 untouched for the reference model's 32 pairs at 4K); the frequencies match Hugging Face's `rope_utils` YaRN initialization with `truncate=False` to `1e-6`; an oracle copier scores 100% on the recall task at every length; the bucketed losses average to the overall loss to `1e-6`.
-4. Claim that survives noise: YaRN keeps more of the 4K perplexity and recall at 16K than interpolation, stated with the T1 three-seed interval and the T2 single run's item bootstrap labelled "single run"; perplexity recovers before recall and before the long-context gain, so perplexity overstates effective context; the progressive arm's standing against one-shot is reported without a presumed direction.
-5. Reused: `d2l.pretrain`, `d2l.PackedStream`, `d2l.load_reference_model`, `d2l.score_choices` (1.4) for the recall candidates, `d2l.paired_bootstrap`; a RULER single-needle cross-check on `Qwen/Qwen3-1.7B` at 4K to 16K as an optional cell (its KV cache at 32K is 3.8 GB).
-**Figures:** `fig_lm_length_schedule` (the two-stage schedule and the data mixture per stage); `fig_lm_effective_context` (plot: recall over the length-by-depth grid for the two schemes, with the effective-context threshold); `fig_lm_lc_ppl_position` (plot: loss by position bucket, zero-shot and trained).
-**Restate / forward:** `sec_positional-information` (`subsec_pos-context-extension`: only the slow RoPE pairs meet new angles beyond the training length; interpolation compresses all frequencies, YaRN compresses only the slow ones and adds an attention temperature; the NTK-aware base change is the exercise there). Forward: 14.5 (learned sparse attention as what makes a million tokens affordable).
-**Exercises:** 5 to 7. Derive: the attention-entropy change under the YaRN temperature; the number of pairs that complete a rotation within 4K (23 of 32) and the overhang of NTK-aware scaling for the slowest pair. Measure: recall against needle depth at each length; the long-data share at $\{0, 25, 50, 75, 100\}$%. Open: 32K with scale 8 from the 16K checkpoint, and whether the recall threshold moves.
-**Writer notes:**
-- "Scored on RULER-style and document-QA tasks" is implemented as the synthetic recall grid plus the long-context gain; a document-QA family would need an evaluation set the part does not own (HELMET is stated, not run). Do not reuse another model's effective-context threshold; thresholds (recall at least 0.5, gain positive) are protocol parameters.
-- Pitfalls: serving with a different scaling than training (store the scheme and scale in the checkpoint config; `lm-r2-16k-pi` and `lm-r2-16k-yarn` carry it, Chapter 12 loads one); applying the YaRN temperature twice (`rope_mscale` and the softmax scale); YaRN's $\alpha = 1$, $\beta = 32$ were tuned on Llama's head dimension 128 and the reference model has 32 pairs, so report `rope_mscale=1` as well if the temperature hurts; a recall task with several correct answers.
-- Risk: a 138M model may show no usable recall at 16K. Fallback ladder: recall at 4K, 6K and 8K; more tokens at 8K; report perplexity and gain only and say recall was at chance. Verify the task with the oracle copier and a model trained from scratch at 4K first.
-- Hugging Face's `rope_utils` rounds the ramp edges to integer pair indices by default (`truncate=True`); the check prints the difference and passes with `truncate=False`.
-- Do not re-teach: RoPE and the three extension schemes (`sec_positional-information`, positional-information.md:730-830 and the exercise at :990), online softmax (`sec_attention-at-scale`) and sliding windows (`sec_windowed-linear-attention`). New here: schedules, data, the three measurements, the trained comparison.
-- Blueprint: ch04 §4.6 (four schemes including NTK-aware, D1's pair arithmetic with checks (a) to (g), D2, the evaluation families E1 to E3, `tab_lm_lc_recipes`). The NTK-aware trained arm is an exercise; the zero-shot cells stay, and the section adds the million-token paragraph.
-**Sources:**
-- Papers: [How to Train Long-Context Language Models (Effectively)](https://arxiv.org/abs/2410.02660) (data and schedule choices measured on downstream tasks); [YaRN](https://arxiv.org/abs/2309.00071) (the scheme and its temperature; restated); [Extending Context Window of Large Language Models via Positional Interpolation](https://arxiv.org/abs/2306.15595) (position interpolation; restated); [RULER](https://arxiv.org/abs/2404.06654) (synthetic tasks over length and depth); [HELMET](https://arxiv.org/abs/2410.02694) (application-oriented long-context evaluation); [Lost in the Middle](https://arxiv.org/abs/2307.03172) (position sensitivity of retrieval); [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783) (staged context extension in a production recipe).
-- Code and documentation: [HELMET code](https://github.com/princeton-nlp/HELMET) (task construction for the next evaluation tier); [FlexAttention API](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html) (document masks at 16K).
-- Courses, tutorials and blogs: [SmolLM3 blog](https://huggingface.co/blog/smollm3) (a documented long-context extension stage with its data mixture).
--->
+In the code, almost nothing. The model encodes positions by rotations, and
+:numref:`subsec_pos-context-extension` showed that rescaling the rotation
+angles lets a trained model accept inputs longer than any it was trained
+on. That takes one line, and the model then *accepts* 16K tokens. Whether
+it *uses* them is another question, and this section is about telling the
+two apart.
 
-<!-- Placeholder (prose): opening. The reader has the reference model, trained at 4K, and the RoPE extension schemes of subsec_pos-context-extension. Scaled by interpolation, the model accepts 16K tokens; the cell shows, unscaled at 4K, needle recall 128-256 tokens back against 2-4K back (claim 1b, the opening's contrast: the base retrieves near and not across its own trained window: lower Wilson bound 128-256 back at least 0.5, upper bound 2-4K back below 0.5; otherwise the opening uses the 16K contrast alone), then with PI at 16K the loss by position bucket, recall 128-256 back with the query at 16K (whether PI zero-shot still copies at short range at all) and recall 8-16K back. Opening question: extended from 4K to 16K with interpolation and with YaRN on long-dependency data, which scheme keeps more of the 4K accuracy, and does perplexity or recall say so first? The opening states claims 1 and 1b from this cell as measured; their readings are in the placeholder after it. -->
+Three numbers are easily confused here: the window that a model accepts,
+the window on which it was trained, and the distance across which it can
+find something that it has read. Model cards state the first. A reader who
+hands the model a long document cares about the third. The usual evidence
+for a successful extension is a loss that stays low at the new positions,
+and the idea of this section is that such a loss speaks only to the first
+number. It shows that the model tolerates the positions. Whether the model
+draws on distant tokens has to be asked directly, with a task that cannot
+be solved without them.
+
+:numref:`sec_lm_continued_pretraining` continued a finished model on new
+data. Here we continue one at a new length, and we go from the cheapest
+experiment to the most expensive. First we rescale the positions and train
+nothing. Then we ask what training at 16K costs and what data it needs,
+and we build three measurements of context, each with a test of the
+measurement itself. Finally we train the reference model at 16K in three
+ways and read the outcome with all three.
 
 ```{.python .input #long-context-imports}
 %%tab pytorch
@@ -53,6 +48,21 @@ from d2l import torch as d2l
 %%tab pytorch
 import pandas as pd
 ```
+
+Let us look at the model before we explain anything. The probe in the next
+cell is built later in the section, and for now it is enough to know what
+it asks. We hide eight lines of the form `key value` in a stretch of a
+book, and after the stretch we name one of the keys. The model is right if,
+among the eight values, it gives the highest score to the one that stood
+next to this key. A guess is right one time in eight. The cell first asks
+the unchanged model for values that lie 128 to 256 tokens back and for
+values 2K to 4K back, both inside its trained window. It then rescales the
+positions by a factor of four with the simplest scheme, position
+interpolation (PI), and looks at windows of 16K tokens. There it prints
+the loss in each quarter of the window and the share of values found 128
+to 256 tokens back and 8K to 16K back. The brackets are 95% Wilson
+intervals, the confidence intervals for a proportion that we used in
+:numref:`chap_lm_data`.
 
 ```{.python .input #long-context-opening}
 %%tab pytorch
@@ -81,11 +91,93 @@ print(f'reading: loss {"rising" if rising else "flat"} beyond 4K; recall '
       f'{side(near)} chance 128-256 back, {side(far)} chance 8-16K back')
 ```
 
-<!-- Placeholder (prose): reading of the opening: the window a model accepts, the window it was trained on and the distance it retrieves across are three numbers. Inside its trained window the base copies a value 128-256 tokens back and fails 2-4K back (as measured). With PI at 16K the loss beyond 4K stays flat (or rises; the cell decides from the bucket intervals); recall 128-256 back with the query at 16K says whether interpolation without training still copies at short range, and only if it does is chance-level recall 8-16K back a statement about distance (otherwise PI broke copying at every gap; state which, as measured). Perplexity at a length is not use of that length. Roadmap of the section: the schemes without training, what training needs (schedule, data), three measurements, the trained arms. Claims 1 and 1b, live half (cell 11 adds the paired interval of loss 12-16K minus 0-4K and 250-window recalls): claim 1 holds if the buckets are flat and recall 8-16K back is at chance, else "rises by x nats" or "above chance (k of n)"; claim 1b holds if the lower Wilson bound 128-256 back is at least 0.5 (reach, ruling (a)) and the upper bound 2-4K back is below 0.5 (resolved below reach), else "the base model retrieves across its window" if the 2-4K lower bound is at least 0.5, or "not resolved 2-4K back" if its interval contains 0.5, and the opening uses the 16K contrast alone. Word the 2-4K bin from its interval: "far below reach" (or "not detectable" if its lower bound is at most 0.25), and "at chance" only if the interval contains 12.5% (the smoke's lower bound sits just above it). -->
+The first line is about the model as it was trained. A value a few hundred
+tokens back is found about four times in five. A value in the far half of
+the window is found less than once in five, not far above the one in eight
+of a guess. The model does not retrieve across the window on which it was
+trained, so the second of our three numbers already exceeds the third.
+
+The other lines are about the rescaled model. Its loss is the same in all
+four quarters of the window, about 4.9 nats, and by the usual reading the
+extension has worked, since nothing gets worse beyond 4K. But two things
+are wrong. The unchanged model's loss on these books inside its own window
+is about 3.5 nats, as a table below will show, so the curve is flat at a
+level 1.4 nats worse than before. And where the unchanged model found four
+values in five at the short gap, the rescaled one finds about one in five,
+which the larger sample of a later table cannot tell from guessing. (The
+last line of the output is the cell's own verdict from the intervals of
+these hundred windows.) The failure 8K to 16K back therefore says nothing
+about distance. Interpolation without training has broken copying at every
+distance, and a loss curve can be flat at whatever level the model has
+been reduced to.
 
 ## Extension without Training
 
-<!-- Placeholder (prose): restate in one sentence subsec_pos-context-extension (only the slow pairs meet new angles beyond the trained length; PI compresses all frequencies, NTK-aware scaling raises the base, YaRN compresses only the slow pairs and adds a temperature on queries and keys). The function below computes the four sets of frequencies; YaRN's ramp runs over the pair index between the pair that turns beta = 32 times within L and the pair that turns alpha = 1 time. -->
+Rotary position embeddings (RoPE, :numref:`subsec_pos-rope`) split the
+queries and keys of a head of width $d_h$ into $d_h/2$ pairs of
+coordinates and rotate pair $m$ at position $i$ by the angle $i\omega_m$.
+The frequencies $\omega_m = 10000^{-2m/d_h}$ fall geometrically from one
+radian per token to about $10^{-4}$. An attention score then depends on
+the positions $i$ and $j$ only through the angles $(i - j)\,\omega_m$.
+
+Let $T_0$ be the trained window, $T$ the window we want and $s = T/T_0$
+the *scale*; here $T_0 = 4{,}096$ and $s = 4$. The trouble with a longer
+window is confined to the slow pairs. Pair $m$ turns
+$r_m = T_0\omega_m/2\pi$ times within the trained window. A fast pair has
+been round the circle many times, and no gap can show it an angle that it
+has not seen. A pair with $r_m < 1$ has seen only an arc, and a gap longer
+than $T_0$ takes it beyond that arc. The three schemes of
+:numref:`subsec_pos-context-extension` differ in which pairs they slow
+down.
+
+- *Position interpolation* :cite:`Chen.Wong.Chen.ea.2023` divides every
+  frequency by $s$. All gaps up to $T$ then produce angles that occurred
+  in training. The fast pairs are slowed with the rest, however, and they
+  are the ones that tell neighbouring tokens apart.
+- *NTK-aware scaling* raises the base from $10000$ to
+  $10000\,s^{d_h/(d_h-2)}$, which multiplies $\omega_m$ by
+  $s^{-2m/(d_h-2)}$. The fastest pair is unchanged, the slowest is divided
+  by $s$, and the others lie on a geometric curve between the two.
+- *YaRN* :cite:`Peng.Quesnelle.Fan.ea.2024` decides pair by pair from the
+  number of turns. Pairs that turn more than 32 times within $T_0$ keep
+  their frequency, and pairs that turn less than once are divided by $s$.
+  For the pairs between, a weight $\gamma_m$ rises from 0 to 1, linearly
+  in the pair index in the common implementations and in ours.
+
+In a formula, YaRN replaces the frequencies by
+
+$$
+\omega_m' = \omega_m \Bigl(1 - \gamma_m + \frac{\gamma_m}{s}\Bigr).
+$$
+:eqlabel:`eq_lm_lc_yarn`
+
+A pair with $\gamma_m = 0$ is left alone, and a pair with $\gamma_m = 1$
+is interpolated. YaRN has a second part. It multiplies queries and keys by
+$0.1\ln s + 1$, so every attention logit grows by the square of this
+factor, about 1.3 for $s = 4$, and the softmax becomes sharper. Its
+authors found the formula by fitting it on models without fine-tuning, and
+they relate it to the entropy of attention: a query in a longer window
+faces more keys, and a sharper softmax offsets the spreading of its
+weights (Exercise :exref:`ex_lm_long_context-temperature`). We call this
+factor the *scale on queries and keys*.
+
+For the reference model the pairs can be counted by hand. Its heads have
+width $d_h = 64$, hence 32 pairs with $\omega_m = 10000^{-m/32}$. Solving
+$T_0\omega_m/2\pi = r$ for the pair index gives
+
+$$
+m(r) = \frac{d_h}{2} \cdot \frac{\ln\bigl(T_0/(2\pi r)\bigr)}{\ln 10000},
+$$
+
+that is, $m(32) = 10.5$ and $m(1) = 22.5$. Pairs 0 to 10 turn more than 32
+times and are untouched, pairs 23 to 31 turn less than once and are
+interpolated, and the twelve pairs between them are blended. Note what
+$m(1)$ says about the model before any scaling: 23 of its 32 pairs
+complete a turn inside 4K, and only nine can ever meet a new angle.
+
+The function below returns the frequencies under each scheme. Its argument
+`L` is the trained window $T_0$ (in the text, $L$ counts blocks), and
+`alpha` and `beta` are the turn counts 1 and 32 that bound the ramp.
 
 ```{.python .input #long-context-rope-inv-freq}
 %%tab pytorch
@@ -120,7 +212,13 @@ def yarn_mscale(s):
     return 0.1 * math.log(s) + 1.0 if s > 1 else 1.0
 ```
 
-<!-- Placeholder (prose): the checks below: scale 1 gives the base frequencies for every scheme; interpolation is division by s; the YaRN pair counts for the reference model's 32 pairs at L = 4,096 (derived in the text); the temperature; and agreement with Transformers' YaRN initialization (whose default truncate=True rounds the ramp edges to whole pairs). The plot shows each scheme's frequency ratio per pair. Claim 2: the cell asserts the derived values (scale 1 and Transformers within 1e-6, interpolation exact, 9 / 12 / 11 pairs); there is no fallback. -->
+The next cell checks the function against what we have just derived. At
+scale 1 every scheme must return the base frequencies, interpolation must
+be a plain division, and YaRN must give 9 interpolated, 12 blended and 11
+untouched pairs. The last check compares our frequencies with the YaRN
+initialization of the Transformers library, which rounds the two ends of
+the ramp to whole pairs unless it is told otherwise. The plot shows
+$\omega_m'/\omega_m$ for each pair; the code writes $\theta$ for $\omega$.
 
 ```{.python .input #long-context-scheme-checks}
 %%tab pytorch
@@ -149,13 +247,42 @@ d2l.plot(torch.arange(d_head // 2), [pi / theta, ntk / theta, ratio],
          ylim=(0, 1.05), figsize=(4, 2.5))
 ```
 
-<!-- Placeholder (prose): zero-shot, the schemes only change which angles the model sees; whether a model uses 16K tokens is decided by training and measured below. -->
+All checks pass, and the scale on queries and keys is 1.14. The plot shows
+the three schemes side by side. PI is the horizontal line at a quarter,
+and YaRN is the ramp from one down to a quarter. NTK-aware scaling runs
+between them and is mildly wrong at both ends. It slows fast pairs that
+needed no change, and it compresses pairs 23 to 30 by less than $s$, so
+that they still leave their trained arc, pair 23 by 43% (Exercise
+:exref:`ex_lm_long_context-pairs`).
 
-## What the Training Needs
+Two warnings for practice. The scheme and the scale are part of the model.
+A checkpoint that was extended with one scheme and is served with another
+computes angles on which it was never trained, which is why the
+checkpoints of this section store both in their configuration. And the
+scale on queries and keys must enter once: an implementation that also
+lowers the temperature of the softmax sharpens twice.
+
+So far we have only changed which angles the model sees. What the model
+does with them is a matter of training and of measurement, and both need
+some preparation.
+
+## Schedule and Data
 
 ### The Cost of Length
 
-<!-- Placeholder (prose): the attention share a(T) of F(T) = 6 N_mm + 12 L H d_h T for the reference model (the dense count of the attention scores; kernels that skip the masked causal half do about half of that work, printed beside it); the ×2.35 of a 16K window holds for windows without document masks (one long document, or unrelated documents attended across); a progressive schedule (a stage at 8K before 16K) saves compute as well as easing optimization; the learning-rate recipe for extension (a low constant rate, fresh optimizer moments, a short final decay). Claim 3: the shares 0.45 / 0.62 / 0.77 and the 15% saving are exact arithmetic; the cell asserts the profiler ratio within 3%. Claim 10, cost half: the ×2.35 line. -->
+A longer window costs more per token. :numref:`sec_lm_reference_model`
+counted the training FLOPs per token as
+
+$$
+F(T) = 6N_{\textrm{mm}} + 12LHd_hT,
+$$
+
+where $N_{\textrm{mm}}$ is the number of weights in matrices that
+multiply, and the second term counts the attention scores of $L$ blocks
+with $H$ heads of width $d_h$. The first term does not depend on the
+window and the second grows in proportion to it. We write
+$a(T) = 12LHd_hT/F(T)$ for the *attention share* of the cost. The next
+cell evaluates $F$ and $a$ for the reference model at 4K, 8K and 16K.
 
 ```{.python .input #long-context-attention-share}
 %%tab pytorch
@@ -179,17 +306,91 @@ print('16K windows, no document mask: '
       f'×{cost[16_384] / cost[4096]:.2f} the FLOPs of 4K windows')
 ```
 
+A token in a window of 4K costs 1.51 GFLOP, a little under half of it for
+attention scores. In a window of 16K it costs 3.55 GFLOP, which is 2.35
+times as much, and three quarters of that are scores. The figures in
+parentheses are the shares for a kernel that skips the masked upper half
+of the score matrix. We keep the convention of the full matrix, and the
+profiler agrees with the formula because it counts the same products.
+
+The first consequence is a schedule. A token at 8K costs 2.19 GFLOP, so a
+run that spends 40 of its 100 million tokens at 8K before it moves to 16K
+saves $0.4\,(1 - 2.19/3.55) = 15\%$ of its compute. Production recipes
+lengthen the window in such stages. Llama 3 went from 8K to 128K in six of
+them and moved on whenever short-context evaluations had recovered and a
+needle test was solved at the new length
+:cite:`Grattafiori.Dubey.Jauhri.ea.2024`. Whether a stage at 8K also
+changes the result, and not only the cost, is one of the things we
+measure below.
+
 ### Data with Long-Range Dependencies
 
-<!-- Placeholder (prose): books and long papers have dependencies across thousands of tokens; concatenated unrelated documents attended across (no document mask) cost 2.35 times the FLOPs per token of 4K windows and teach no long-range dependence (ProLong's finding, cited, not measured here). The arms mix half long data and half short replay under document masks, so the short-context skills keep being trained; fig_lm_length_schedule shows the two stages, the learning rate and the mixture. Claim 10, second half (unrelated documents teach no long-range dependence): cited, not measured. -->
+The second consequence concerns what fills the window. The factor of 2.35
+is charged for every token of a 16K window, whatever the window contains.
+Consider what it would contain if we packed it from the reference corpus.
+The mean document there has about a thousand tokens
+(:numref:`sec_lm_data_path`), so a window holds some sixteen of them, and
+under the document mask none of them sees another. Such a window is
+sixteen short examples laid end to end. It contains no dependency longer
+than a document and teaches nothing about distance. Without the mask the
+tokens do attend across documents, and what they find there is unrelated
+text.
 
-<!-- Figure (generator): fig_lm_length_schedule, img/mdl-lm-pretraining-length-schedule.svg (tools/gen_mdl_lm_pretraining_figures.py): the context-length staircase (8K at scale 2, then 16K at scale 4) against tokens, the learning rate beneath, and each stage's long/short mixture as a stacked bar. -->
+A long window needs long documents, then, and we take books and long
+scientific papers. Long documents alone are not the answer either.
+:citet:`Gao.Wettig.Yen.ea.2025` extended a model of 8 billion parameters
+to long windows and found that training on long documents only hurt its
+scores on long-context tasks. A mixture with about 40% short data was
+best, and masking attention between the documents of a window helped as
+well. Our runs mix half long documents with half short *replay*, fresh
+pages of the kind on which the model was trained, drawn by the seeded
+mixture stream of :numref:`sec_lm_continued_pretraining` and packed under
+document masks. The replay keeps the short-context skills in training
+while the long half teaches the new length.
 
-## Three Ways to Measure Context
+## Three Measurements of Context
 
-### Recall over Length and Depth
+Why should one measurement not suffice? The loss is an average over all
+tokens, and most tokens of a text can be predicted from their immediate
+surroundings. :citet:`Sun.Krishna.Mattarella-Micke.ea.2021` gave
+long-range language models more than 2,000 tokens of context and found
+that this improved the prediction of a small set of tokens only, chiefly
+tokens that could be copied from the distant text. An average over all
+tokens is therefore a blunt instrument for the use of distance. The study
+of data mixtures cited above makes the same point from the other side: as
+its authors raised the share of long documents, perplexity on books kept
+improving, while with long documents alone the scores on long-context
+tasks fell. So we add two sharper measurements to the loss. One isolates
+the tokens for which distant text matters. The other plants the distant
+dependency itself, and we begin with it, since the opening has already
+used it.
 
-<!-- Placeholder (prose): the one-hop needle probe (rulings (a)-(c) of 2026-11-25; the recall proposal): eight lines `<key> <value>` of common single-token words inserted at line breaks of a held-out book; the query is a line break and one key, the answer the next token, chosen among the window's eight values (chance 1/8). Recall is indexed by the gap, the distance back from the query to the value, in octave bins, not by the window length and depth. Why one hop: the first build's template ("The value of <key> is") asked the model to find a two-word key and then copy a five-digit value several tokens long, a two-hop task that the reference model failed inside its trained window, so the probe failed for a reason other than context. Keys and values never occur in the book text of their window, and the needle positions are the same for every model of one tokenizer. -->
+### Needle Recall by Gap
+
+A *needle* is a line `key value` of two common words, each a single
+token, inserted at a line break of a held-out book. A window receives
+eight needles. After the window comes the query, a line break followed by
+one of the keys, and the answer is the next token.
+
+We compare the model's scores for the eight values of the window and call
+the share of queries on which the right value wins the *recall*. A guess
+is right with probability 1/8. No key or value of a window occurs in its
+text, so each query has one right answer.
+
+The quantity of interest is the *gap*, the number of tokens from the query
+back to the value. Gaps are drawn log-uniformly between 32 tokens and
+nearly the whole window, and we report recall in octave bins of the gap:
+32 to 64 tokens, 64 to 128, and so on up to the window.
+
+Why index by gap, when needle tests usually report the length of the
+window and the depth of the needle in it? Because the gap is what
+attention has to bridge. A value 200 tokens before the query poses the
+same task in a window of 4K as in one of 16K, and bins of gap put models
+with different windows on one axis. The task is the easiest member of the
+family of synthetic tasks that RULER :cite:`Hsieh.Sun.Kriman.ea.2024`
+assembled for measuring context: one step of literal copying. A model that
+fails it at some gap has no claim to that distance. A model that passes
+has shown that it can copy, and no more.
 
 ```{.python .input #long-context-recall-task}
 %%tab pytorch
@@ -223,7 +424,13 @@ def needle_windows(tokenizer, L, n, seed=0, n_needles=8):
     return d2l.Needles(*map(torch.stack, out), nl)
 ```
 
-<!-- Placeholder (prose): before measuring a model, check the probe: one window's shape and its gaps; the pilot's three checks of a miss (an oracle that copies the token after the last earlier occurrence of the queried key scores 100% at every length; every pool word is one token in the form the window uses, a key on its own after a line break, a value with its leading space; no key or value occurs in its window's text); and the octave bins of gap partition the queries. -->
+Before any model is measured, the probe itself is tested. An *oracle*
+that looks up the last earlier occurrence of the queried key and copies
+the token after it must score 100% at every length. Every word of the two
+pools must be a single token in the form in which a window uses it, and no
+key or value may occur in the text of its window. The output calls these
+three the pilot checks. Finally, the octave bins must partition the
+queries.
 
 ```{.python .input #long-context-task-checks}
 %%tab pytorch
@@ -243,7 +450,22 @@ print('oracle copier: ' + ', '.join(f'{h:.0%}' for h in oracle.values())
       + ' at 4K, 16K; the pilot checks hold at both')
 ```
 
-<!-- Placeholder (prose): the format table: the first build's template against the one-hop needle on the same book windows of 1,024 tokens (item i of both formats: the same book, offset, relative line positions and candidate order; 200 items, the queried line at mid depth), each candidate scored by its summed log-probability, for the oracle copier, the t1 and r2 final checkpoints and Qwen3-0.6B-Base; the last column is template minus one-hop paired by item with its interval (claim 1c). State as measured whether the reference model fails the template and solves the one-hop needle inside its trained window, and whether Qwen3 solves both (it is the check that the template is solvable at all). Claim 1c: if Qwen3 scores below 90% on either format, "the reference scores x% on the one-hop format", as measured; the oracle copier is 100% on Qwen3's own items, so the shortfall is the model's, not the probe's. -->
+Over twenty windows of 16K the gaps range from 34 to 16,000 tokens, the
+needles are drawn from 359 keys and 1,829 values, and the oracle is never
+wrong.
+
+A probe can still fail for a reason that has nothing to do with context.
+Suppose that we had written each needle as a sentence, "The value of amber
+anchor is 48213.", and asked with "The value of amber anchor is". This
+looks more natural, but it asks for two things: to find a key of two
+words, and then to reproduce a number that is several tokens long. The
+next table compares this template with our one-step needle on the same
+200 book windows of 1K tokens, short enough to lie inside the trained
+window of every model in it. The rows are the oracle, the 25M-parameter
+model of the small preset (`t1`), the reference model (`r2`) and
+Qwen3-0.6B-Base, the released base model that
+:numref:`sec_lm_continued_pretraining` continued. The last column is the
+difference between the formats, paired by item.
 
 ```{.python .input #long-context-format-table}
 %%tab pytorch
@@ -252,16 +474,73 @@ probe = d2l.lc_probe_runs(t1_steps=(509, 1017, 1526),
 d2l.show_lc_format(probe)
 ```
 
-<!-- Placeholder (prose): reach during pretraining: recall by gap at the trained length for the committed checkpoints of t1 (at 1K) and r2 (at 4K). The steps between which copying appears (from a checkpoint whose 32-64 interval contains chance, 1/8, to the first with a lower 95% bound above 0.25; 'by step b' alone when the checkpoint before is already above chance), r2's reach at each checkpoint from step 1,000 to step 6,000 and whether it is non-decreasing (within one bin), and its recall 256-1K back at step 6,000 minus at step 1,000, paired by query (claim 11, fixed steps), as measured; the induction-head literature (cited) places the onset early in training. Claim 12 is an observation on two runs, not a law in steps: copying appears between steps 500 and 1,000 in each run, stated per model as measured. Claim 11's fallback: "reach was x at step 1,000 and y at the end". -->
+The two models of this chapter fail the template: the reference model
+answers at the guessing rate and the small model below it. On the one-step
+needle the same models, on the same windows, are right in about seven and
+about four cases of ten. Qwen3-0.6B-Base solves both formats almost
+always, so the template is solvable. It is too hard for models of our size
+for reasons of format. Had we used it, we would have reported that the
+reference model retrieves nothing 500 tokens back, which is false. A probe
+measures a skill of format and a skill of distance together, and the
+format should be so easy that only the distance is left.
+
+We now ask how far a model copies. The plot below shows recall against the
+gap for checkpoints of the two runs of :numref:`sec_lm_reference_model`,
+each at its trained length: the small preset at 1K and the reference model
+at 4K. To summarize such a curve in one number, we define the *reach* of a
+model as the upper edge of the largest octave bin up to which every bin
+has a lower 95% Wilson bound of at least 0.5. A weaker threshold gives a
+second number: recall is *detectable to* the largest bin up to which every
+lower bound exceeds 0.25, twice the guessing rate. Both thresholds are
+conventions of this section, fixed before the runs. The dotted lines of
+the plot mark them, and the dashed line marks the guessing rate.
 
 ```{.python .input #long-context-reach-train}
 %%tab pytorch
 d2l.show_reach_train(probe)
 ```
 
+Copying appears early and abruptly. At step 509 the small model is at the
+guessing rate for every gap, and at step 1,017 it finds six values in ten
+at the shortest gaps. The reference model is barely above chance at step
+500 and finds seven in ten by step 1,000. This is the formation of
+induction heads, the two-layer circuit of
+:numref:`sec_what-attention-computes` that finds an earlier occurrence of
+the current token and copies what followed it, and
+:citet:`Olsson.Elhage.Nanda.ea.2022` observed the same sudden onset early
+in training. Two runs are no basis for a law in steps or in tokens, and we
+claim none.
+
+Reach is another matter. Once copying exists, it extends to longer gaps
+slowly. Between step 1,000 and step 6,000 the reference model's recall 256
+to 1K tokens back rises by 0.1, and its reach, 1,024 tokens at four
+checkpoints in a row, is 2,048 only at the last. Even then the far half of
+its own window is out of reach, as the opening showed. A likely reason is
+the data: under the document mask a token can copy only from its own
+document, and few documents of the reference corpus offer anything 2K
+tokens back.
+
+A caution about the number itself is in order. The reference model's
+recall 1K to 2K back is close to one half, which is where the threshold
+sits. Its reach therefore reads 2,048 on the 500 windows used here and
+1,024 on the 250 windows of a later table. Reach summarizes a curve. When
+two models must be compared, we compare their recall on the same queries.
+
 ### Loss by Position and the Long-Context Gain
 
-<!-- Placeholder (prose): two measurements on natural text. The loss by position bucket averages the next-token loss over positions 0-4K, 4-8K, ...; intervals resample whole windows (books), since positions within a book are not independent. The long-context gain isolates use of distant context: on rare tokens that occurred earlier in the window at a gap beyond the short context, the loss with the whole window minus the loss with only the last short_len / 2 to short_len tokens (a sliding window). -->
+The other two measurements use natural text. The *loss by position* is the
+mean next-token loss over the positions of a bucket, here the four
+quarters of a 16K window. Positions within one book are not independent,
+so its intervals resample whole windows.
+
+The *long-context gain* isolates the tokens to which Sun et al. pointed.
+Take a rare token, one outside the 2,000 most frequent, that has occurred
+before in the window at a gap larger than a short context of 256 tokens.
+Score it twice: once given the whole window before it, and once given only
+the last 128 to 256 tokens, which do not contain the earlier occurrence.
+The gain is the second loss minus the first, averaged over such tokens in
+bins of the gap. It is positive when the model predicts the repeated word
+better for having the whole window.
 
 ```{.python .input #long-context-measures}
 %%tab pytorch
@@ -297,7 +576,13 @@ def long_context_gain(model, windows, short_len, long_len, min_gap,
     return pd.DataFrame(rows, columns=['bucket', 'gain', 'lo', 'hi', 'n'])
 ```
 
-<!-- Placeholder (prose): two checks: the bucket means (equal widths) average to the loss over the whole window; on a synthetic repeat (distinct random tokens, then the same tokens again), an induction head as a model gains about ln V nats from the long window, and a model that ignores its context gains nothing. -->
+Both functions are checked on cases with known answers. The bucket means
+must average to the loss over the whole window. For the gain we build a
+sequence of 1,024 distinct random tokens from a vocabulary of
+$V = 2{,}048$, followed by the same tokens again. A model that copies, the
+induction head as an oracle, should gain $\ln V = 7.62$ nats on the second
+half, because without the first half every token there is one of $V$
+equally likely ones. A model that ignores its context should gain nothing.
 
 ```{.python .input #long-context-measure-checks}
 %%tab pytorch
@@ -321,9 +606,17 @@ print(f'long-context gain: oracle {gain["oracle"]:+.2f} nats, '
 assert gain['oracle'] > 0.99 * math.log(V) and abs(gain['unigram']) < 1e-3
 ```
 
-### The Test Data and the Zero-Shot Baseline
+### Data and the Baseline without Training
 
-<!-- Placeholder (prose): the long half (PG-19 books in file order, then peS2o papers of at least 8,192 tokens; licences), the short replay (a FineWeb-Edu shard the reference run never read) and the 100 held-out PG-19 test books, whole (their EOS counted), from which every evaluation cuts windows at seeded random offsets, the same for every model of one tokenizer. -->
+The next table lists the data. The long half of the training mixture
+consists of 456 books of the PG-19 collection
+:cite:`Rae.Potapenko.Jayakumar.ea.2019`, public-domain texts with a median
+length of 80,000 tokens, and of 858 scientific papers of at least 8K
+tokens from the peS2o corpus. The short replay consists of web pages from
+the same source as the reference corpus, none of which the reference run
+has read. A hundred further books of PG-19 are held out, and every
+evaluation of this section cuts its windows from them at seeded random
+offsets, the same for every model.
 
 ```{.python .input #long-context-data}
 %%tab pytorch
@@ -333,7 +626,20 @@ print(long.table.to_string(index=False, formatters={
     'median length': '{:,.0f}'.format}))
 ```
 
-<!-- Placeholder (prose): every scheme at scale 4 without training: the losses of the first and last position buckets on 64 test windows of 16K and their difference on the same windows (window-bootstrap interval; claim 1 for PI), needle recall at 16K in the gap bin 128-256 and in the top octave 8-16K (250 windows, ± half the 95% Wilson interval) and the reach. The line under the table is the control, the unscaled base at 4K, with its two recalls as Wilson intervals [lo, hi] (claim 1b is read on the bounds against 0.5): its recall 128-256 back shows the probe solved inside the trained window before recall at 16K measures anything; its top octave (2-4K back) shows how far the base's own copying reaches, which need not be the whole trained window (claim 1b). The two lines after it compare YaRN with PI and with NTK on the same windows (loss 0-4K paired by window, near recall over gaps 32-512 paired by query, window-resampled 95% intervals; claim 4): state the order as measured, and "not resolved" where the paired interval contains 0. The mscale = 1 row: YaRN's alpha and beta were tuned for head dimension 128, the reference model has 32 pairs. -->
+We can now complete the experiment of the opening: every scheme at scale
+4, without training, on 64 loss windows and 250 needle windows of 16K
+tokens. The outputs call a model without training *zero-shot*. The first
+three columns give the loss in the first and in the last quarter of the
+window and their difference on the same windows. Then come recall for gaps
+of 128 to 256 tokens and of 8K to 16K, with the half-widths of their 95%
+intervals, and the reach. The row `none` runs the model beyond its window
+with no scaling at all, and the last row is YaRN without its scale on
+queries and keys.
+
+Under the table comes the control, the unscaled model inside its own
+window of 4K. Two further lines compare YaRN with the other schemes on the
+same windows and queries. Their recall is taken over all gaps of 32 to 512
+tokens, which we call *near recall* from here on.
 
 ```{.python .input #long-context-zeroshot}
 %%tab pytorch
@@ -344,11 +650,59 @@ zs = d2l.lc_zeroshot('r2', schemes=SCHEMES, lengths=(4096, 16_384))
 d2l.show_lc_zeroshot(zs)
 ```
 
+Without scaling, the model loses 2.6 nats by the last quarter of the
+window. It no longer copies across a short gap either, although RoPE is
+relative and a gap of 200 tokens looks the same at position 16K as at
+position 300. What has changed is presumably the 12K tokens further back,
+whose keys now compete for attention at angles that the slow pairs have
+never seen. PI makes the loss flat, at 4.9 nats where the model had 3.55,
+and retrieves nothing, as in the opening. NTK-aware scaling keeps the loss
+of the first quarter and loses a third of a nat by the last, as one would
+expect of a scheme that lets some pairs leave their arc, and it does not
+copy either.
+
+YaRN is in another class. Its loss is flat at 3.59, within 0.04 nats of
+the unscaled model in its own window, and it finds four values in five at
+short gaps, as the unscaled model does at 4K. The paired lines confirm the
+order with intervals far from zero. And the scale on queries and keys is
+no detail: without it recall at the short gap falls from 0.81 to 0.55 and
+the reach to zero.
+
+The reach of YaRN deserves a second look. It is 8,192 tokens, and the same
+model without scaling reaches 1,024 inside its window. How can a rescaling
+that trains nothing lengthen the distance across which a model copies?
+
+Here is a reading that fits the numbers. YaRN divides the angles of the
+nine slowest pairs by four, so a gap of 6K tokens presents them with the
+angles that a gap of 1.5K presented in training. The fast pairs have
+turned many times at either gap and tell the two apart no better than they
+did before. To the slow pairs, the text has moved four times closer. The
+unscaled model finds about half of the values 1K to 2K back, and YaRN
+without training finds two in three 4K to 8K back. The unscaled model
+fails 2K to 4K back, and YaRN fails 8K to 16K back, four times as far.
+Scaling moves the range that a model has to longer gaps. It does not
+create range.
+
 ## The Trained Arms
 
 ### The Length Schedule
 
-<!-- Placeholder (prose): three arms of 100M tokens each from the reference model's final checkpoint: interpolation and YaRN one-shot at 16K (three seeds of the data order each), and YaRN progressive (40M tokens at 8K with scale 2, then 60M at 16K with scale 4; one seed). Peak rate 1e-4, warmup 20 steps, constant, linear decay over the final 15%; fresh AdamW moments; half long data, half replay. -->
+We now train. An *arm* is one run of an experiment whose runs differ in a
+single setting. We have three, each starting from the final checkpoint of
+the reference run and each reading 100M tokens, about 3% of what the model
+had read before. Two arms train at 16K from the first step, one with PI
+and one with YaRN. The third is a progressive YaRN arm that reads its
+first 40M tokens at 8K with scale 2 and the rest at 16K with scale 4.
+
+The recipe follows from the situation. The model is trained already, so
+the learning rate is low: $10^{-4}$, a sixth of the peak of the reference
+run, held constant after 20 steps of warmup and decayed linearly to zero
+over the last 15% of the steps. The optimizer starts with fresh moments,
+because those of the checkpoint belong to a run whose learning rate had
+decayed to zero (:numref:`sec_lm_continued_pretraining`). A batch holds
+262,144 tokens, sixteen windows of 16K, half of them from long documents
+and half replay. PI and YaRN are run with three seeds of the data order,
+and the progressive arm with one.
 
 ```{.python .input #long-context-schedule}
 %%tab pytorch
@@ -368,7 +722,24 @@ for arm, a in ARMS.items():
 
 ### Three Arms at 16K
 
-<!-- Placeholder (prose): the result table (seeds averaged): val loss at 4K (and its change from the base), loss in the last position bucket, the loss of the second half of each window with the whole 16K window minus with its last 4K [95% CI], near recall (gaps 32-512) and far recall (4-16K back) at 16K, the reach (every octave bin up to it has a lower 95% Wilson bound of at least 0.5) and the detectable range (above 0.25). Each arm's row is the mean over the seeds named beside it (PI and YaRN three, YaRN-prog one). The base row is the zero-shot PI model at 16K with the base's own val loss; the Qwen3-0.6B-Base row (trained to 32K) has recall only, its losses are in its own tokens. The line under the table compares progressive and one-shot YaRN at seed 0 of each (paired by window and query), a single-seed comparison (claim 7); its bounds get extra decimals where they would round to 0, so a difference below the printed precision shows as such. The plot shows the training loss of each arm's first seed; the dotted line marks the progressive arm's switch to 16K. Claim 6b reads the ctx column (16K minus 4K on the same target tokens): an interval below 0 after training, against the base row's zero-shot value; else "no measurable benefit from context beyond 4K". Claim 13 also reads the Qwen3 row. -->
+The next table has one row per arm, averaged over its seeds. The column
+`val 4K` is the validation loss on the reference corpus at 4K, with its
+change from the base in parentheses, and `NLL 12-16K` is the loss in the
+last quarter of 16K windows of the test books. The column `16K − 4K ctx`
+takes the targets in the second half of each window. It subtracts their
+loss given only the last 4K tokens from their loss given the whole window,
+so a negative value means that context beyond 4K helps. Then come near
+recall, *far recall* for gaps of 4K to 16K, the reach, and the gap to
+which recall is detectable.
+
+Two rows serve as references. The row `base` is the reference model scaled
+by PI without training, with the validation loss of the unscaled model.
+Qwen3-0.6B-Base, whose authors trained it on windows of 32K
+:cite:`Yang.Li.Yang.ea.2025`, has recall only, since its losses are in the
+tokens of another tokenizer. The line under the table compares the
+progressive arm with one-shot YaRN at seed 0 of each, and the plot shows
+the training loss of each arm's first seed, with a dotted line where the
+progressive arm switches to 16K.
 
 ```{.python .input #long-context-arms}
 %%tab pytorch
@@ -379,14 +750,74 @@ d2l.show_lc_table(lc)
 d2l.plot_lc_train(lc.logs)
 ```
 
-<!-- Placeholder (prose): left, loss by position bucket, the zero-shot PI and YaRN models against the three trained arms; right, the loss against the context given (each target of the second half sees c / 2 to c tokens back, minus its loss given 256), in bits per byte so that Qwen3's other tokenizer is comparable. A flat right panel means the extra context is accepted, not used. -->
+Let us take the measurements in turn, beginning with the loss. All three
+arms end between 3.15 and 3.17 nats in the last quarter of the window,
+where PI had begun at 4.9 and YaRN at 3.6. This is below the 3.55 of the
+unscaled model in its own window, and we should not credit the length
+with the difference. The arms have read fifty million tokens of books in
+the meantime, and their loss in the first quarter of the window, which
+needs no long context at all, has fallen to about 3.2 as well. The column
+that isolates the length is the third. Context beyond 4K now lowers the
+loss by 0.02 nats, where in the row of the model without training it
+raises the loss by about as much. The sign has turned and the interval is
+far from zero. The effect is small.
+
+Recall separates the schemes. YaRN keeps the near recall of about 0.8 that
+it had before training, and PI has come most of the way back from chance,
+to 0.67. At gaps beyond 4K every arm finds about one value in four, twice
+the guessing rate. The reach is 512 tokens for PI and 4,096 for YaRN, and
+recall is detectable to 8,192 tokens for every arm and no further.
+Qwen3-0.6B-Base finds three values in four beyond 4K, and its reach is
+the whole window. The probe can be solved at 16K, then. Our extended
+model does not solve it.
+
+The progressive arm cannot be told from one-shot YaRN. On the loss, on
+near recall and on far recall the paired differences are zero to the
+second decimal, with intervals that include zero. The two training curves
+coincide from the first step, with nothing to see at the switch.
+The stage at 8K saved 15% of the compute at no cost that we can measure,
+with one seed of each arm. The two reaches, 2,048 and 4,096, look like a
+difference and are none: they are thresholded readings of two curves that
+the paired comparison cannot separate. The training curves also show what
+PI costs. It starts well over a nat above YaRN and needs about 30M tokens
+to come down to it.
+
+The next two panels show the two loss measurements. On the left is the
+loss by position for the three trained arms and for the two schemes
+without training. On the right is the loss of the targets in the second
+half of each window as a function of the context they are given, from 256
+tokens to the whole window, relative to its value at 256 tokens. Its unit
+is bits per byte (:numref:`subsec_lm_bpb`), so that Qwen3-0.6B-Base with
+its own tokenizer can be drawn in the same panel. A model that accepts
+context without using it gives a flat line on the right. The legend
+belongs to the right panel. In the left panel, the three sets of points
+near 3.2 nats are the trained arms, the set near 3.6 is YaRN without
+training, and the set near 4.9 is PI without training.
 
 ```{.python .input #long-context-position}
 %%tab pytorch
 d2l.show_lc_loss(lc)
 ```
 
-<!-- Placeholder (prose): recall against the gap (octave bins, 500 windows per length, seeds pooled per query, Wilson bands; dashed chance, dotted 0.5 and 0.25), at 16K and inside the trained window at 4K, with Qwen3-0.6B-Base in grey. Reach is the upper edge of the largest bin up to which every bin's lower 95% Wilson bound is at least 0.5; "detectable to" uses 0.25. Both thresholds are protocol parameters, not another model's; the lines below are seed 0's. Each arm's line adds its far recall (4-16K back) minus the unscaled base's recall in its own top bin (2-4K back at 4K), an unpaired difference with a window-resampled interval (claim 8); then Qwen3-0.6B-Base's recall per bin at 16K with Wilson intervals (claim 13: per-bin recall as measured; the pilot found the fallback likely, so say "the reference falls to x% at gaps beyond y" from lc-reference's 250 windows and never call Qwen3 a 90% ceiling). The per-bin Wilson bands treat queries as independent and do not account for the eight queries of a window sharing its text or windows from one book overlapping; the differences resample whole windows. Claim 8's fallback: if far recall stays at chance, "extension made 16K positions usable and left reach at x". -->
+On the left, every curve is level or falls slightly with the position.
+None of these models, trained or not, has trouble at the new positions as
+such, and they differ in their level. On the right, PI without training is the
+only model for which more context is worse. YaRN without training profits
+from the first 4K tokens of context at least as much as the trained arms
+and then turns up slightly, whereas the curves of the trained arms keep
+falling to the full window. That last step, from 4K to the whole window,
+is what training at 16K added. Most of what context gives, it gives within
+the first thousand tokens. Qwen3-0.6B-Base gains more at every length, with one reservation:
+the books of PG-19 are public and are probably among its training data,
+which flatters its loss. Its needle recall is not affected, since the
+needles are random.
+
+Recall against the gap comes last, at 16K and inside the old window at 4K,
+with Wilson bands. The cell contains the definition of reach as a
+function. It prints the reach of each arm at seed 0, and each arm's far
+recall minus the recall of the unscaled base in the last octave of its own
+window, 2K to 4K back. The grey curve and the last three lines belong to
+Qwen3-0.6B-Base.
 
 ```{.python .input #long-context-recall-grid}
 %%tab pytorch
@@ -403,16 +834,78 @@ def reach(bins, lo=0.5, strict=False):
 d2l.show_lc_recall(lc, reach)
 ```
 
-<!-- Placeholder (prose): the long-context gain per octave of gap from 256 (the needle's axis): how much the distant occurrence of a rare token lowers its loss, against a sliding context of 256 tokens; seeds pooled per window. -->
+At 16K the two YaRN arms lie on top of each other. They find more than
+four values in five at gaps up to 256 tokens, about three in five between
+512 and 2K, two in five between 4K and 8K, and beyond 8K they are back at
+the guessing rate. PI runs about a tenth below them until the curves
+nearly meet between 4K and 8K. Qwen3-0.6B-Base falls from 0.99 at the
+shortest gaps to three in four at the longest, so a model four times the
+size of ours, given a long-context stage by its authors, bridges the whole
+window.
+
+At 4K, in the right panel, the base collapses in the last octave of its
+window and the extended models do not. The printed differences say the
+same: beyond 4K each arm finds 7 to 9 points more than the base found 2K
+to 4K back. We should not credit the training with this either. YaRN
+without training already found about seven values in ten 2K to 4K back in
+a window of 4K, more than any trained arm.
+
+Now compare with the table of models without training. Before training,
+YaRN reached 8,192 tokens and found two values in three 4K to 8K back.
+After 100M tokens of training it reaches 4,096 tokens and finds two in
+five. Training improved every loss in the table, and it took away part of
+the retrieval at a distance that the rescaled model had before. The model
+that retrieved furthest in this section is one that we did not train.
+
+We did not expect this, and we have not established its cause. The
+recipes cited above train at the new length until retrieval at that length
+succeeds, and they spend far more tokens on it than we did. Candidate
+explanations are easy to name. The learning rate may disturb the heads
+that copy: the authors of YaRN fine-tuned at $2 \times 10^{-5}$, a fifth
+of our rate. Books may offer too little reward for literal copying across
+thousands of tokens, and replay offers none. A hundred million tokens may
+simply be too few, with the loss of reach a passing stage. Each of these
+can be tested (Exercise :exref:`ex_lm_long_context-reach-lost`). Until
+then the result stands as measured: under this recipe, training at 16K
+improved what the loss measures and did not improve retrieval beyond 4K.
+
+The third measurement is the long-context gain, per octave of the gap
+between a rare token and its previous occurrence.
 
 ```{.python .input #long-context-gain}
 %%tab pytorch
 d2l.show_lc_gain(lc)
 ```
 
-### Which Measure Moves First
+The gain is positive at every gap and for every arm, and the arms do not
+differ. A rare word that last occurred some 300 tokens ago is predicted
+1.5 nats better with the whole window than with the last 256 tokens. One
+that last occurred 10K tokens ago is predicted 0.1 nats better. This fits
+the 0.02 nats that context beyond 4K gives on average over all tokens:
+rare words that return after such a gap are few, and each gains little.
 
-<!-- Placeholder (prose): from the periodic needle evaluations of every T2 arm (seeds 0-2 of PI and YaRN and the progressive arm, all trained with it since run 3; every 64 steps and before the first: 50 needle windows at 16K, 16 test windows; the evaluation draws nothing from the training generators): the first tokens at which the loss in the last bucket comes within MARGIN of the base's loss on its trained window (the same 16 windows), near recall has a lower Wilson bound of 0.5, far recall (4-16K back) one above 0.25, and the gain beyond 4K is positive. The progressive arm's first-stage evaluations run at its 8K window and are not counted, so its first counted evaluation is its first at 16K (after the 40M tokens of stage 1), where it meets all four criteria at once and gives no order. The cell's `no timeline:` line (an arm without evaluations) no longer prints. A criterion met at the evaluation before the first step prints `at start`: it is not a move made by training, so claim 6 orders only the criteria met after training starts, and the prose says which ones held at the start. State the order per arm as measured; 'perplexity first' only if it holds in every arm and seed. -->
+One limit of this measurement should be stated. It compares the whole
+window with the last 256 tokens, so everything between contributes, and
+not only the previous occurrence. A word last seen 10K tokens ago may be
+easier to predict because the last 2K tokens are about the same subject.
+The gain at a large gap is therefore an upper bound on what the model
+takes from that distance (Exercise :exref:`ex_lm_long_context-gain`). It
+is positive 8K to 16K back, where needle recall is at the guessing rate.
+The model draws something from a long window that it cannot retrieve from
+it token by token.
+
+### Order of Recovery
+
+During training, each arm was evaluated before its first step and then
+every 64 steps, about 17M tokens, on 50 needle windows and 16 test windows
+of 16K. The table gives the number of tokens after which each of four
+criteria is first met. The loss in the last quarter of the window is
+within 0.05 nats of the unscaled model's loss in its own window, on the
+same books. Near recall has a lower Wilson bound of at least 0.5. Far
+recall has one above 0.25. And the long-context gain beyond 4K is
+positive. An entry `at start` means that the criterion held before the
+first step. The first stage of the progressive arm is evaluated at 8K and
+is not counted.
 
 ```{.python .input #long-context-first-steps}
 %%tab pytorch
@@ -420,18 +913,59 @@ MARGIN = 0.05  # nats above the base's loss on its trained window
 d2l.show_lc_first_steps(lc, margin=MARGIN)
 ```
 
+Only PI has an order to read, and it is the same in all three seeds. The
+loss and the gain meet their criteria at the first evaluation, after 17M
+tokens. Near recall follows after 50M to 67M tokens, and far recall is not
+reached within the 100M. Somebody who watched the loss alone would have
+declared the extension complete after a sixth of the run, two or three
+evaluations before the model could again copy across a few hundred
+tokens. The loss criterion is also the most lenient of the four, because
+the arms are learning the books while they learn the length. YaRN meets
+all four criteria before the first step and so gives no order, and the
+progressive arm meets all four at its first evaluation at 16K. We have
+just seen in which direction YaRN's far recall moved afterwards.
+
+Where the measurements can be ordered, then, the loss recovers first and
+retrieval last. A loss that has recovered overstates what the model can do
+with its length.
+
 ### The Cost at Short Context
 
-<!-- Placeholder (prose): what the extension costs at short context: the val loss at 4K, the suite mean (five tasks, 2,000 items each) and near recall at 4K minus the base's, with intervals paired by window, item and query (seeds averaged). Claim 9: a cost is stated where a paired interval excludes 0; else "no measurable cost". -->
+An extension should not damage what the model could do before. The next
+table gives, for each arm, the change from the base in three quantities:
+the validation loss at 4K, the mean accuracy on the five multiple-choice
+tasks of :numref:`sec_lm_reference_model` with 2,000 items each, and near
+recall at 4K. The intervals are paired by window, by item and by query.
 
 ```{.python .input #long-context-short-cost}
 %%tab pytorch
 d2l.show_lc_short(lc)
 ```
 
+There is a cost, and for YaRN it is small. Its validation loss at 4K is
+0.01 nats above the base and that of PI 0.03 nats, both resolved, which
+is to say that their intervals exclude zero. On the tasks PI loses about
+0.8 points. YaRN loses about half a point with an interval that only just
+excludes zero, and the progressive arm's loss of similar size is not
+resolved. PI also loses 8 points of near recall inside the old window, and
+YaRN none. Llama 3 left a stage when its short-context evaluations had
+recovered completely. By that standard 100M tokens were not quite enough
+for either scheme.
+
 ### Seeds at Small Scale
 
-<!-- Placeholder (prose): three seeds at T2 bound a scheme difference only loosely; the T1 configuration repeats the comparison on the t1 checkpoint (trained at 1K) extended to 4K with five seeds of the data order (16M tokens per arm). Each arm's row is the mean over the seeds named beside it. The base row's val loss is the base's own at 1K; its 4K columns are the base scaled by PI without training (250 needle windows). The last column is recall 32-64 back at 1K, descriptive: the base's row is the 1K control (how well the base copies inside its trained window, as measured), the arms' rows show what extension to 4K left of that short-range copying, each row with its own interval, so the rows are not a paired comparison; the paired short-context cost (claim 9) is the previous cell's. Then the scheme difference YaRN minus PI per seed, at T1 (five seeds) and at T2 (three): the loss in the last bucket, near and far recall. Every seed is scored on the same evaluation windows, so a t interval over the seeds measures only how much training seeds vary on these windows; the line prints for each measure the wider of that interval and the interval from resampling the windows (seeds held fixed), named in parentheses (seeds or windows). A direction is claimed only where both intervals exclude zero; otherwise 'differ by less than x' (claim 5). A bound printed with more decimals than the others is nonzero but smaller than the usual precision; its sign decides whether the interval excludes zero. -->
+Three seeds bound the difference between two schemes only loosely. We
+therefore repeat the comparison where seeds are cheap: on the model of the
+small preset, trained at 1K, extended to 4K with 16M tokens per arm and
+five seeds of the data order. The outputs call this scale T1 and the
+reference scale T2. The table has the columns of the one above, with the
+small model scaled by PI without training as its `base` row. Its last
+column is recall 32 to 64 tokens back inside the old window of 1K, each
+row with its own interval. Below the table the differences between YaRN
+and PI are given for both scales. Every seed is scored on the same
+evaluation windows, so two intervals are computed for each difference, one
+over the seeds and one from resampling the windows. The line prints the
+wider and names it, and we claim a direction only where both exclude zero.
 
 ```{.python .input #long-context-t1}
 %%tab pytorch
@@ -446,14 +980,652 @@ t1 = d2l.lc_arms(ARMS_T1, base='t1', tokens=16_000_000, seq_len=4096,
 d2l.show_lc_seeds(t1, lc, 'YaRN', 'PI')  # T2 never uses the stand-in
 ```
 
+The small scale repeats the reference scale in miniature. Training brings
+the loss at the new positions from 5.3 to about 4.0 nats, YaRN ends with a
+reach of 512 tokens and PI with none, and recall beyond the old window is
+again about twice the guessing rate. Here the extension has also cost some copying inside
+the old window: the small model found 0.76 of the values 32 to 64 tokens
+back before, and finds 0.69 after YaRN and 0.60 after PI. With five seeds
+YaRN is ahead of PI on all three measures, by 0.05 nats of loss, 0.10 of
+near recall and 0.05 of far recall. At the reference scale it is ahead by
+0.02 nats and by 0.13 of near recall, and the far recalls differ by less
+than 0.03.
+
+Between the two schemes, then, the choice is easy. YaRN is better before
+training, better after it on the loss and on near recall at both scales,
+less costly at short context, and worse on no measure. Use it with its
+scale on queries and keys. And whichever scheme you use, measure recall by
+gap before you train and after: in our runs the model that had not been
+trained was the better retriever beyond 4K, and no loss would have shown
+it.
+
 ## Toward a Million Tokens
 
-<!-- Placeholder (prose): one paragraph, forward references only: sparse and linear mixing (chap_lm_architectures), context parallelism (chap_lm_parallelism), KV tiers (chap_lm_hardware, chap_lm_serving); HELMET as the next evaluation tier; no experiment. -->
+We set out to extend a window fourfold. The model now accepts 16K tokens,
+predicts them as well as it predicts any others, and retrieves reliably
+across about 4K. Released models advertise windows of a hundred thousand
+tokens and of a million. What separates them from ours? In part it is
+effort. The long-context stage of Qwen3 ran for hundreds of billions of
+tokens and that of Llama 3 for about 800 billion, where ours had a hundred
+million. Whether more tokens, a larger model or other data would close our
+gap, these runs cannot say. Two of our observations bear on the question:
+reach grew slowly with training inside the 4K window, and a model four
+times larger with a long-context stage reaches 16K.
+
+In part it is arithmetic. By the formula above, a token in a window of a
+million costs about 170 GFLOP, more than a hundred times a token at 4K,
+and nearly all of it is attention scores. The keys and values that the
+reference model caches for one sequence of that length
+(:numref:`sec_kv-cache`) would take about 18 GB. Models with such windows
+do not compute dense attention over all of it. Sparse and linear forms of
+attention are a subject of :numref:`chap_lm_architectures`, and the
+chapters on parallelism, on hardware and on serving take up how one
+sequence is spread over several GPUs and where its cache is kept.
+
+The measurement has to grow as well. A needle is the easiest long-context
+task there is. Suites such as HELMET :cite:`Yen.Gao.Hou.ea.2025` test
+question answering, summarization and retrieval-augmented generation over
+long inputs, and their authors report that synthetic tests do not reliably
+predict those scores. Whether a model that finds a needle a million tokens
+back can also follow an argument across a book is a question that none of
+our three measurements answers.
 
 ## Summary
 
-<!-- Placeholder (prose): summary bullets. -->
+A model has three lengths: the window it accepts, the window on which it
+was trained, and the distance across which it retrieves. Rescaling RoPE
+changes the first in one line, and of the three schemes YaRN alone left
+the reference model intact at 16K without any training. Training at 16K
+costs 2.35 times as much per token as at 4K and needs long documents
+mixed with short replay; a first stage at 8K saved 15% of the compute with
+no measurable difference in the result. We measured context by the loss at each position, by the gain
+on rare repeated tokens and by the recall of planted needles as a function
+of their gap. After 100M tokens the loss had recovered first and context
+beyond 4K lowered it by 0.02 nats, but retrieval reached 4K at best, and
+for YaRN it reached less far than before training. A loss that is flat
+across a window shows that the model tolerates the window, and only a task
+that needs distant tokens shows whether the model uses them.
 
 ## Exercises
 
-<!-- Placeholder (prose): 5 to 7 exercises: the attention-entropy change under the YaRN temperature; the pairs that complete a rotation within 4K (23 of 32) and the NTK overhang of the slowest pair; recall against needle depth at each length (the committed grid, re-plotted); the long-data share at {0, 25, 50, 75, 100}% (T1, about 25 minutes); the NTK-aware arm trained (T1); RULER single-needle on Qwen/Qwen3-1.7B at 4K to 16K; open: 32K with scale 8 from the 16K checkpoint. -->
+1. **Pairs and turns.** Let $r_m = T_0\omega_m/2\pi$ be the number of
+   turns of RoPE pair $m$ within the trained window.
+    1. Derive the pair index $m(r)$ at which a pair turns $r$ times, and
+       verify the counts 9, 12 and 11 for $d_h = 64$ and
+       $T_0 = 4{,}096$. What are the three counts for heads of width 128,
+       for which YaRN's bounds of 1 and 32 turns were chosen?
+    1. Show that NTK-aware scaling multiplies $\omega_m$ by
+       $s^{-2m/(d_h-2)}$. For $s = 4$ and $d_h = 64$, by which factor
+       does the largest angle that pair $m$ meets in a window of $sT_0$
+       exceed the largest it met in training? Which pairs leave their
+       trained arc, and which pair leaves it furthest?
+    1. Which pairs meet a new angle under YaRN, and which under PI? Use
+       your answers to explain the order of the last-quarter losses of the
+       four schemes in the table of models without training.
+   :exlabel:`ex_lm_long_context-pairs`
+
+1. **Temperature and entropy.** A query attends to $n$ keys with weights
+   $p_j \propto \exp(\lambda z_j)$.
+    1. Show that the entropy $H$ of the weights satisfies
+       $\mathrm{d}H/\mathrm{d}\lambda = -\lambda\,\textrm{Var}_p(z)$, so
+       that sharpening always lowers it.
+    1. For scores of small variance $\sigma^2$ show that
+       $H \approx \ln n - \lambda^2\sigma^2/2$. YaRN at $s = 4$ raises
+       $\lambda$ by a factor of 1.30. How much entropy does this remove,
+       and how does that compare with the $\ln 4$ nats that four times as
+       many keys add to a uniform distribution?
+    1. In the light of the second part, can the scale on queries and keys
+       be meant to hold the entropy of attention constant? Name another
+       effect of a longer window on the weights that a sharper softmax
+       would offset.
+   :exlabel:`ex_lm_long_context-temperature`
+
+1. **The cost of a schedule.** For the reference model,
+   $F(T) = 0.83 + 0.166\,T/1{,}000$ GFLOP per token.
+    1. A schedule reads 20% of its tokens at 4K, 30% at 8K and 50% at 16K.
+       How much compute does it save against a run at 16K throughout?
+    1. At which window does the attention share reach 0.9, and at which
+       0.99? What does a token cost in a window of a million tokens?
+    1. A kernel that skips the masked half of the score matrix halves the
+       second term. Recompute the saving of the two-stage schedule of this
+       section under this count. Does the case for a progressive schedule
+       become stronger or weaker with a better kernel?
+
+1. [code] **Scale and reach.** The section read the reach of YaRN without
+   training as the reach of the base moved to gaps $s$ times as long.
+    1. Before running anything, predict from the base's recall by gap at
+       which gap YaRN without training falls below one half at $s = 2$ in
+       a window of 8K, and at $s = 8$ in a window of 32K.
+    1. Test the prediction on 100 needle windows each. Follow the opening
+       cell, with `d2l.rope_inv_freq(..., scheme='yarn', s=s)` and with
+       `d2l.yarn_mscale(s)` as the `mscale` argument of `model.set_rope`.
+    1. Repeat the experiment at $s = 8$ and 32K from the trained YaRN
+       arm, `d2l.load_reference_model(preset='r2-16k-yarn')`. Does a
+       model that was trained at scale 4 tolerate scale 8 better than the
+       base did?
+
+1. [code] **Recall and depth.** Needle tests usually report recall by the
+   depth of the needle in the window, and :citet:`Liu.Lin.Hewitt.ea.2024`
+   found that models answer best when the relevant text is at the start or
+   at the end of the context and worst when it is in the middle. With the
+   query at the end of the window, the depth of a needle is one minus its
+   gap divided by the window length. The tables `lc.needles` and
+   `lc.ref_needles` hold one row per query (model, seed, window length,
+   gap, correct). Bin the queries at 16K into ten equal bins of depth for
+   Qwen3-0.6B-Base and for the YaRN arm. Is there any sign of an advantage
+   for needles at the very start of the window? Why do equal bins of depth
+   hide most of what the bins of gap showed?
+
+1. [code] **The gain of the distant occurrence alone.** The long-context
+   gain compares the whole window with a context of at most 256 tokens,
+   so text between the two occurrences of a rare token contributes to it.
+    1. Define a variant in which the short context of a token with gap $g$
+       consists of its last $g - 1$ tokens, which is everything after the
+       earlier occurrence. What does the difference between the two
+       variants measure?
+    1. Implement the variant for a few hundred rare tokens with gaps of 4K
+       to 8K in the test books, one forward pass per token, for the
+       trained YaRN arm. How much of the 0.2 nats reported for this bin is
+       left?
+   :exlabel:`ex_lm_long_context-gain`
+
+1. [code] **Data and scheme at small scale.** The small preset's model
+   extends from 1K to 4K in a few minutes per arm. The call of the last
+   code cell trains instead of loading stored results when the environment
+   variable `D2L_RERUN` is set to `lc-t1`.
+    1. Train the YaRN arm with `long_share` at 0, 0.5 and 1. Which of the
+       columns of the table respond to the share of long documents, and
+       which do not? Compare with the finding that long documents alone
+       hurt.
+    1. Add an arm with `scheme='ntk'` and compare it with PI and YaRN
+       after training. Does the order of the schemes without training
+       survive it?
+
+1. **Why did training shorten the reach?** After 100M tokens the YaRN arm
+   retrieved less far than YaRN without training. The section named three
+   candidate causes: the learning rate, the data and the length of the
+   run.
+    1. For each cause, describe a run that would test it, and say which
+       outcome would count for the cause and which against it. One
+       evaluation interval of 64 steps is the least that a test needs.
+    1. A fourth proposal is to add needles to the training windows. Would
+       a rise in needle recall after such training show that the model
+       uses long context better? What would you measure in addition?
+    1. [code] Carry out the cheapest of your tests on the small preset's
+       model, after checking whether YaRN without training outreaches the
+       trained arm there as well.
+   :exlabel:`ex_lm_long_context-reach-lost`
+
+<!-- slides -->
+
+::: {.slide}
+::: {.cover}
+[Dive into Deep Learning · §21.5]{.kicker}
+
+Accepting a longer window is not the same as using it<br>**RoPE rescaling · cost of length · needle recall by gap · long-context gain · three trained arms**
+:::
+:::
+
+::: {.slide title="Three Lengths of One Model"}
+[The question]{.kicker}
+
+The reference model read 3.15B tokens and never more than 4,096 (4K) at a
+time. We want it to read 16K.
+
+::: {.d2l-note .rule}
+A loss that stays low at new positions shows that the model tolerates them.
+Whether it draws on distant tokens has to be asked directly, with a task
+that cannot be solved without them.
+:::
+
+| length | set by | reference model |
+|---|---|---|
+| window accepted | the position encoding: one line of rescaling | 16K after rescaling |
+| window trained | the training run | 4K |
+| distance of retrieval | what training taught the model to copy across | 1K to 2K tokens |
+:::
+
+::: {.slide title="A Flat Loss and No Retrieval"}
+[Opening experiment]{.kicker}
+
+Eight lines `key value` are hidden in book text; a query names one key, and
+a guess among the eight values is right one time in eight. First the
+unchanged model, then position interpolation (PI) at 16K without training.
+
+@!long-context-opening
+
+::: {.d2l-note .warn}
+The loss is flat across 16K at about 4.9 nats, 1.4 nats above the model's
+level in its own window, and copying is broken at the short gap too. A loss
+curve can be flat at whatever level the model has been reduced to.
+:::
+:::
+
+::: {.slide title="Fast Pairs Turn Many Times, Slow Pairs See an Arc"}
+[Extension without training]{.kicker}
+
+- **RoPE** rotates pair $m$ of a head at position $i$ by $i\omega_m$ with
+  $\omega_m = 10000^{-2m/d_h}$; a score sees only $(i - j)\,\omega_m$.
+- **Turns in the trained window** $T_0$: $r_m = T_0\omega_m/2\pi$. A pair
+  with $r_m \ge 1$ has met every angle. A pair with $r_m < 1$ has met an
+  arc, and a gap beyond $T_0$ leaves the arc.
+- **Pair index for $r$ turns:**
+
+$$m(r) = \frac{d_h}{2} \cdot \frac{\ln\bigl(T_0/(2\pi r)\bigr)}{\ln 10000}$$
+
+- **Reference model** ($d_h = 64$, 32 pairs, $T_0 = 4{,}096$):
+  $m(32) = 10.5$ and $m(1) = 22.5$, so 23 pairs complete a turn inside 4K
+  and only 9 can meet a new angle.
+:::
+
+::: {.slide title="Three Schemes for a Window s Times as Long"}
+[Extension without training]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- **PI** divides every frequency by $s$. No angle is new, but the fast
+  pairs, which tell neighbours apart, are slowed as well.
+- **NTK-aware scaling** raises the base, so pair $m$ is multiplied by
+  $s^{-2m/(d_h-2)}$: fast pairs change although they need not, and pairs
+  23 to 30 still leave their arc, by up to 43%.
+- **YaRN** keeps pairs with more than 32 turns, divides pairs with less
+  than one turn by $s$, and blends linearly in the pair index between.
+:::
+
+::: {.col .fig}
+@!long-context-scheme-checks[out=2]
+:::
+:::
+:::
+
+::: {.slide title="YaRN: a Ramp and a Sharper Softmax"}
+[Extension without training]{.kicker}
+
+$$\omega_m' = \omega_m \Bigl(1 - \gamma_m + \frac{\gamma_m}{s}\Bigr)$$
+
+The weight $\gamma_m$ rises linearly in $m$ from 0 at $m(32)$ to 1 at
+$m(1)$. Queries and keys are also multiplied by $0.1\ln s + 1$, so every
+attention logit grows by its square (1.3 at $s = 4$).
+
+@!long-context-scheme-checks[out=1]
+
+::: {.d2l-note .warn}
+Scheme and scale are part of the model and belong in the checkpoint. The
+scale on queries and keys must enter once: lowering the softmax temperature
+as well sharpens twice.
+:::
+:::
+
+::: {.slide title="The Cost of a Longer Window"}
+[Schedule]{.kicker}
+
+Training FLOPs per token: weights that multiply, plus the attention scores
+of $L$ blocks with $H$ heads of width $d_h$, which grow with the window.
+
+$$F(T) = 6N_{\textrm{mm}} + 12LHd_hT, \qquad a(T) = \frac{12LHd_hT}{F(T)}$$
+
+@!long-context-attention-share
+
+::: {.d2l-note}
+A token at 16K costs 2.35 times a token at 4K. Spending 40M of 100M tokens
+at 8K first saves $0.4\,(1 - 2.19/3.55) = 15\%$. Production recipes lengthen
+the window in stages and move on when short-context scores have recovered
+and a needle test is solved.
+:::
+:::
+
+::: {.slide title="What Fills a Window of 16K"}
+[Data]{.kicker}
+
+The mean web page of the reference corpus has about 1,000 tokens. Sixteen
+of them fill a window, and under the document mask none sees another: no
+dependency is longer than a document.
+
+@!long-context-data
+
+::: {.d2l-note}
+The arms read half long documents (books, long papers) and half short
+replay under document masks. Published experience: long documents alone
+hurt long-context tasks, and a mixture with about 40% short data was best.
+:::
+:::
+
+::: {.slide title="Three Measurements, Three Questions"}
+[Measuring context]{.kicker}
+
+Most tokens are predicted from nearby text, so a loss averaged over all
+tokens is a blunt instrument for the use of distance.
+
+| measurement | question | text |
+|---|---|---|
+| loss by position | does the model predict as well at the new positions? | natural, all tokens |
+| long-context gain | does the whole window help where a rare token repeats? | natural, rare repeated tokens |
+| needle recall by gap | can the model copy one token across a given distance? | planted `key value` lines |
+:::
+
+::: {.slide title="The Needle Probe: One Step of Literal Copying"}
+[Needle recall]{.kicker}
+
+- **Needle:** a line `key value` of two single-token words at a line break
+  of a held-out book; eight per window; no key or value occurs in the text.
+- **Query:** a line break and one key. The eight values are scored, so
+  chance is 1/8.
+- **Gap:** tokens from the query back to the value, log-uniform from 32 to
+  the window. Recall is reported in octave bins of the gap, which is what
+  attention has to bridge.
+
+@!long-context-task-checks
+
+::: {.d2l-note}
+An oracle that copies the token after the last earlier occurrence of the
+key must be right every time, at every length.
+:::
+:::
+
+::: {.slide title="A Probe Can Fail for the Wrong Reason"}
+[Needle recall]{.kicker}
+
+A template, "The value of amber anchor is 48213.", asks for two things: to
+match a key of two words and to reproduce a number of several tokens. Same
+200 windows of 1K tokens for both formats; `t1` is the 25M-parameter model,
+`r2` the reference model.
+
+@!long-context-format-table
+
+::: {.d2l-note .warn}
+Our models fail the template and solve the one-step needle; a released
+model of 0.6B parameters solves both. A probe measures format and distance
+together, so the format must be easy enough to leave only the distance.
+:::
+:::
+
+::: {.slide title="Copying Appears Early; Reach Grows Slowly"}
+[Needle recall during pretraining]{.kicker}
+
+Recall by gap at checkpoints of the small preset (trained at 1K) and of the
+reference run (trained at 4K); dashed line: chance.
+
+@!long-context-reach-train[out=2]
+
+::: {.d2l-note}
+Onset: at or barely above chance near step 500, six to seven values in ten
+at short gaps by step 1,000, the formation of induction heads. Growth:
+recall 256 to 1K back rises by 0.1 over the next 5,000 steps. The far half
+of the model's own window stays out of reach: under the document mask few
+documents offer anything 2K back.
+:::
+:::
+
+::: {.slide title="Reach: a Thresholded Summary of the Curve"}
+[Needle recall]{.kicker}
+
+- **Reach:** the upper edge of the largest octave bin up to which every bin
+  has a lower 95% Wilson bound of at least 0.5.
+- **Detectable to:** the same with a bound above 0.25, twice chance.
+- Both thresholds are conventions, fixed before the runs.
+
+@!long-context-reach-train[out=1]
+
+::: {.d2l-note .warn}
+Recall 1K to 2K back is close to 0.5, so the reference model's reach reads
+2,048 on 500 windows and 1,024 on 250. To compare two models, compare
+their recall on the same queries.
+:::
+:::
+
+::: {.slide title="Loss by Position and the Long-Context Gain"}
+[Two measurements on natural text]{.kicker}
+
+- **Loss by position:** mean loss per quarter of a 16K window; intervals
+  resample whole windows, since positions in a book are not independent.
+- **Long-context gain:** for a rare token whose previous occurrence lies
+  more than 256 tokens back, the loss given the last 128 to 256 tokens
+  minus the loss given the whole window.
+- **Check:** 1,024 random tokens of a vocabulary of $V = 2{,}048$, then
+  the same again. A copier should gain $\ln V = 7.62$ nats, a model that
+  ignores context nothing.
+
+@!long-context-measure-checks
+:::
+
+::: {.slide title="Four Schemes at 16K without Training" layout="tall-output"}
+[Baseline]{.kicker}
+
+Scale 4, no training; 64 loss windows and 250 needle windows.
+
+@!long-context-zeroshot
+
+::: {.d2l-note}
+Unscaled, the loss rises by 2.6 nats. PI is flat but 1.4 nats too high, and
+NTK-aware scaling loses a third of a nat; neither copies. YaRN keeps the
+loss and four values in five at short gaps, and needs its scale on queries
+and keys to do so.
+:::
+:::
+
+::: {.slide title="Rescaling Moves the Range; It Creates None"}
+[Baseline]{.kicker}
+
+YaRN divides the angles of the nine slowest pairs by four. To them a gap of
+6K looks like a gap of 1.5K in training; the fast pairs have turned many
+times at either gap.
+
+| | unscaled model in its 4K window | YaRN at 16K, no training |
+|---|---|---|
+| recall about one half or better | up to 1K to 2K back | up to 4K to 8K back (two in three) |
+| recall near chance | 2K to 4K back (under one in five) | 8K to 16K back |
+| reach | 1,024 | 8,192 |
+:::
+
+::: {.slide title="Three Arms of 100M Tokens Each"}
+[Training]{.kicker}
+
+Each arm starts from the final checkpoint of the reference run and reads 3%
+of what the model had read before.
+
+@!long-context-schedule
+
+::: {.d2l-note}
+Learning rate $10^{-4}$, a sixth of the reference peak: 20 warmup steps,
+constant, linear decay over the last 15%. Fresh optimizer moments. Batches
+of sixteen 16K windows, half long documents and half replay. Three seeds of
+the data order for PI and YaRN, one for the progressive arm.
+:::
+:::
+
+::: {.slide title="After Training: Loss, Recall and Reach" layout="tall-output"}
+[Trained arms]{.kicker}
+
+`16K − 4K ctx`: loss given the whole window minus loss given the last 4K;
+`near` covers gaps of 32 to 512, `far` gaps of 4K to 16K; `base` is PI
+without training.
+
+@!long-context-arms[out=1]
+
+::: {.d2l-note}
+The loss at the new positions is at the level of the old ones, and context
+beyond 4K now helps, by 0.02 nats. YaRN keeps near recall at 0.8. Beyond 4K
+every arm finds one value in four; a 0.6B model trained to 32K by its
+authors finds three in four.
+:::
+:::
+
+::: {.slide title="One-Shot and Progressive Training Coincide"}
+[Trained arms]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- **PI** starts well over a nat above YaRN and needs about 30M tokens to
+  come down: every pair has to be relearned.
+- **Progressive YaRN** (dotted line: switch from 8K to 16K) cannot be told
+  from one-shot YaRN on loss, near recall or far recall, at 15% less
+  compute. One seed each.
+- Their reaches, 2,048 and 4,096, are thresholded readings of curves that
+  the paired comparison cannot separate.
+:::
+
+::: {.col .fig}
+@!long-context-arms[out=2]
+:::
+:::
+:::
+
+::: {.slide title="Loss by Position and by Context Given"}
+[Trained arms]{.kicker}
+
+@!long-context-position
+
+::: {.d2l-note}
+The legend belongs to the right panel. Left: trained arms near 3.2 nats,
+YaRN without training near 3.6, PI without training near 4.9; all level.
+Right: only PI without training gets worse with more context; the trained
+arms keep gaining up to the full window, most of it within the first 1K.
+:::
+:::
+
+::: {.slide title="Recall by Gap after Training"}
+[Trained arms]{.kicker}
+
+@!long-context-recall-grid[out=2]
+
+::: {.d2l-note}
+At 16K the YaRN arms find over four values in five up to 256 tokens back,
+two in five 4K to 8K back, and are at chance beyond 8K; PI lies about a
+tenth lower. The grey curve, a 0.6B model with a long-context stage,
+bridges the whole window.
+:::
+:::
+
+::: {.slide title="Training Shortened the Reach of YaRN"}
+[Trained arms]{.kicker}
+
+::: {.d2l-note .warn}
+Training improved every loss and took away part of the retrieval at a
+distance. The cause is not established. Candidates: the learning rate, data
+with little reward for literal copying across thousands of tokens, a run
+too short.
+:::
+
+| YaRN at 16K | without training | after 100M tokens |
+|---|---|---|
+| loss, last quarter of the window | 3.58 | 3.15 |
+| loss change from context beyond 4K | none or a small rise | 0.02 nats lower |
+| recall 4K to 8K back | two in three | two in five |
+| reach | 8,192 | 4,096 |
+:::
+
+::: {.slide title="The Long-Context Gain by Gap"}
+[Trained arms]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- A rare word last seen about 300 tokens ago is predicted **1.5 nats**
+  better with the whole window than with the last 256 tokens.
+- One last seen 10K tokens ago gains **0.1 nats**. The arms do not differ.
+- **Limit:** text between the two occurrences contributes too, so the gain
+  at a large gap is an upper bound on what comes from that distance.
+- It is positive 8K to 16K back, where needle recall is at chance.
+:::
+
+::: {.col .fig}
+@!long-context-gain[out=2]
+:::
+:::
+:::
+
+::: {.slide title="Order of Recovery: Loss First, Retrieval Last"}
+[Trained arms]{.kicker}
+
+Tokens until each criterion first holds, from evaluations every 17M tokens:
+loss within 0.05 nats of the base in its window; near recall bound at least
+0.5; far recall bound above 0.25; gain beyond 4K positive.
+
+@!long-context-first-steps
+
+::: {.d2l-note}
+PI: loss and gain after 17M tokens, near recall after 50M to 67M, far
+recall not within 100M. YaRN meets everything before the first step and
+gives no order. A recovered loss overstates what the model can do with its
+length.
+:::
+:::
+
+::: {.slide title="The Cost at Short Context"}
+[Trained arms]{.kicker}
+
+Change from the base: validation loss at 4K, mean accuracy on five
+multiple-choice tasks, near recall at 4K; paired 95% intervals.
+
+@!long-context-short-cost
+
+::: {.d2l-note}
+YaRN costs 0.01 nats and about half a point, PI 0.03 nats, 0.8 points and 8
+points of near recall. By the standard of complete recovery, 100M tokens
+were not quite enough for either scheme.
+:::
+:::
+
+::: {.slide title="YaRN against PI over Seeds and Scales" layout="tall-output"}
+[Seeds]{.kicker}
+
+Small scale (T1): the 25M-parameter model, trained at 1K, extended to 4K
+with five seeds. Reference scale (T2): three seeds.
+
+@!long-context-t1
+
+::: {.d2l-note}
+YaRN is ahead on loss and near recall at both scales and on far recall at
+the small one, and worse on no measure. Use YaRN with its scale on queries
+and keys.
+:::
+:::
+
+::: {.slide title="From 16K toward a Million Tokens"}
+[Outlook]{.kicker}
+
+| window | GFLOP per token | attention share | cache of keys and values, one sequence |
+|---|---|---|---|
+| 4K | 1.51 | 0.45 | 75 MB |
+| 16K | 3.55 | 0.77 | 0.3 GB |
+| 1M | about 170 | above 0.99 | about 18 GB |
+
+- **Effort:** our long-context stage had 100M tokens; released recipes
+  report hundreds of billions.
+- **Arithmetic:** dense attention over a million tokens is not what such
+  models compute; sparse and linear attention, sequence parallelism and
+  cheaper memory for the cache take over.
+- **Measurement:** a needle is the easiest long-context task. Natural tasks
+  over long inputs are the next tier.
+:::
+
+::: {.slide title="Check: Three Quick Questions"}
+[Check]{.kicker}
+
+1. For $d_h = 64$ and $T_0 = 4{,}096$, how often does pair 16 turn within
+   the trained window? What does YaRN do with it?
+2. A run reads 60M tokens at 8K and then 40M at 16K. How much compute does
+   it save against 100M tokens at 16K?
+3. A rescaled model has a flat loss up to 16K, and its needle recall 100
+   tokens back is at chance. What does its failure 10K back say about
+   distance?
+
+::: {.d2l-note .fragment .fade-up}
+**Answers.** (1) $\omega_{16} = 0.01$, so $r = 40.96/2\pi \approx 6.5$
+turns: between 1 and 32, hence blended. (2) $0.6\,(1 - 2.19/3.55) = 23\%$.
+(3) Nothing. Copying is broken at every gap, so the far failure is not a
+failure of distance.
+:::
+:::
+
+::: {.slide title="Summary: What Each Measurement Said"}
+[Takeaways]{.kicker}
+
+| measurement | without training (YaRN) | after 100M tokens | verdict |
+|---|---|---|---|
+| loss by position | flat at the old level | flat, lower after reading books | the positions are tolerated |
+| loss from context beyond 4K | no gain | 0.02 nats | a small use of length, learned |
+| long-context gain | positive | 1.5 nats at 300 tokens, 0.1 at 10K | an upper bound per distance |
+| needle recall, near | 0.8 | 0.8 (PI 0.67) | intact with YaRN |
+| needle recall, 4K to 8K back | two in three | two in five | worse after training |
+| reach | 8,192 | 4,096 (PI 512) | retrieval needs its own test |
+:::

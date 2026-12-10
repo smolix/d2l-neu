@@ -169,8 +169,8 @@ operating system. The technique that avoids this is *remote direct memory
 access* (RDMA), which :numref:`subsec_lm_hw_p2p` met as a permission for a
 network card to read the memory of a GPU. The card of the sender places the
 bytes directly into the memory of the receiving process, and the kernel of
-neither machine handles them. RDMA is defined by what it removes, and what it removes can be
-measured on a single machine, as we shall see shortly.
+neither machine handles them. RDMA is defined by what it removes, and what
+it removes can be measured on a single machine, as we shall see shortly.
 
 Two kinds of network offer RDMA. InfiniBand was built for supercomputers. A
 sender on an InfiniBand link transmits only when the receiver has announced
@@ -505,7 +505,9 @@ grows as $d^2$, this factor falls as $1/d$: a wide model is easier to split
 than a narrow one. The third, $R_\textrm{link}$, is the ridge point
 $P / \beta$ of :numref:`sec_perf_model`, there written $I^*$, with a link in
 the place of the memory. It counts the FLOPs that the chip could have done
-while the link moved one byte.
+while the link moved one byte. :numref:`subsec_lm_hw_offload` computed it
+for the link between a GPU and host memory, where it decided which state
+may leave the card. Here it decides which chips may share a matrix.
 
 Before we put in numbers, a word on $P_\textrm{eff}$. It is the rate that
 the chip achieves over a training step and not the peak of its datasheet,

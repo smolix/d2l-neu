@@ -912,13 +912,14 @@ eager step of a small model measures the CPU.
 
 Prefill and training we nevertheless run eagerly, as they are run in
 practice. Each of their kernels works on hundreds or thousands of rows, so
-for a large model the launches are a small share of the step. For a small model they are
-not, and the line about the launch floor says how much. A copy of each model
-with the same layers and kernels but a width of 256, which the output calls
-a narrow twin, leaves the GPU almost nothing to do, so its time is the time
-that the CPU needs to launch the kernels. This *launch floor* is about 35 ms
-for a prefill of Qwen3-8B and about 100 ms for a training step of
-Qwen3-0.6B. No prompt, however short, is prefilled faster than its floor.
+for a large model the launches are a small share of the step. For a small
+model they are not, and the line about the launch floor says how much. A
+copy of each model with the same layers and kernels but a width of 256,
+which the output calls a narrow twin, leaves the GPU almost nothing to do,
+so its time is the time that the CPU needs to launch the kernels. This
+*launch floor* is about 35 ms for a prefill of Qwen3-8B and about 100 ms
+for a training step of Qwen3-0.6B. No prompt, however short, is prefilled
+faster than its floor.
 
 Do random weights behave like trained ones? The control times Qwen3-8B at
 $b = 1$ and $L = 2{,}048$ three times in a row: with random weights, with

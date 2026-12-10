@@ -5,8 +5,8 @@ Whenever our four GPUs exchanged gradients, we called one function,
 `all_reduce`, and imagined one algorithm behind it, the ring of
 :numref:`subsec_mg-ring`. In :numref:`sec_lm_server_paths` we went a step
 further and summarized the whole call by two fitted numbers, a latency and a
-bandwidth, so that its time became a straight line in the size of the
-message. The line fitted well. A good fit makes it easy to forget that
+bandwidth: a fixed time for small messages and a rate for large ones. The
+two numbers served us well. A good fit makes it easy to forget that
 somebody decided what was being fitted.
 
 That somebody is the library. NCCL, which carries out the all-reduces of
@@ -401,10 +401,10 @@ links of 25. Look at the 40 ms once more. It is nearly four times the 11 ms
 of the hierarchical all-reduce. Has the algorithm that needs special
 switches lost to one that needs none? In this comparison it has, and the
 reason is instructive. Our formula lets every GPU push its whole message
-through its NIC. A switch that adds halves the bytes on a NIC. Adding inside the node
-first divides them by $g$. Clusters therefore do both: the GPUs of a node
-add first, and the switches add what the nodes send. NCCL's algorithms for
-SHARP, which it calls CollNet, work in this way.
+through its NIC. A switch that adds halves the bytes on a NIC. Adding
+inside the node first divides them by $g$. Clusters therefore do both: the
+GPUs of a node add first, and the switches add what the nodes send. NCCL's
+algorithms for SHARP, which it calls CollNet, work in this way.
 
 One collective remains, the all-to-all of expert parallelism
 (:numref:`subsec_lm_hw_bisection`), and between nodes it meets the rails in
@@ -1089,10 +1089,11 @@ about $\log_2 G$, and is the faster of the two below
 $S^* = G\alpha\beta(G-1-d)$. In our example this is 28 to 44 MB for 16
 ranks, and for a thousand ranks it exceeds nearly every message that a
 training step sends. Between nodes a hierarchical all-reduce adds up inside
-each node first and then all-reduces a slice of $S/g$ on each NIC. Against a ring that has one
-NIC per node it is up to $(G-1)/(n-1)$ times faster. Against a ring that
-runs in $g$ copies on all NICs it keeps only its smaller count of bytes and
-steps. A switch that adds brings the bandwidth term down to $S/\beta$. A
+each node first and then all-reduces a slice of $S/g$ on each NIC. Against
+a ring that has one NIC per node it is up to $(G-1)/(n-1)$ times faster.
+Against a ring that runs in $g$ copies on all NICs it keeps only its
+smaller count of bytes and steps. A switch that adds brings the bandwidth
+term down to $S/\beta$. A
 protocol sets the latency of a step and the share of the rate that carries
 data, and a collective is a kernel whose channels occupy SMs. NCCL picks
 algorithm and protocol from a table that models the machine. On the box the

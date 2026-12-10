@@ -3,17 +3,17 @@
 
 When we trained on four GPUs in :numref:`sec_multi_gpu_concise`, the cards
 exchanged their gradients at about 2.4 GB/s. The same cards sit in PCIe
-slots whose wires carry more than 30 GB/s in each direction, and a copy
-between pinned host memory and one card reaches about 25 GB/s
-(:numref:`subsec_hw-interconnects`). One set of wires gave us three rates,
-with a factor of ten between the last two. At the time we explained the gap
-in two steps. The cards of our machine cannot address each other, so every
-byte makes a detour through host memory, and a copy between two cards can
-then be no faster than a copy to one. The remaining factor of ten we traced
-to the library that runs the exchange, which carries the bytes along the
-detour with kernels of its own. Both statements were true. They rested on
-one benchmark, on one pair of cards, in one machine, and we shall see that
-even the choice of the pair was not innocent.
+slots whose wires carry more than 30 GB/s in each direction, and
+:numref:`subsec_lm_hw_host_link` has just measured a copy between pinned
+host memory and one card at about 25 GB/s. One set of wires gives us three
+rates, with a factor of ten between the last two. When we first met the gap,
+we explained it in two steps. The cards of our machine cannot address each
+other, so every byte makes a detour through host memory, and a copy between
+two cards can then be no faster than a copy to one. The remaining factor of
+ten we traced to the library that runs the exchange, which carries the
+bytes along the detour with kernels of its own. Both statements were true.
+They rested on one benchmark, on one pair of cards, in one machine, and we
+shall see that even the choice of the pair was not innocent.
 
 The next server you use will be wired differently. It may be a rented
 machine with eight data-center GPUs, of which you know the hourly price and
@@ -269,8 +269,8 @@ number per edge will not do, and we need two.
 ## Link Measurements
 :label:`subsec_lm_hw_measure_links`
 
-The simplest model with two numbers is a straight line. A transfer of $n$
-bytes takes
+The simplest model with two numbers is a straight line, and we have used it
+once already. A transfer of $n$ bytes takes
 
 $$
 t(n) = \alpha + \frac{n}{\beta},
@@ -278,14 +278,16 @@ $$
 :eqlabel:`eq_lm_hw_alpha_beta`
 
 a latency $\alpha$ in seconds plus the bytes divided by a bandwidth $\beta$
-in bytes per second. This is the latency–bandwidth model
-:cite:`Hockney.1994` that :numref:`subsec_mg-accounting` applied to one
-all-reduce. That section wrote $\beta_\textrm{link}$ for the time per byte,
-and our $\beta$ is its inverse. The product of the two parameters is a
-size. A message of $n_{1/2} = \alpha\beta$ bytes spends half of its time on
-the fixed cost and travels at half of $\beta$. A message much smaller than
-$n_{1/2}$ costs $\alpha$ whatever its size, and only a message much larger
-sees the bandwidth.
+in bytes per second. :numref:`subsec_lm_hw_host_link` fitted this line to
+the host link, to a drive and to an object store. It is the
+latency–bandwidth model :cite:`Hockney.1994`, which
+:numref:`subsec_mg-accounting` applied to one all-reduce. That section
+wrote $\beta_\textrm{link}$ for the time per byte, and our $\beta$ is its
+inverse. The product of the two parameters is a size. A message of
+$n_{1/2} = \alpha\beta$ bytes spends half of its time on the fixed cost
+and travels at half of $\beta$. A message much smaller than $n_{1/2}$
+costs $\alpha$ whatever its size, and only a message much larger sees the
+bandwidth.
 
 Two measurements at the two ends of the line give its parameters without
 any fitting, and we begin with those, on the edges themselves, before any
@@ -317,13 +319,13 @@ assert np.nanmax(mat['gbs']) < host  # every copy crosses two host links
 Peer access is refused, so every one of these copies was staged. A pair
 across the two bridges copies at 22 GB/s and a pair behind one bridge at
 19.5. Compare both with the 25 GB/s of a pinned copy between host memory and
-a single card (:numref:`subsec_hw-interconnects`): a copy between two cards
-runs at 0.8 to 0.9 of the rate of a copy to one. That is better than one might
-fear. The bytes cross two links, and a copy that went all the way up before
-it started down would manage half the rate. The two legs must therefore
-overlap in time, with the driver passing the buffer along in pieces.
-NVIDIA's own test program, run with peer access disabled, reports the same
-19 to 22 GB/s.
+a single card (:numref:`subsec_lm_hw_host_link`): a copy between two cards
+runs at 0.8 to 0.9 of the rate of a copy to one. That is better than one
+might fear. The bytes cross two links, and a copy that went all the way up
+before it started down would manage half the rate. The two legs must
+therefore overlap in time, with the driver passing the buffer along in
+pieces. NVIDIA's own test program, run with peer access disabled, reports
+the same 19 to 22 GB/s.
 
 Four bytes take 18 to 19 µs on every pair, as an average over a run of
 copies that follow one another without a pause. A latency that is the same
@@ -464,18 +466,17 @@ is refused, NCCL lets the cards meet in a buffer in host memory. On the left
 of the plot every curve rises in proportion to the message size, which is
 what a fixed time per message looks like. On the right every curve is flat,
 at 2 to 4 GB/s. The dashed line marks one pinned copy between host memory
-and a card, the rate of about 25 GB/s that we know from
-:numref:`subsec_hw-interconnects`, and the staged copies of the heat map
-ran below it. On the same wires, between the same cards, a collective
-moves bytes six to ten times more slowly than a plain copy. This is the 2.4
-GB/s of :numref:`sec_multi_gpu_concise` again, now for every placement and
-operation, and the plot adds what one number could not say: the wire is not
-what limits NCCL on this machine.
+and a card, the 25 GB/s of :numref:`subsec_lm_hw_host_link`, and the staged
+copies of the heat map ran below it. On the same wires, between the same
+cards, a collective moves bytes six to ten times more slowly than a plain
+copy. This is the 2.4 GB/s of :numref:`sec_multi_gpu_concise` again, now
+for every placement and operation, and the plot adds what one number could
+not say: the wire is not what limits NCCL on this machine.
 
 Before we ask what does, let us put numbers on the curves, one $\alpha$ and
 one $\beta$ for each collective and placement. This time we have a whole
 sweep of sizes for each of them, and we fit. The tool is `fit_alpha_beta` of
-:numref:`sec_lm_memory_tiers`, a weighted least-squares fit of
+:numref:`subsec_lm_hw_host_link`, a weighted least-squares fit of
 :eqref:`eq_lm_hw_alpha_beta` in which a point with time $t$ has the weight
 $1 / t^2$. The weights matter. Our messages run from 8 bytes to 256 MiB and
 their times from microseconds to a tenth of a second, so an unweighted fit
@@ -489,12 +490,14 @@ somewhere, and it fails here. The curves are not the straight lines of
 :eqref:`eq_lm_hw_alpha_beta`. The bus bandwidth rises to a peak at messages
 of about a megabyte and then settles on a lower plateau, so that one line
 through all sizes would report a rate that the large messages do not reach.
-We therefore fit in two pieces. The latency $\alpha$ comes from
-`fit_alpha_beta` on the messages of up to 64 KiB, and $\beta$ is the median
-rate of the messages of 4 MiB and more, stated in the convention of bus
-bandwidth so that it reads as the rate of a link. The intervals in the
-table are 95% intervals over three separate processes. They say how well a
-run repeats, and nothing about how well a line fits.
+The large copies of :numref:`subsec_lm_hw_host_link` did not lie on one
+line either, and we do here what we did there: we fit in two pieces. The
+latency $\alpha$ comes from `fit_alpha_beta` on the messages of up to 64
+KiB, and $\beta$ is the median rate of the messages of 4 MiB and more,
+stated in the convention of bus bandwidth so that it reads as the rate of a
+link. The intervals in the table are 95% intervals over three separate
+processes. They say how well a run repeats, and nothing about how well a
+line fits.
 
 ```{.python .input #server-paths-fits}
 %%tab pytorch
@@ -792,16 +795,25 @@ loaded its bridge with about 37, if its two copies shared the 25 GB/s
 evenly. That is five patterns between 33 and 42. A host bridge with one
 capacity of 35 to 40 GB/s for its two directions together would produce all
 five to within a tenth, and the slowness of the pair behind one bridge with
-them.
+them. We have seen this capacity before. In
+:numref:`subsec_lm_hw_host_link` two cards behind one bridge received 36
+GB/s from host memory together, and in :numref:`subsec_lm_hw_offload_run`
+the gradients and the weights of one card, which travel in opposite
+directions, shared about as much.
 
 It would not produce the sixth. The two copies across the bridges pass each
 bridge in one direction only, and under this account they should reach 35
 to 40 GB/s together. They reach 28. A second limit must therefore act on
-traffic from one bridge to the other, at about 28 GB/s, in a bridge or in
-the CPU between them. An account that needs two limits for six numbers is
-not one to be proud of. It is the simplest that we have, and we have not
-tested it against the other candidates, host memory and the driver's
-staging code (exercise :exref:`ex_lm_hw_paths-budget`).
+them, at about 28 GB/s. Where does it sit? The copies of
+:numref:`subsec_lm_hw_host_link` give a hint. Two cards behind one bridge
+sent 27 GB/s to host memory together, where two cards behind different
+bridges sent 45. Those copies ended in host memory and never descended
+through a second bridge, so the limit seems to act on what two cards send
+upward through the bridge that they share, and not on the crossing from one
+bridge to the other. An account that needs two limits for six numbers is not
+one to be proud of. It is the simplest that we have, and we have not tested
+it against the other candidates, host memory and the driver's staging code
+(exercise :exref:`ex_lm_hw_paths-budget`).
 
 Whatever the budget turns out to be, the flows of a pattern behave as if
 they all drew on it, wherever they start and end. A pattern then costs
@@ -1256,7 +1268,7 @@ the line to fail somewhere, and look where.
 ::: {.col}
 - Peer access is refused: every copy goes through host memory.
 - **Across the bridges:** 22 GB/s. **Behind one bridge:** 19.5 GB/s. A
-  pinned copy to one card: about 23.
+  pinned copy to one card: about 25.
 - **4 bytes:** 18 to 19 µs on every pair, so $n_{1/2}$ is about 400 kB.
 - The pair that the matrix calls closer is slower, probably because both
   legs of its copy pass one host bridge (not tested).
@@ -1400,7 +1412,7 @@ the times that a tree and a star through host memory predict:
 
 ::: {.d2l-note}
 Simplest account, untested: 35 to 40 GB/s through a bridge with both
-directions counted, plus about 28 GB/s one way between the bridges.
+directions counted, plus about 28 GB/s upward through one bridge.
 :::
 :::
 

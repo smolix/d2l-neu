@@ -846,11 +846,12 @@ From batch 1 to batch 16 the price of a generated token falls to about a
 twelfth, while each user's stream slows from 52 to 38 tokens per second, by
 about a quarter. (These are measured points. The fitted line of
 :numref:`subsec_lm_hw_frontier`, which lies a few percent off them at either
-end, put the slowdown at a fifth.) This is the energy result again, now in dollars, and the
-advice is the same: fill the batch as far as the promised latency allows. On
-this card memory ends the descent before latency does, since 17 such
-sequences fill its 24 GB (:numref:`sec_lm_workload_hardware`). The sixteen
-users of our opening were nearly all that it could hold.
+end, put the slowdown at a fifth.) This is the energy result again, now in
+dollars, and the advice is the same: fill the batch as far as the promised
+latency allows. On this card memory ends the descent before latency does,
+since 17 such sequences fill its 24 GB
+(:numref:`sec_lm_workload_hardware`). The sixteen users of our opening were
+nearly all that it could hold.
 
 The utilization enters as bluntly as the batch does. A GPU that serves
 during half of its paid hours doubles the price of every token, and a fleet
@@ -864,8 +865,9 @@ providers list separate prices for input and for output tokens. A prefix
 that is found in a cache need not be prefilled at all, so a cache that holds
 the prefix of every second prompt, the hit rate `h` of the cell, removes
 half of the prefill cost. We count the loading of a cached prefix as costing
-nothing here. :numref:`sec_lm_memory_tiers` weighs loading against
-recomputing.
+nothing here. That is nearly true of a cache that waits in host memory:
+:numref:`subsec_lm_hw_kv_reuse` found that it loads more than ten times
+faster than the prefill runs.
 
 The same division prices any design. :numref:`sec_lm_accelerator_design`
 described chips that hold the weights of a model in their own SRAM, spread

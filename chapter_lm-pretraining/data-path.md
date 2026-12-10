@@ -394,16 +394,17 @@ each document.*
 
 **Proof.** We proceed by induction over the layers. At the input the claim
 holds because the embedding depends on the token only, and RoPE adds nothing
-to the embeddings. Suppose that the claim holds below some block. The block's
-attention gives token $i$ a weighted sum over the keys that the mask allows.
-These are the earlier tokens of its own document, the same keys as when the
-document is alone. The score of a pair depends on the states of $i$ and $j$,
-which agree by assumption, and through RoPE on the difference of the two
-positions (:numref:`subsec_pos-rope`). A difference does not change when both
-positions are shifted by the same amount, so it does not care where the
-counting began. The normalizations and the feed-forward layer act on each
-token separately. Hence the states agree above the block as well.
-$\blacksquare$
+to the embeddings.
+
+Suppose now that the claim holds below some block. The block's attention
+gives token $i$ a weighted sum over the keys that the mask allows. These are
+the earlier tokens of its own document, the same keys as when the document is
+alone. The score of a pair depends on the states of $i$ and $j$, which agree
+by assumption, and through RoPE on the difference of the two positions
+(:numref:`subsec_pos-rope`). A difference does not change when both positions
+are shifted by the same amount, so it does not care where the counting began.
+The normalizations and the feed-forward layer act on each token separately.
+Hence the states agree above the block as well. $\blacksquare$
 
 The proof also shows where a learned table differs. It adds a vector for the
 absolute position to the embedding, so the base case fails unless the

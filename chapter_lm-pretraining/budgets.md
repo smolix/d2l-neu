@@ -11,20 +11,19 @@ would have served us better.
 language model falls as a power law in its parameters and in its training
 tokens, and for a fixed amount of training compute the lowest loss is
 reached with roughly twenty tokens per parameter. The same section noted
-that the small models which people release and run, of a few billion
-parameters or fewer, do not follow the rule. They were trained on hundreds
-or thousands of tokens per parameter. Their makers knew the rule, and the
-section gave their reason in a sentence: a model is paid for twice, once
-when it is trained and again for every token that it generates, and the
-rule counts the first bill only. The second bill grows with the size of the
-model and with the number of tokens that its users will ask for. When that
-number is large, a smaller model that was trained for longer reaches the
-same loss at a lower total cost.
+that the small models which people release and run were trained on
+hundreds or thousands of tokens per parameter, and it gave the reason in a
+sentence. A model is paid for twice, once when it is trained and again for
+every token that it generates, and the rule counts the first bill only.
+The second bill grows with the size of the model and with the number of
+tokens that its users will ask for. When that number is large, a smaller
+model that was trained for longer reaches the same loss at a lower total
+cost.
 
 How much smaller should the model be, and how far can the answer be
-trusted? Both questions were left open, and they are the subject of this
-section. We write the two bills into one objective and solve it. That is
-the easy part, and it takes one line of calculus.
+trusted? Both questions were left open. In this section we write the two
+bills into one objective and solve it. That is the easy part, and it takes
+one line of calculus.
 
 The answer is only as good as three things that enter it, and the rest of
 the section examines them in turn. A generated token does not cost what a

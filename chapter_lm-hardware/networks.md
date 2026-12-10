@@ -942,23 +942,29 @@ At $\epsilon = 0.3$ one changes: data parallelism for the mixture of experts
 on the TPU pod, at 0.21, now passes. No verdict on a pipeline moves, and
 none on data parallelism for the dense model.
 
-The cell has a blind spot. It re-reads the axes that the layouts contain,
-and a degree that `layout_for` refused is in no layout. Three refusals lay
-close to the line: tensor parallelism of degree 8 on the A100 node at 0.16,
-expert parallelism of degree 2 on the NVL72 at 0.16, and tensor parallelism
-of degree 2 on the TPU pod at about a quarter. A calculator with
-$\epsilon = 0.3$ would have granted all three.
+Look once more at the verdict that the looser threshold changed. Its 0.21 is
+what an overlap of 0.9 leaves of a ratio of 2.1, and here the rule
+$\rho\,(1 - f)$ overreaches. A chip that sends for two seconds and computes
+for one does not finish its step in less than two, whatever the schedule. A
+fixed overlap is a fair model of small ratios only. A ratio above one can
+shed at most the one second of arithmetic that there is to hide behind.
+
+The cell also has a blind spot. It re-reads the axes that the layouts
+contain, and a degree that `layout_for` refused is in no layout. Three
+refusals lay close to the line: tensor parallelism of degree 8 on the A100
+node at 0.16, expert parallelism of degree 2 on the NVL72 at 0.16, and
+tensor parallelism of degree 2 on the TPU pod at about a quarter. A
+calculator with $\epsilon = 0.3$ would have granted all three.
 
 So the calculator speaks with two degrees of confidence. It is firm at the
 two ends. A pipeline passes everywhere, by more than an order of magnitude.
-Tensor parallelism of degree 8 across a NIC stands at 2.0, and no schedule
-can hide that: a chip that sends for two seconds and computes for one does
-not finish its step in less than two. Between the ends, the degree of tensor
-or expert parallelism inside a domain is a decision at the margin. It moves
-with $\epsilon$, with the assumed overlap, with the assumed MFU of 0.4 and,
-as the NVL72 showed, with a tenth in a datasheet. The ratios are counts, and
-we stand by them. How far to push an axis whose count lies near the line is
-a question for a measurement.
+Tensor parallelism of degree 8 across a NIC stands at 2.0, and we have just
+seen that no schedule hides a ratio of two. Between the ends, the degree of
+tensor or expert parallelism inside a domain is a decision at the margin. It
+moves with $\epsilon$, with the assumed overlap, with the assumed MFU of 0.4
+and, as the NVL72 showed, with a tenth in a datasheet. The ratios are
+counts, and we stand by them. How far to push an axis whose count lies near
+the line is a question for a measurement.
 
 ### Training across Datacenters
 
@@ -1526,9 +1532,11 @@ The same layouts, read against a stricter and a looser threshold:
 
 ::: {.d2l-note}
 All five tensor and expert placements fall at $\epsilon = 0.05$, and no
-pipeline verdict moves. The cell cannot loosen a refusal. Three were close
-and would pass at 0.3: tensor degree 8 on the A100 node (0.16), expert
-degree 2 on the NVL72 (0.16), tensor degree 2 on the TPU pod (about 0.25).
+pipeline verdict moves. The change at 0.3 is the overlap rule overreaching:
+0.21 is a tenth of a ratio of 2.1. The cell cannot loosen a refusal. Three
+were close and would pass at 0.3: tensor degree 8 on the A100 node (0.16),
+expert degree 2 on the NVL72 (0.16), tensor degree 2 on the TPU pod (about
+0.25).
 :::
 :::
 

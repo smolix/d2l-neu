@@ -27075,13 +27075,14 @@ d2l.PRETRAIN_ARTIFACTS['cpt-runs'] = (
 d2l.PRETRAIN_ARTIFACTS['smollm3-trajectory'] = (
     'lm-smollm3-trajectory-v2', 'json-table')
 
-d2l.PRETRAIN_SOURCES['numinamath-cot'] = (
-    'dataset', 'AI-MO/NuminaMath-CoT',
-    '9d8d210c9f6a36c8f3cd84045668c9b7800ef517', 'apache-2.0')
 d2l.PRETRAIN_SOURCE_FILES['openthoughts3-all'] = tuple(
     f'data/train-{k:05d}-of-00120.parquet' for k in range(120))
-d2l.PRETRAIN_SOURCE_FILES['numinamath-cot'] = tuple(
-    f'data/train-{k:05d}-of-00005.parquet' for k in range(5))
+# registered after its upload (the sha1 printed by gen_cpt_short.py's
+# collect stage):
+# d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1'] = (
+#     d2l.LM_DATA_URL + 'lm-cpt-short-qwen3-8b-v1.jsonl.gz', '<sha1>')
+# d2l.DATA_HUB['lm-cpt-short-qwen3-8b-v1-notices'] = (  # licence notices
+#     d2l.LM_DATA_URL + 'lm-cpt-short-qwen3-8b-v1.json', '<sha1>')
 
 d2l.PRETRAIN_JOBS['cpt-t1'] = ('cpt_arms', lambda: d2l._cpt_t1_call())
 d2l.PRETRAIN_JOBS['cpt-qwen-A'] = ('cpt_arms', lambda: d2l._cpt_qwen_call())
@@ -27183,7 +27184,7 @@ CptData = collections.namedtuple('CptData', ['table', 'shards', 'label'])
 
 _CPT_STREAMS = (  # key, row label, source, licence
     ('traces', 'domain: reasoning traces',
-     'OpenThoughts3-1.2M + NuminaMath-CoT', 'Apache-2.0'),
+     'OpenThoughts3-1.2M + Qwen3-8B CoT', 'Apache-2.0, MIT'),
     ('replay', 'replay: FineWeb-Edu', 'FineWeb-Edu file 005', 'ODC-By'),
     ('val_domain', 'val: held-out traces', 'question-disjoint',
      'Apache-2.0'),
@@ -27192,10 +27193,12 @@ _CPT_STREAMS = (  # key, row label, source, licence
     ('val_book', 'held-out book', 'never trained', 'CC BY-SA 4.0'))
 
 _CPT_T1_TRACES = 'OpenThoughts3-1.2M'  # T1 keeps recipe 1's selection
+_CPT_T1_LICENCE = 'Apache-2.0'  # its licence (the T2 mix adds MIT)
 
 _CPT_DIRS = {  # 'heldout': recipe 1's split.json and held-out set
     't1': os.path.join('..', 'data', 'lm', 'cpt-t1-traces-v1'),
-    't2': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v2'),
+    # v3: the mix with Qwen3-8B solutions (manifest v6); v2 backs v5
+    't2': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v3'),
     'heldout': os.path.join('..', 'data', 'lm', 'cpt-qwen-traces-v1')}
 
 _CPT_T1_KEYS = {'traces': 'cpt-traces-12m', 'val_domain': 'cpt-traces-val',
@@ -27390,6 +27393,7 @@ def _shard_table(shards, tier='t2'):
     for k, label, src, lic in _CPT_STREAMS:
         if k == 'traces':
             src = f'{_CPT_T1_TRACES if tier == "t1" else src}, {form}'
+            lic = _CPT_T1_LICENCE if tier == 't1' else lic
         rows.append((label, shards[k].n_docs, shards[k].n_tokens, src, lic))
     return pd.DataFrame(rows, columns=['stream', 'documents', 'tokens',
                                        'source', 'licence'])
@@ -27401,7 +27405,7 @@ def _cpt_qwen_regenerating():
 def cpt_data(tier='t2'):
     """The arms' data: CptData(table, shards, label). table: per stream
     (domain reasoning: at T2 long OpenThoughts3-1.2M traces and short
-    NuminaMath-CoT solutions, 60:40 by tokens, at T1 OpenThoughts3-1.2M
+    Qwen3-8B solutions, 60:40 by tokens, at T1 OpenThoughts3-1.2M
     traces; replay FineWeb-Edu; the three evaluation sets: held-out
     traces, FineWeb-Edu validation, held-out book) documents, tokens,
     source and licence. 't1': the R2-tokenized shards.
@@ -27577,7 +27581,11 @@ _GSM8K_CUE = 'The final answer is $\\boxed{'  # budget forcing (s1)
 
 _CHAT_MARKS = ('<|im_start|>', '<|im_end|>', '<think>', '</think>')
 
-_GSM8K_SCORER = 2  # raise when gsm8k_chat_answer, the box or marks change
+_GSM8K_SCORER = dict(  # per format: raise when its answer or stop rules change
+    completion=3,  # 3: stops at the chat marks (run 4)
+    chat=2)  # gsm8k_chat_answer, the box, forcing
+
+_GSM8K_FORMATS = ('completion', 'chat')
 
 _GSM8K_TEXT = ['text', 'pred', 'forced_pred', 'forced_text']  # local only
 
@@ -27624,6 +27632,16 @@ def gsm8k_force_prompt(prompt, text):
     close = '\n</think>' if opened and not closed else ''
     return prompt + text + close + '\n\n' + _GSM8K_CUE
 
+def _ended_at_mark(tokenizer, g):
+    """Whether the completion reply g (a Generation) ended at a chat
+    marker. generate cuts the text before the stop string that ended a
+    reply ('stop'), so the decoded tokens, whose text g.text begins,
+    show which one it was; a marker inside the text also counts."""
+    if any(m in g.text for m in _CHAT_MARKS):  # guard: generate cut it
+        return True
+    return g.finish_reason == 'stop' and tokenizer.decode(
+        g.token_ids)[len(g.text):].startswith(_CHAT_MARKS)
+
 def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
                 budget=None, batch_size=None, chat_prompt=None, force=None,
                 end_token='<|endoftext|>', decoding=None):
@@ -27634,13 +27652,16 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
     answer of its own is continued from gsm8k_force_prompt for at most
     `force` tokens, default _CPT_GSM8K['force'], 0 = off; else the score),
     cut (stopped at the budget), thinks and closed (opened and closed a
-    think block), chat_tokens (wrote a ChatML or think marker),
-    new_tokens, and the columns of _GSM8K_TEXT: the reply's text, its
-    answer (pred), the forced answer and the forced continuation's text
-    (None when not forced). budget is {format: n}, batch_size {format or
-    'force': n}; end_token is the tokenizer's document end (Qwen3's
-    <|endoftext|>, SmolLM3's <|end_of_text|>), which ends a completion,
-    and with <|im_end|> a chat reply. decoding is {format: generate's
+    think block), chat_tokens (a chat reply wrote a ChatML or think
+    marker; a completion ended at one), new_tokens, and the columns of
+    _GSM8K_TEXT: the reply's text (a completion's without the string
+    that stopped it), its answer (pred), the forced answer and the forced
+    continuation's text (None when not forced). budget is {format: n},
+    batch_size {format or 'force': n}; end_token is the tokenizer's
+    document end (Qwen3's <|endoftext|>, SmolLM3's <|end_of_text|>),
+    which ends a completion (as do 'Q:' and the strings of _CHAT_MARKS,
+    stop strings, so the same for every tokenizer), and with <|im_end|>
+    a chat reply. decoding is {format: generate's
     strategy and its settings}; a format without one, and the forced
     continuation, decode greedily; a sampled format draws one reply per
     item from the item's own seed (_gsm8k_seed) unless its entry gives
@@ -27654,9 +27675,9 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
            (end_token, '<|im_end|>')}
     rows = []
     for fmt in formats:
-        if fmt == 'completion':  # a ChatML end is text here, not a stop
+        if fmt == 'completion':  # a chat marker ends the reply, as 'Q:'
             prompts, stop, eos = ([it['prompt'] for it in items],
-                                  ['Q:'], [ids[end_token]])
+                                  ['Q:', *_CHAT_MARKS], [ids[end_token]])
         elif fmt == 'chat':
             prompts, stop, eos = ([chat_prompt(it['question'])
                                    for it in items], None, list(ids.values()))
@@ -27672,19 +27693,22 @@ def score_gsm8k(model, tokenizer, items, formats=('completion', 'chat'),
             preds = [gsm8k_chat_answer(g.text, g.finish_reason)
                      for g in gens]
             forced, more_text = list(preds), [None] * len(gens)
+            marked = [any(m in g.text for m in _CHAT_MARKS) for g in gens]
         else:  # the reply has ended at its first chat marker
+            # guard: generate already stops at the markers and cuts them
             preds = [num(g.text[:min(
                 [g.text.find(m) for m in _CHAT_MARKS if m in g.text],
                 default=None)]) for g in gens]
             forced, more_text = preds, [None] * len(gens)
+            marked = [_ended_at_mark(tokenizer, g) for g in gens]
         right = lambda p, it: float(p is not None and p == it['reference'])
-        for it, g, pred, fp, mt in zip(items, gens, preds, forced, more_text):
+        for it, g, pred, fp, mt, mk in zip(items, gens, preds, forced,
+                                           more_text, marked):
             opened, closed = _think_state(g.text)
             rows.append(dict(format=fmt, item_id=it['id'],
                              score=right(pred, it), forced=right(fp, it),
                              cut=g.finish_reason == 'length', thinks=opened,
-                             closed=closed, chat_tokens=any(
-                                 m in g.text for m in _CHAT_MARKS),
+                             closed=closed, chat_tokens=mk,
                              new_tokens=len(g.token_ids), text=g.text,
                              pred=pred, forced_pred=fp, forced_text=mt))
     res = pd.DataFrame(rows, columns=[c for c in _CPT_COLUMNS['gsm8k']
@@ -27799,83 +27823,128 @@ def gsm8k_shard_bounds(n, shards, align=32):
     return [(a, min(b, n)) for a, b in zip([0] + ends[:-1], ends)]
 
 def _cpt_gsm8k_one(folder, ident, model_fn, items, shard=None):
-    """score_gsm8k of the model model_fn() returns, kept in
-    folder/gsm8k.json.gz under ident (read back when ident matches; a file
-    of another model or setting is refused). shard=(i, k) scores only the
-    i-th of k item shards (gsm8k_shard_bounds) without forcing, kept in
-    folder/gsm8k-shard{i}of{k}.json.gz, and returns None (also when that
-    shard or the merged file is there); once all k shard
-    files are there, the call without shard merges them in item order
-    (the item ids checked against items, per format), forces the chat
-    replies of all shards in one pass (gsm8k_force) and writes the file,
-    which then equals one run's (the same batches, so the same rounding;
-    differences can come only from nondeterministic GPU kernels). A shard
-    whose file is there is checked and kept, not scored again."""
-    path = os.path.join(folder, 'gsm8k.json.gz')
-    if os.path.exists(path):
-        res = d2l._read_result(path, 'json-table')
-        d2l._check_config(res, ident, path)
-        return None if shard is not None else res
-    part = lambda i, k: os.path.join(folder, f'gsm8k-shard{i}of{k}.json.gz')
+    """score_gsm8k of the model model_fn() returns, one file per format
+    (folder/gsm8k-<format>.json.gz) under ident, the model's identity,
+    with that format's settings (_cpt_gsm8k_settings(format)): a file is
+    read back when its identity matches and refused otherwise, and only
+    the formats without a file are scored, so a change to one format's
+    settings leaves the other format's file valid. shard=(i, k) scores
+    only the i-th of k item shards (gsm8k_shard_bounds) without forcing,
+    kept in folder/gsm8k-<format>-shard{i}of{k}.json.gz, and returns
+    None (also when those shards or the formats' files are there); once
+    all k shard files of a format are there, the call without shard
+    merges them in item order (the item ids checked against items),
+    forces the chat replies of all shards in one pass (gsm8k_force) and
+    writes the format's file, which then equals one run's (the same
+    batches, so the same rounding; differences can come only from
+    nondeterministic GPU kernels). A shard whose file is there is
+    checked and kept, not scored again. A file of the old layout (both
+    formats in gsm8k.json.gz or gsm8k-shard*) is refused, not ignored.
+    Returns the completion rows, then the chat rows."""
+    path = lambda f: os.path.join(folder, f'gsm8k-{f}.json.gz')
+    part = lambda f, i, k: os.path.join(folder,
+                                        f'gsm8k-{f}-shard{i}of{k}.json.gz')
+    want = lambda f, **kw: dict(ident, settings=_cpt_gsm8k_settings(f),
+                                **kw)
+    write = lambda p, res, config: d2l._write_result(
+        p, 'json-table', res.reset_index(drop=True), dict(config=config,
+                                                         label=''))
+    old = [x for x in (os.listdir(folder) if os.path.isdir(folder) else [])
+           if x == 'gsm8k.json.gz' or (x.startswith('gsm8k-shard')
+                                       and x.endswith('.json.gz'))]
+    if old:  # the layout before run 4: both formats in one file
+        raise ValueError(f'{folder}: {sorted(old)} hold both formats under '
+                         'one identity (the old layout): migrate the chat '
+                         'rows to gsm8k-chat.json.gz or move them aside')
+    done = {}
+    for f in _GSM8K_FORMATS:
+        if os.path.exists(path(f)):
+            done[f] = d2l._read_result(path(f), 'json-table')
+            d2l._check_config(done[f], want(f), path(f))
+    todo = [f for f in _GSM8K_FORMATS if f not in done]
     if shard is not None:
         i, k = shard
         a, b = gsm8k_shard_bounds(len(items), k)[i]
-        if os.path.exists(part(i, k)):  # done before: checked, kept
-            d2l._check_config(d2l._read_result(part(i, k), 'json-table'),
-                              dict(ident, shard=[i, k, a, b]), part(i, k))
-            return None
-        model, tok = model_fn()
-        res = score_gsm8k(model, tok, items[a:b], force=0,
-                          decoding=_CPT_GSM8K['decoding'])
-        os.makedirs(folder, exist_ok=True)
-        d2l._write_result(part(i, k), 'json-table', res, dict(
-            config=dict(ident, shard=[i, k, a, b]), label=''))
+        rest = []
+        for f in todo:
+            if os.path.exists(part(f, i, k)):  # done before: checked, kept
+                d2l._check_config(d2l._read_result(part(f, i, k),
+                                                   'json-table'),
+                                  want(f, shard=[i, k, a, b]), part(f, i, k))
+            else:
+                rest.append(f)
+        if rest:
+            model, tok = model_fn()
+            res = score_gsm8k(model, tok, items[a:b], formats=rest, force=0,
+                              decoding=_CPT_GSM8K['decoding'])
+            os.makedirs(folder, exist_ok=True)
+            for f in rest:
+                write(part(f, i, k), res[res['format'] == f],
+                      want(f, shard=[i, k, a, b]))
         return None
-    found = sorted(f for f in (os.listdir(folder) if os.path.isdir(folder)
-                               else []) if f.startswith('gsm8k-shard')
-                   and f.endswith('.json.gz'))
-    if found:
-        k = int(found[0].split('of')[1].split('.')[0])
-        want = [os.path.basename(part(i, k)) for i in range(k)]
-        if found != sorted(want):
-            raise FileNotFoundError(f'{folder}: shard files {found}, need '
-                                    f'{want}')
+    found = {}
+    for f in todo:
+        pre = f'gsm8k-{f}-shard'
+        found[f] = sorted(x for x in (os.listdir(folder) if os.path.isdir(
+            folder) else []) if x.startswith(pre) and x.endswith('.json.gz'))
+    for f in [f for f in todo if found[f]]:  # merge a format's shards
+        k = int(found[f][0].split('of')[1].split('.')[0])
+        names = sorted(os.path.basename(part(f, i, k)) for i in range(k))
+        if found[f] != names:
+            raise FileNotFoundError(f'{folder}: shard files {found[f]}, '
+                                    f'need {names}')
         parts = []
         for i, (a, b) in enumerate(gsm8k_shard_bounds(len(items), k)):
-            r = d2l._read_result(part(i, k), 'json-table')
-            d2l._check_config(r, dict(ident, shard=[i, k, a, b]), part(i, k))
-            parts.append(r)
-        res = pd.concat([r[r['format'] == f] for f in ('completion', 'chat')
-                         for r in parts], ignore_index=True)
-        for f in ('completion', 'chat'):
-            got = res.loc[res['format'] == f, 'item_id'].tolist()
-            if got != [it['id'] for it in items]:
-                raise ValueError(f'{folder}: the shards\' {f} items are '
-                                 'not the items in order')
+            r = d2l._read_result(part(f, i, k), 'json-table')
+            d2l._check_config(r, want(f, shard=[i, k, a, b]), part(f, i, k))
+            parts.append(r[r['format'] == f])
+        res = pd.concat(parts, ignore_index=True)
+        if res['item_id'].tolist() != [it['id'] for it in items]:
+            raise ValueError(f"{folder}: the shards' {f} items are not the "
+                             'items in order')
+        if f == 'chat':
+            model, tok = model_fn()
+            res = gsm8k_force(model, tok, items, res)
+        os.makedirs(folder, exist_ok=True)
+        write(path(f), res, want(f))
+        for x in found[f]:
+            os.remove(os.path.join(folder, x))
+        done[f] = res
+    rest = [f for f in todo if f not in done]
+    if rest:
         model, tok = model_fn()
-        res = gsm8k_force(model, tok, items, res)
-    else:
-        model, tok = model_fn()
-        res = score_gsm8k(model, tok, items, decoding=_CPT_GSM8K['decoding'])
-    os.makedirs(folder, exist_ok=True)
-    d2l._write_result(path, 'json-table', res, dict(config=ident, label=''))
-    for f in found:
-        os.remove(os.path.join(folder, f))
-    return res
+        res = score_gsm8k(model, tok, items, formats=rest,
+                          decoding=_CPT_GSM8K['decoding'])
+        os.makedirs(folder, exist_ok=True)
+        for f in rest:
+            done[f] = res[res['format'] == f].reset_index(drop=True)
+            write(path(f), done[f], want(f))
+    return pd.concat([done[f] for f in _GSM8K_FORMATS], ignore_index=True)
 
-def _cpt_gsm8k_settings():
-    """The GSM8K settings of every cached file and of the T2 result's
-    configuration: _CPT_GSM8K (decoding included), the batch sizes and the
-    scorer's version."""
-    return d2l._jsonable(dict(_CPT_GSM8K, batch=_GSM8K_BATCH,
-                              scorer=_GSM8K_SCORER))
+def _cpt_gsm8k_settings(fmt=None):
+    """The GSM8K settings of format fmt ('completion' or 'chat'), which
+    every cached file of that format records: the items (n, seed), its
+    budget, decoding (None: greedy) and batch size, its scorer version
+    (_GSM8K_SCORER) and, for chat, the forced answers' tokens and batch.
+    fmt None gives both formats' ({format: settings}), the T2 result's
+    configuration."""
+    if fmt is None:
+        return {f: _cpt_gsm8k_settings(f) for f in _GSM8K_FORMATS}
+    s = dict(n=_CPT_GSM8K['n'], seed=_CPT_GSM8K['seed'],
+             budget=_CPT_GSM8K['budget'][fmt],
+             decoding=_CPT_GSM8K['decoding'].get(fmt),
+             batch=_GSM8K_BATCH[fmt], scorer=_GSM8K_SCORER[fmt])
+    if fmt == 'chat':
+        s.update(force=_CPT_GSM8K['force'], force_batch=_GSM8K_BATCH['force'])
+    return d2l._jsonable(s)
 
 def _cpt_gsm8k_all(cfgs, arms=None, base=True, shard=None):
     """GSM8K in both formats for the base and the final weights of every
     arm in arms (default: all of cfgs; T2), one Transformers model whose
-    weights are swapped per arm; the settings of every cached file include
-    the batch sizes (batched decoding in bf16 is not
-    batch-invariant) and the scorer's version. Processes on separate
+    weights are swapped per arm; each model keeps one file per format
+    (_cpt_gsm8k_one), whose settings include the batch sizes (batched
+    decoding in bf16 is not batch-invariant) and the format's scorer
+    version. Processes on separate
     cards fill the same per-model files with arms=() (the base only) and
     arms=[arm], which the merge then reads back; base=False leaves the
     base out (an arm's process then needs no base file: a sampled reply
@@ -27889,7 +27958,6 @@ def _cpt_gsm8k_all(cfgs, arms=None, base=True, shard=None):
     if set(arms) - set(cfgs):
         raise ValueError(f'no configuration for arms {set(arms) - set(cfgs)}')
     items = gsm8k_items(_CPT_GSM8K['n'], _CPT_GSM8K['seed'])
-    settings = _cpt_gsm8k_settings()
     hf = {}
 
     def model(path=None):  # loaded once, on first need
@@ -27904,15 +27972,13 @@ def _cpt_gsm8k_all(cfgs, arms=None, base=True, shard=None):
         return hf['m'], hf['tok']
     out = [_cpt_gsm8k_one(
         os.path.join(d2l._job_root(), 'cpt', 't2-base'), dict(
-            settings=settings, base=_cpt_base_id(cfg0)), model,
-        items, shard)] if base else []
+            base=_cpt_base_id(cfg0)), model, items, shard)] if base else []
     for arm in arms:
         cfg = cfgs[arm]
         path = os.path.join(_cpt_job(cfg), 'ckpt',
                             f's{cfg["steps"]}.safetensors')
         out.append(_cpt_gsm8k_one(_cpt_job(cfg), dict(
-            settings=settings, weights=_file_id(path)),
-            lambda p=path: model(p), items, shard))
+            weights=_file_id(path)), lambda p=path: model(p), items, shard))
     hf.clear()
     d2l.lm_free()
     if shard is not None:
@@ -27922,12 +27988,15 @@ def _cpt_gsm8k_all(cfgs, arms=None, base=True, shard=None):
                      ignore_index=True)[_CPT_COLUMNS['gsm8k']]
 
 def gsm8k_tables(gsm):
-    """The page's two GSM8K tables from runs.gsm8k, or None when it is
+    """The page's three GSM8K tables from runs.gsm8k, or None when it is
     empty (the T1 stand-in): per model the 8-shot, chat and forced-answer
     accuracies, the share of chat replies cut at the budget, the share
-    that never close </think>, and the share of 8-shot replies writing
-    chat markers; per arm the change against the base in points with the
-    95% interval of the paired item bootstrap."""
+    that never close </think>, and the share of 8-shot replies ending at
+    a chat marker; per arm the change against the base in points with the
+    95% interval of the paired item bootstrap; and per arm the 8-shot
+    change apart on the items where its reply ended at a chat marker
+    (leaked, their number) and on the others (_leak_table), so the two
+    can be compared."""
     if not len(gsm):
         return None
     gsm = gsm.assign(open=gsm['thinks'] & ~gsm['closed'])
@@ -27957,7 +28026,36 @@ def gsm8k_tables(gsm):
                          f'{100 * r.ci[1]:+.1f}]')
         rows.append(row)
     return rates, pd.DataFrame(rows, columns=['arm', '8-shot', 'chat',
-                                              'forced'])
+                                              'forced']), _leak_table(gsm)
+
+def _leak_table(gsm, min_items=10):
+    """Per arm of gsm (not the base): leaked, the number of items whose
+    8-shot reply ended at a chat marker, and the arm's 8-shot change
+    against the base in whole points with the paired bootstrap's 95%
+    interval on those items and on the others ('–' under min_items)."""
+    import warnings
+    comp = gsm[gsm['format'] == 'completion']
+    wide = comp.pivot_table(index='item_id', columns='arm', values='score')
+    pts = lambda v: '0' if round(v) == 0 else f'{round(v):+d}'
+    rows = []
+    for arm in [a for a in dict.fromkeys(comp['arm']) if a != 'base']:
+        mine = comp[comp['arm'] == arm]
+        leaked = set(mine.loc[mine['chat_tokens'].astype(bool), 'item_id'])
+        pair = wide[[arm, 'base']].dropna()
+        row = dict(arm=arm, leaked=len(leaked))
+        for name, keep in (('8-shot Δ leaked', pair.index.isin(leaked)),
+                           ('8-shot Δ not leaked',
+                            ~pair.index.isin(leaked))):
+            sub, row[name] = pair[keep], '–'
+            if len(sub) >= min_items:
+                with warnings.catch_warnings():  # often under 100 items
+                    warnings.simplefilter('ignore')
+                    r = d2l.paired_bootstrap(sub[arm], sub['base'])
+                row[name] = (f'{pts(100 * r.mean)} [{pts(100 * r.ci[0])}, '
+                             f'{pts(100 * r.ci[1])}]')
+        rows.append(row)
+    return pd.DataFrame(rows, columns=['arm', 'leaked', '8-shot Δ leaked',
+                                       '8-shot Δ not leaked'])
 
 CptRuns = collections.namedtuple(
     'CptRuns', ['table', 'logs', 'base_docs', 'docs', 'equal', 'items',
@@ -28620,13 +28718,17 @@ _SMOLLM3_TEMPS = (0.8, 1.0, 1.25, 1.5, 2.0)  # the calibration grid
 _SMOLLM3_CTX = 2048  # window of the bits per byte; a trace's one window
 
 _SMOLLM3_ANSWERS = {  # task: its items and what score_gsm8k is given
+    # decoding: the Qwen arms' (chat sampled with a seed per item, 8-shot
+    # greedy; author ruling 2026-12-09)
     'gsm8k': dict(n=500, seed=0, budget=dict(completion=256, chat=4096),
                   force=32, batch=dict(completion=32, chat=32, force=8),
+                  decoding=_CPT_GSM8K['decoding'],
                   ids='e5e6d8e76651b2a68b27a087609cf599f911f941'),
     'gsm-symbolic': dict(instances=5, budget=dict(completion=256,
                                                   chat=4096),
                          force=32, batch=dict(completion=32, chat=32,
-                                              force=8))}
+                                              force=8),
+                         decoding=_CPT_GSM8K['decoding'])}
 
 _SMOLLM3_RUNGS = {  # conditional regeneration: (task, checkpoints)
     'smollm3-symbolic': ('gsm-symbolic', ('lc64k', 'mid'))}
@@ -28857,7 +28959,8 @@ def _smollm3_cached(name, what, ident, compute):
     return res
 
 def _smollm3_settings(task):
-    """The settings a cached or merged answer file of task records."""
+    """The settings a cached or merged answer file of task records
+    (decoding and both formats' scorer versions included)."""
     return d2l._jsonable(dict(_SMOLLM3_ANSWERS[task], scorer=_GSM8K_SCORER,
                               tokenizer=d2l.PRETRAIN_SOURCES[
                                   'smollm3-mid'][2]))
@@ -28871,7 +28974,7 @@ def _smollm3_answers(model, name, task, tokenizer):
         f'smollm3-{name}'][2], settings=_smollm3_settings(task)),
         lambda: score_gsm8k(model(), tokenizer, _smollm3_items(task),
                             budget=cfg['budget'], batch_size=cfg['batch'],
-                            force=cfg['force'],
+                            force=cfg['force'], decoding=cfg['decoding'],
                             end_token='<|end_of_text|>'))
     return res.assign(task=task, checkpoint=_SMOLLM3[name][0])
 
@@ -29066,15 +29169,18 @@ def smollm3_trajectory(names):
 def smollm3_gsm8k(names, n=32):
     """GSM8K scored live for SmolLM3 checkpoints names on the first n of
     the 500 committed items, in both formats, with the committed settings
-    (greedy, budgets and batch sizes; no forced answers), one checkpoint
-    loaded at a time: a DataFrame checkpoint, format, item_id, score, cut
-    and the other flags of score_gsm8k (no text). Greedy decoding in bf16
-    depends on which replies share a batch, so n = 32, the committed
+    (decoding: chat sampled with each item's seed, 8-shot greedy; budgets
+    and batch sizes; no forced answers), one checkpoint loaded at a time:
+    a DataFrame checkpoint, format, item_id, score, cut and the other
+    flags of score_gsm8k (no text). A chat reply's random numbers depend
+    on its item alone (_gsm8k_seed), but its logits in bf16 depend on
+    which replies share a batch, and over thousands of tokens one flipped
+    near-tie changes the rest of the reply, so n = 32, the committed
     batch, gives the committed replies of the first batch on the same GPU
-    type (measured on an RTX 4090: 32 of 32 equal; 25 items in a batch
-    of 25 changed every reply and 7 of the 25 chat scores, 16 correct
-    to 11). The items are _smollm3_items('gsm8k'), checked against the
-    ids the committed result was scored on."""
+    type (measured with greedy decoding on an RTX 4090: 32 of 32 equal;
+    25 items in a batch of 25 changed every reply and 7 of the 25 chat
+    scores, 16 correct to 11). The items are _smollm3_items('gsm8k'),
+    checked against the ids the committed result was scored on."""
     cfg = _SMOLLM3_ANSWERS['gsm8k']
     items = _smollm3_items('gsm8k')[:n]
     tok, out = _smollm3_tokenizer('mid'), []
@@ -29082,6 +29188,7 @@ def smollm3_gsm8k(names, n=32):
         model = _smollm3_load(name)
         res = score_gsm8k(model, tok, items, budget=cfg['budget'],
                           batch_size=cfg['batch'], force=0,
+                          decoding=cfg['decoding'],
                           end_token='<|end_of_text|>')
         out.append(res.drop(columns=_GSM8K_TEXT).assign(
             checkpoint=_SMOLLM3[name][0]))

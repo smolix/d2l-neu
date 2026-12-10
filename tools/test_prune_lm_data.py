@@ -327,7 +327,10 @@ class PruneRepoTest(unittest.TestCase):
     def main_tool(self, *argv, answer='no'):
         bucket = FakeBucket(OBJECTS)
         out, err = io.StringIO(), io.StringIO()
+        run = P.run  # at the fixtures' NOW, so their ages do not drift
         with mock.patch.object(P.r2, 'connect', return_value=bucket), \
+                mock.patch.object(P, 'run', lambda *a, **kw: run(
+                    *a, **dict(kw, now=NOW))), \
                 mock.patch('builtins.input', return_value=answer), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = P.main(['--repo', str(self.work), *argv])

@@ -37,15 +37,18 @@ page's T2 cells on a pending result and the fallback's own label kept
 SmolLM3 trajectory (F25): the merge (token counts, byte-weighted bits per
 byte, GSM8K accuracy, forced accuracy and cut share, no reply text, a
 conditional rung's answers), the rungs only once they are regeneration names,
-`stage_deltas` (planted cloze, GSM8K and bits-per-byte changes) and the
-page's four cells (shapes, widths, pending), the
+`stage_deltas` (planted cloze, GSM8K and bits-per-byte changes; the
+MATH-500 line) and the page's four cells (shapes, widths, pending), the
 calibration table (best temperature, the share of the rise recovered), the
 cloze scores copied from version 1, the live call; bits per byte with no
 prefix token (`_scored_doc` on a hand count, `_doc_stats` against
 `bits_per_byte` without a boundary token and a full forward,
-`_logit_stats` on fixed logits); GSM-Symbolic items, the chat template
-of the mid-training tokenizer, `score_gsm8k` under SmolLM3's end token;
-the MATH-500 rung gone after the F26 gate; `lm_regen.py --prefetch
+`_logit_stats` on fixed logits); MATH-500's numeric filter and answers,
+the Minerva prompt, GSM-Symbolic items, the chat template of the
+mid-training tokenizer, `score_gsm8k` under SmolLM3's end token and with
+kind='math'; the MATH-500 rung ruled in by the gate on sampled replies
+(run 4: its jobs, its chat replies sampled with seeds of their own and
+the decoding in its identity); `lm_regen.py --prefetch
 --sources`; the regeneration jobs against the page's literals; the reasoning-trace corpus of
 tools/build_pretraining_data.py on a 30-document fixture (ids from the
 ChatML text, stable under the order of the files; decontamination and
@@ -74,12 +77,15 @@ conversations the committed manifest does not list) and `trace_windows`
 held-out conversations when they are on disk).
 """
 import contextlib
+import gzip
+import hashlib
 import inspect
 import io
 import json
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 import types
@@ -98,6 +104,7 @@ from d2l import torch as d2l
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_pretraining_data as builder  # noqa: E402
+import gen_cpt_short as gen  # noqa: E402
 
 torch.set_num_threads(min(8, torch.get_num_threads()))
 
@@ -835,7 +842,7 @@ class ArmsEndToEndTest(Fixtures):
                          r'^after \d+\.\dM trace tokens \(arm A\): '
                          r'held-out trace loss \d\.\d\d → \d\.\d\d '
                          r'nats/token$')
-        self.assertEqual(len(outs['gsm8k'].splitlines()), 12)
+        self.assertEqual(len(outs['gsm8k'].splitlines()), 17)
         self.assertEqual(len(outs['frontier'].splitlines()), 7)
         # the toy arms barely move: B forgets more than A, and A′ no more
         # than C, so both chords print their notes (the second on a line
@@ -981,6 +988,16 @@ def smollm3_points(n_items=300, n_docs=60, seed=0, gain=None, rise=None,
     return pts
 
 
+def with_math_rung(pts):
+    """pts with the MATH-500 rung's three parts (stage 3, LC 64K and
+    mid-training; their GSM8K answers relabelled)."""
+    pts = dict(pts)
+    for k in (2, 4, 5):
+        pts[f'smollm3-math-{k}'] = dict(answers=pts[f'smollm3-{k}'][
+            'answers'].assign(task='math500'))
+    return pts
+
+
 class ByteTokenizer:
     """UTF-8 bytes as token ids (no boundary token), with the two calls
     _scored_doc makes and the encode/decode bits_per_byte makes."""
@@ -1042,27 +1059,33 @@ class SmolLM3Test(unittest.TestCase):
         self.assertAlmostEqual(traj.table['8-shot'].iloc[4], 0.5)
 
     def test_rungs_only_when_named(self):
-        """The conditional rung is a part of the merge only once its name
-        is a regeneration name (the full GSM8K ruled it in, F26)."""
+        """A conditional rung is a part of the merge only once its name is
+        a regeneration name (the gate or the full GSM8K ruled it in,
+        F26): the MATH-500 rung's three are (run 4), GSM-Symbolic's is
+        not yet."""
         seen = {}
 
         def merged(name, parts, merge, config, **kw):
             seen['parts'] = sorted(parts)
             seen['config'], seen['part'] = config, parts['smollm3-0'][1]
+            seen['rung_parts'] = {p: c for p, (_, c) in parts.items()
+                                  if p in d2l._SMOLLM3_RUNGS}
             return d2l._pending_result('smollm3-trajectory')
         names = list(d2l._smollm3_call()['names'])
         with mock.patch.object(d2l, '_pretrain_merged', merged), \
                 contextlib.redirect_stdout(io.StringIO()):
             d2l.smollm3_trajectory(names)
-            self.assertEqual(seen['parts'],
-                             sorted(f'smollm3-{k}' for k in range(6)))
+            math = [f'smollm3-math-{k}' for k in (2, 4, 5)]
+            self.assertEqual(seen['parts'], sorted(
+                [f'smollm3-{k}' for k in range(6)] + math))
             # the merged artifact records every setting it was made with
             # (F25 review 5), each part its scoring rules (review 3)
             cfg = seen['config']
             self.assertEqual(sorted(cfg), ['cloze', 'ctx', 'gsm8k', 'names',
                                            'rungs', 'scorer', 'temps'])
             self.assertEqual((cfg['names'], cfg['rungs'], cfg['scorer']),
-                             (names, {}, d2l._BPB_SCORER))
+                             (names, {r: d2l._smollm3_settings('math500')
+                                      for r in math}, d2l._BPB_SCORER))
             self.assertEqual(cfg['gsm8k'], d2l._smollm3_settings('gsm8k'))
             self.assertEqual(seen['part']['scorer'], d2l._BPB_SCORER)
             self.assertEqual(seen['part']['cloze'], d2l._SMOLLM3_CLOZE)
@@ -1071,39 +1094,56 @@ class SmolLM3Test(unittest.TestCase):
                                        'smollm3-symbolic',)):
                 traj = d2l.smollm3_trajectory(names)
         self.assertEqual(seen['parts'], sorted(
-            [f'smollm3-{k}' for k in range(6)] + ['smollm3-symbolic']))
+            [f'smollm3-{k}' for k in range(6)] + math
+            + ['smollm3-symbolic']))
         self.assertEqual(seen['config']['rungs'], {
-            'smollm3-symbolic': d2l._smollm3_settings('gsm-symbolic')})
+            'smollm3-symbolic': d2l._smollm3_settings('gsm-symbolic'),
+            **{r: d2l._smollm3_settings('math500') for r in math}})
+        # each rung part records its checkpoints' pins (review item 2)
+        pin = lambda c: d2l.PRETRAIN_SOURCES[f'smollm3-{c}'][2]
+        self.assertEqual(seen['rung_parts']['smollm3-math-5']['pins'],
+                         {'mid': pin('mid')})
+        self.assertEqual(seen['rung_parts']['smollm3-symbolic']['pins'],
+                         {c: pin(c) for c in ('lc64k', 'mid')})
+        self.assertEqual(seen['rung_parts']['smollm3-math-2'], dict(
+            task='math500', checkpoints=['stage3'],
+            pins={'stage3': pin('stage3')},
+            settings=d2l._smollm3_settings('math500')))
         self.assertEqual(list(traj.answers.columns),
                          d2l._smollm3_answer_columns())
         self.assertEqual(d2l._SMOLLM3_RUNGS, {
+            'smollm3-math-2': ('math500', ('stage3',)),
+            'smollm3-math-4': ('math500', ('lc64k',)),
+            'smollm3-math-5': ('math500', ('mid',)),
             'smollm3-symbolic': ('gsm-symbolic', ('lc64k', 'mid'))})
 
-    def test_math_rung_gone(self):
-        """The F26 gate (LC 64K 84%, mid-training 63% chat on 100 items:
-        neither above 85%, 21 points apart) ruled the MATH-500 rung out,
-        so its code, names and page blocks are gone (the z-loss
-        precedent; contingent on the author's chat-budget ruling, F26
-        review finding 1: restorable from 4b08ffe6d); the MATH-500
-        source pin stays for the corpus's decontamination."""
-        for gone in ('math_value', 'math_prediction_value',
+    def test_math_rung_ruled_in(self):
+        """Run 4: on sampled chat replies the F26 gate fired (first 100
+        items, chat: LC 64K 73%, mid-training 70%, within 5 points), so
+        the MATH-500 rung removed in d78128bd6 is back: its code, its
+        three regeneration names (jobs of smollm3_trajectory writing the
+        trajectory), score_gsm8k's kind= and the page's MATH blocks."""
+        for back in ('math_value', 'math_prediction_value',
                      'math_completion_answer', 'math_chat_answer',
                      'math500_items', '_MINERVA_DEMOS', '_MATH_SCORER',
-                     '_answer_rules', 'answer_table'):
-            self.assertFalse(hasattr(d2l, gone), gone)
-        self.assertNotIn('math500', d2l._SMOLLM3_ANSWERS)
+                     '_answer_rules', 'answer_table', '_math500_seed'):
+            self.assertTrue(hasattr(d2l, back), back)
+        self.assertIn('math500', d2l._SMOLLM3_ANSWERS)
         for k in (2, 4, 5):
-            for table in (d2l.PRETRAIN_RERUN_NAMES, d2l.PRETRAIN_JOBS,
-                          d2l._RERUN_ARTIFACT, d2l._SMOLLM3_RUNGS):
-                self.assertNotIn(f'smollm3-math-{k}', table)
-        self.assertNotIn('kind', inspect.signature(d2l.score_gsm8k).parameters)
-        path = os.path.join(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))), 'chapter_lm-pretraining',
-            'continued-pretraining.md')
-        with open(path) as f:
-            src = f.read()
-        for gone in ("answer_table(", "answer_deltas(traj, 'math500'"):
-            self.assertNotIn(gone, src)
+            name = f'smollm3-math-{k}'
+            self.assertIn(name, d2l.PRETRAIN_RERUN_NAMES)
+            self.assertEqual(d2l._RERUN_ARTIFACT[name], 'smollm3-trajectory')
+            self.assertEqual(d2l.PRETRAIN_JOBS[name][0], 'smollm3_trajectory')
+            self.assertEqual(d2l.PRETRAIN_JOBS[name][1](),
+                             d2l._smollm3_call())
+        self.assertNotIn('smollm3-symbolic', d2l.PRETRAIN_RERUN_NAMES)
+        self.assertEqual(
+            inspect.signature(d2l.score_gsm8k).parameters['kind'].default,
+            'gsm8k')
+        src = '\n'.join(page_cells().values())
+        for back in ("answer_table(traj, 'math500')",
+                     "answer_deltas(traj, 'math500')"):
+            self.assertIn(back, src)
         self.assertIn('math500', d2l.PRETRAIN_SOURCES)
 
     def test_stage_deltas(self):
@@ -1112,7 +1152,7 @@ class SmolLM3Test(unittest.TestCase):
         GSM8K chat gain are recovered, the rest is 0 within the interval;
         the forced-answer change is its own column (F26 review 3: a
         forced gain where the scored chat is unchanged); the page's cell
-        fits 13 lines of at most 80 columns."""
+        fits 12 lines of at most 80 columns (15 with the MATH-500 rung)."""
         pts = smollm3_points(gain=lambda i: i >= 2,
                              rise=lambda i, dom: 1.2 if dom == 'book'
                              and i >= 3 else 1.0,
@@ -1144,7 +1184,7 @@ class SmolLM3Test(unittest.TestCase):
         out = run_cell('continued-pretraining-stage-deltas',
                        dict(page_ns(), traj=traj))
         lines = out.splitlines()
-        self.assertEqual(len(lines), 13)
+        self.assertEqual(len(lines), 12)
         self.assertLessEqual(max(map(len, lines)), 80)
         self.assertTrue(lines[0].startswith('Δ points      cloze [95% CI]'))
         self.assertEqual(lines[0].split()[-2:], ['chat,', 'forced'])
@@ -1152,7 +1192,9 @@ class SmolLM3Test(unittest.TestCase):
                                    r'\[[+-]0, [+-]0\] +\+10 \[\+\d+, \+\d+\] '
                                    r'+\+30 \[\+\d+, \+\d+\]$')
         self.assertEqual(lines[6].split(), ['Δ', 'BPB,', '%', 'web',
-                                            'science', 'book', 'traces'])
+                                            'science', 'book', 'traces',
+                                            '*', '95%', 'CI', 'excludes',
+                                            '0'])
         self.assertEqual(lines[9].split()[-2], '+20.0*')
         # a GSM-Symbolic rung changes neither the deltas nor the cell
         pts['smollm3-symbolic'] = dict(answers=pts['smollm3-4'][
@@ -1160,6 +1202,26 @@ class SmolLM3Test(unittest.TestCase):
         traj = d2l._smollm3_merge(pts, list(d2l._smollm3_call()['names']))
         self.assertEqual(run_cell('continued-pretraining-stage-deltas',
                                   dict(page_ns(), traj=traj)), out)
+        # the MATH-500 rung (all three checkpoints) adds its own header and
+        # S3 → LC64K, LC64K → mid under GSM8K's three answer columns
+        traj = d2l._smollm3_merge(with_math_rung(pts),
+                                  list(d2l._smollm3_call()['names']))
+        lines = run_cell('continued-pretraining-stage-deltas',
+                         dict(page_ns(), traj=traj)).splitlines()
+        self.assertEqual(len(lines), 15)  # code-guide 7.2
+        self.assertLessEqual(max(map(len, lines)), 80)
+        self.assertEqual(lines[6].split(), ['Δ', 'points', 'MATH', '4-shot',
+                                            'MATH', 'chat', 'chat,',
+                                            'forced'])
+        self.assertTrue(lines[7].startswith('S3 → LC64K' + ' ' * 25))
+        self.assertTrue(lines[8].startswith('LC64K → mid' + ' ' * 24))
+        self.assertEqual(lines[6].index('MATH 4-shot'),
+                         lines[0].index('GSM8K 8-shot'))
+        self.assertEqual(lines[6].index('MATH chat'),
+                         lines[0].index('GSM8K chat'))
+        self.assertRegex(lines[8], r'^LC64K → mid +\+0 \[[+-]0, [+-]0\] '
+                                   r'+\+10 \[\+\d+, \+\d+\] +\+30 \[')
+        self.assertTrue(lines[9].startswith('Δ BPB, %'))
 
     def test_answer_deltas(self):
         """Paired changes of a task between consecutive checkpoints that
@@ -1177,6 +1239,37 @@ class SmolLM3Test(unittest.TestCase):
         self.assertEqual(list(e['transition']), ['S3 → mid'])
         self.assertAlmostEqual(e['chat'].iloc[0], 10, places=6)
         self.assertEqual(len(d2l.answer_deltas(traj, 'gsm-symbolic')), 0)
+
+    def test_answer_deltas_and_table(self):
+        """The MATH-500 rung on stage 3, LC 64K and mid-training: per
+        checkpoint n, both accuracies, the forced accuracy and the cut
+        share; paired changes between consecutive rung checkpoints;
+        explicit pairs."""
+        pts = with_math_rung(smollm3_points(
+            n_items=4, n_docs=2, gsm=lambda i, fmt: 0.6 if fmt == 'chat'
+            and i == 5 else 0.5))
+        traj = d2l._smollm3_merge(pts, list(d2l._smollm3_call()['names']))
+        tab = d2l.answer_table(traj, 'math500')
+        self.assertEqual(list(tab['checkpoint']),
+                         ['stage 3 end', 'LC 64K', 'mid-training'])
+        self.assertEqual(list(tab.columns),
+                         ['checkpoint', 'n', '8-shot', 'chat', 'forced',
+                          'cut'])
+        self.assertEqual(list(tab['n']), [500] * 3)
+        self.assertAlmostEqual(tab['chat'].iloc[2], 0.6)
+        self.assertAlmostEqual(tab['forced'].iloc[2], 0.6)
+        self.assertAlmostEqual(tab['cut'].iloc[0], 0.04)
+        d = d2l.answer_deltas(traj, 'math500').set_index('transition')
+        self.assertEqual(list(d.index), ['S3 → LC64K', 'LC64K → mid'])
+        self.assertAlmostEqual(d.chat['LC64K → mid'], 10, places=6)
+        self.assertAlmostEqual(d.forced['LC64K → mid'], 10, places=6)
+        self.assertEqual(d.completion['S3 → LC64K'], 0)
+        e = d2l.answer_deltas(traj, 'math500', [('stage 3 end',
+                                                 'mid-training'),
+                                                ('LC 32K', 'mid-training')])
+        self.assertEqual(list(e['transition']), ['S3 → mid', 'LC32K → mid'])
+        self.assertTrue(np.isnan(e['chat'].iloc[1]))  # no LC 32K rung
+        self.assertEqual(len(d2l.answer_table(traj, 'gsm-symbolic')), 0)
 
     def test_symbolic_check(self):
         """Both chat gains of mid-training over LC 64K and their ratio."""
@@ -1228,6 +1321,26 @@ class SmolLM3Test(unittest.TestCase):
         ax = d2l.plt.gcf().axes[0]
         self.assertEqual([t.get_text() for t in ax.get_legend().get_texts()],
                          ['cloze mean', 'GSM8K 8-shot', 'GSM8K chat'])
+        d2l.plt.close('all')
+        # with the MATH-500 rung: a second block of 4 lines, 11 in all, and
+        # the plot's two extra series
+        traj = d2l._smollm3_merge(with_math_rung(smollm3_points(
+            n_items=20, n_docs=4)), list(d2l._smollm3_call()['names']))
+        with mock.patch.object(d2l, 'smollm3_trajectory',
+                               lambda names: traj):
+            lines = run_cell('continued-pretraining-smollm3',
+                             ns).splitlines()
+        self.assertEqual(len(lines), 11)
+        self.assertLessEqual(max(map(len, lines)), 80)
+        self.assertEqual(lines[7].split(), ['MATH-500', '(n', '=', '500)',
+                                            '4-shot', 'chat', 'forced',
+                                            'cut'])
+        self.assertEqual([r.split()[0] for r in lines[8:]],
+                         ['stage', 'LC', 'mid-training'])
+        self.assertEqual(lines[10].split()[-4:], ['50', '50', '50', '4'])
+        ax = d2l.plt.gcf().axes[0]
+        self.assertEqual([t.get_text() for t in ax.get_legend().get_texts()][
+            -2:], ['MATH-500 4-shot', 'MATH-500 chat'])
         d2l.plt.close('all')
 
     def test_calibration(self):
@@ -1463,12 +1576,56 @@ class SmolLM3Test(unittest.TestCase):
         # in the regeneration, so greedy bf16 gives the committed replies
         cfg = d2l._SMOLLM3_ANSWERS['gsm8k']
         self.assertEqual(kw['batch_size'], cfg['batch'])
+        # the committed decoding (ruling 2026-12-09): the Qwen arms'
+        self.assertEqual(kw['decoding'], d2l._CPT_GSM8K['decoding'])
         self.assertEqual(kw['budget'], cfg['budget'])
         self.assertEqual(cfg['batch']['chat'], 32)
         self.assertFalse(hasattr(d2l, '_SMOLLM3_LIVE'))
         self.assertEqual(list(res.columns)[:2], ['checkpoint', 'format'])
         self.assertNotIn('text', res.columns)
         self.assertEqual(set(res['checkpoint']), {'LC 64K', 'mid-training'})
+
+    def test_sampled_settings(self):
+        """Ruling 2026-12-09: SmolLM3's GSM8K and GSM-Symbolic chat
+        replies are sampled with the Qwen arms' decoding (8-shot greedy),
+        the decoding and both formats' scorer versions are in every
+        cached and merged identity (a greedy file is refused), and the
+        regeneration passes the decoding to score_gsm8k."""
+        for task in ('gsm8k', 'gsm-symbolic'):
+            st = d2l._smollm3_settings(task)
+            self.assertEqual(st['decoding'], d2l._jsonable(
+                d2l._CPT_GSM8K['decoding']))
+            self.assertNotIn('completion', st['decoding'])  # greedy
+            self.assertEqual(st['scorer'], d2l._GSM8K_SCORER)
+            self.assertEqual((st['budget'], st['batch']), (
+                dict(completion=256, chat=4096),
+                dict(completion=32, chat=32, force=8)))
+            greedy = {k: v for k, v in st.items() if k != 'decoding'}
+            with tempfile.TemporaryDirectory() as root, \
+                    mock.patch.object(d2l, '_job_root', lambda: root):
+                d2l._smollm3_cached('mid', task, dict(settings=dict(
+                    greedy, scorer=2)), lambda: pd.DataFrame({'x': [1]}))
+                with self.assertRaisesRegex(ValueError, 'settings'):
+                    d2l._smollm3_cached('mid', task, dict(settings=st),
+                                        None)
+        got = {}
+        items = [dict(id=str(i)) for i in range(3)]
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(d2l, '_job_root', lambda: root), \
+                mock.patch.object(d2l, '_smollm3_items', lambda t: items), \
+                mock.patch.object(d2l, 'score_gsm8k', lambda m, t, its, **kw:
+                                  got.update(kw) or pd.DataFrame(
+                                      dict(format=['chat'], item_id=['0']))), \
+                mock.patch.object(d2l, 'gsm8k_force', lambda m, t, its, res,
+                                  force, *a: got.update(
+                                      forced=(force, a)) or res):
+            d2l._smollm3_answers(lambda: None, 'mid', 'gsm-symbolic', None)
+        self.assertEqual(got['decoding'], d2l._CPT_GSM8K['decoding'])
+        self.assertEqual(got['end_token'], '<|end_of_text|>')
+        # replies first (force=0), then the forced pass with the settings'
+        self.assertEqual(got['force'], 0)
+        self.assertEqual(got['forced'], (32, (8, None, '<|end_of_text|>',
+                                              'gsm8k')))
 
     def test_items_checked(self):
         """F27 review 2: the GSM8K items of the live check and of the
@@ -1566,8 +1723,85 @@ class NoPrefixBpbTest(unittest.TestCase):
 
 
 class SmolLM3AnswersTest(unittest.TestCase):
-    """The reasoning instruments: the two formats' prompts, GSM-Symbolic's
-    items, and score_gsm8k under SmolLM3's tokens."""
+    """The reasoning instruments: MATH-500's numeric subset, the two
+    formats' prompts, GSM-Symbolic's items, and score_gsm8k under
+    SmolLM3's tokens (GSM8K and MATH-500)."""
+    def test_math_value(self):
+        cases = {'9': '9', '-50': '-50', '\\frac{14}{3}': '14/3',
+                 '\\dfrac{6}{4}': '3/2', '-\\frac34': '-3/4', '0.15': '3/20',
+                 '1.25': '5/4', '2,000': '2000', '10{,}000': '10000',
+                 '$-5$': '-5', '3/56': '3/56', '-.5': '-1/2'}
+        for s, want in cases.items():
+            self.assertEqual(d2l.math_value(s), want, s)
+        for s in ('90^\\circ', '1,-2', '-\\frac{\\pi}{6}', '3\\sqrt{13}',
+                  'x=5', '\\text{Evelyn}', '52_8', '5/0', '6 - 5i', '1,00',
+                  None, '(-2,1)'):
+            self.assertIsNone(d2l.math_value(s), s)
+
+    def test_math_prediction_value(self):
+        """A prediction loses \\$, \\%, a degree sign and a trailing unit;
+        a reference stays strict (F25 review 11)."""
+        cases = {'\\$18.90': '189/10', '90^\\circ': '90', '90^{\\circ}': '90',
+                 '25\\%': '25', '5\\text{ cm}': '5', '12 \\mbox{inches}': '12',
+                 '\\frac{1}{2}\\text{ m}': '1/2', '7': '7'}
+        for s, want in cases.items():
+            self.assertEqual(d2l.math_prediction_value(s), want, s)
+        for s in ('\\text{Evelyn}', '3\\sqrt{13}', None, '\\text{5}'):
+            self.assertIsNone(d2l.math_prediction_value(s), s)
+        self.assertIsNone(d2l.math_value('90^\\circ'))  # references strict
+        self.assertEqual(d2l.math_chat_answer(
+            '<think> a </think> \\boxed{30^\\circ}', 'eos'), '30')
+        self.assertEqual(d2l.math_completion_answer(
+            'Final Answer: The final answer is $\\$5$. I hope it is correct.'),
+            '5')
+
+    def test_math_answers(self):
+        tail = ('\nFinal Answer: The final answer is $-\\frac{2}{3}$. I hope'
+                ' it is correct.')
+        self.assertEqual(d2l.math_completion_answer('so x = 3.' + tail),
+                         '-2/3')
+        self.assertEqual(d2l.math_completion_answer('so \\boxed{24}.'), '24')
+        self.assertEqual(d2l.math_completion_answer(
+            'The final answer is $24$'), '24')
+        self.assertIsNone(d2l.math_completion_answer('no answer'))
+        ans = d2l.math_chat_answer
+        self.assertEqual(ans('<think> 2/3 </think> $\\boxed{\\frac{2}{3}}$',
+                             'eos'), '2/3')
+        self.assertIsNone(ans('<think> \\boxed{1}', 'eos'))  # never closed
+        self.assertIsNone(ans('<think> a </think> \\boxed{1}', 'length'))
+        self.assertEqual(ans('\\boxed{0.5}', 'eos'), '1/2')
+
+    def test_math500_items(self):
+        """The numeric filter and the Minerva prompt on a fixture file."""
+        rows = [dict(problem='p1', answer='\\frac{1}{2}', unique_id='a'),
+                dict(problem='p2', answer='x^2', unique_id='b'),
+                dict(problem='p3', answer='42', unique_id='c')]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'test.jsonl')
+            with open(path, 'w') as f:
+                f.writelines(json.dumps(r) + '\n' for r in rows)
+            with mock.patch('huggingface_hub.hf_hub_download',
+                            lambda *a, **k: path):
+                items = d2l.math500_items()
+        self.assertEqual([(i['id'], i['reference']) for i in items],
+                         [('a', '1/2'), ('c', '42')])
+        p = items[1]['prompt']
+        self.assertTrue(p.startswith('Problem:\nFind the domain'))
+        self.assertTrue(p.endswith('Problem:\np3\n\nSolution:'))
+        self.assertEqual(p.count('Problem:'), 5)
+        self.assertEqual(p.count('I hope it is correct.'), 4)
+        # each demonstration's own answer is read by the completion rule
+        for q, a in d2l._MINERVA_DEMOS[1:]:
+            self.assertIsNotNone(d2l.math_completion_answer(a), q)
+
+    @unittest.skipUnless(os.path.exists(os.path.join(
+        os.environ.get('HF_HOME', os.path.expanduser('~/.cache/huggingface')),
+        'hub', 'datasets--HuggingFaceH4--MATH-500')),
+        'MATH-500 is not on this machine')
+    def test_math500_count(self):
+        items = d2l.math500_items()
+        self.assertEqual(len(items), 376)  # F25: counted at build
+
     def test_templates(self):
         """One prompt per format for every checkpoint: the chat prompt is
         the mid-training tokenizer's own chat template, and the
@@ -1621,12 +1855,16 @@ class SmolLM3AnswersTest(unittest.TestCase):
 
             def convert_tokens_to_ids(self, t):
                 return self.ids.get(t)
+
+            def decode(self, ids):
+                return decode_ids(ids)
         items = [dict(id=str(i), question=f'q{i}', prompt=f'P{i}',
                       reference='18') for i in range(3)]
         replies = {
             'completion': [Gen('3 + 15 = 18. The answer is 18.', 'stop'),
                            Gen('The answer is 17.', 'stop'),
-                           Gen('The answer is 18.<|im_end|> 19', 'stop')],
+                           Gen('The answer is 18.', 'stop',
+                               after='<|im_end|>')],
             'chat': [Gen('<think> a </think> \\boxed{18}'),
                      Gen('<think> long', 'length', 4096),
                      Gen('<think> b </think> 19')],
@@ -1642,19 +1880,280 @@ class SmolLM3AnswersTest(unittest.TestCase):
         with mock.patch.object(d2l, 'generate', generate):
             res = d2l.score_gsm8k(None, SmolTok(), items, budget=cfg[
                 'budget'], batch_size=cfg['batch'], force=cfg['force'],
-                end_token='<|end_of_text|>')
+                decoding=cfg['decoding'], end_token='<|end_of_text|>')
         comp, chat, forced = calls
         self.assertEqual((comp[1], comp[2]['stop'], comp[2]['eos_token_ids'],
-                          comp[2]['batch_size']), (256, ['Q:'], [128001], 32))
+                          comp[2]['batch_size']),
+                         (256, ['Q:', *d2l._CHAT_MARKS], [128001], 32))
+        # the Qwen arms' decoding (ruling 2026-12-09): chat sampled with
+        # each item's seed, 8-shot and forced answers greedy
+        self.assertEqual({k: chat[2][k] for k in ('strategy', 'temperature',
+                                                  'p', 'k')},
+                         d2l._CPT_GSM8K['decoding']['chat'])
+        self.assertEqual(chat[2]['seed'],
+                         [d2l._gsm8k_seed(it['id']) for it in items])
+        for c in (comp, forced):
+            self.assertEqual((c[2].get('strategy', 'greedy'), 'seed' in c[2]),
+                             ('greedy', False))
         self.assertEqual((chat[1], sorted(chat[2]['eos_token_ids']),
                           chat[2]['batch_size']),
                          (4096, [128001, 128012], 32))
         self.assertEqual((forced[1], forced[2]['batch_size']), (32, 8))
         r = res.set_index(['format', 'item_id'])
         self.assertEqual(list(r.loc['completion', 'score']), [1, 0, 1])
+        self.assertEqual(list(r.loc['completion', 'chat_tokens']),
+                         [False, False, True])
         self.assertEqual(list(r.loc['chat', 'score']), [1, 0, 0])
         self.assertEqual(list(r.loc['chat', 'forced']), [1, 1, 0])
         self.assertEqual(list(r.loc['chat', 'cut']), [False, True, False])
+
+    def test_score_smollm3_math(self):
+        """score_gsm8k with kind='math' under the rung's settings: the
+        completion (Minerva 4-shot, greedy, 1,024 tokens) stops at
+        'Problem:', the document end and every chat marker, as GSM8K's;
+        the chat reply (8,192 tokens) is sampled as GSM8K's with seeds of
+        its own (_math500_seed); fractions are compared by value; forced
+        answers are greedy and read from a box closed by '}$'."""
+        class SmolTok:
+            ids = {'<|end_of_text|>': 128001, '<|im_end|>': 128012}
+
+            def convert_tokens_to_ids(self, t):
+                return self.ids.get(t)
+
+            def decode(self, ids):
+                return decode_ids(ids)
+        items = [dict(id=f'test/algebra/{i}.json', question=f'q{i}',
+                      prompt=f'P{i}', reference='2/3') for i in range(3)]
+        replies = {
+            'completion': [Gen('...\nFinal Answer: The final answer is '
+                               '$\\frac{4}{6}$. I hope it is correct.',
+                               'stop', after='\n\nProblem:'),
+                           Gen('x = 3', 'stop', after='</think>'),
+                           Gen('\\boxed{0.5}', 'stop')],
+            'chat': [Gen('<think> a </think> \\boxed{\\dfrac{2}{3}}'),
+                     Gen('<think> long', 'length', 8192),
+                     Gen('<think> b </think> 0.66')],
+            'forced': [Gen('\\frac{2}{3}', 'stop')]}
+        calls = []
+
+        def generate(model, tok, prompts, max_new, **kw):
+            fmt = 'forced' if kw['stop'] == ['}$'] else 'chat' if prompts[
+                0].startswith('<|im_start|>') else 'completion'
+            calls.append((fmt, max_new, kw))
+            return replies[fmt]
+        cfg = d2l._SMOLLM3_ANSWERS['math500']
+        with mock.patch.object(d2l, 'generate', generate):
+            res = d2l.score_gsm8k(None, SmolTok(), items, budget=cfg[
+                'budget'], batch_size=cfg['batch'], force=cfg['force'],
+                decoding=cfg['decoding'], end_token='<|end_of_text|>',
+                kind='math')
+        comp, chat, forced = calls
+        self.assertEqual((comp[1], comp[2]['stop'], comp[2]['eos_token_ids'],
+                          comp[2]['batch_size']),
+                         (1024, ['Problem:', *d2l._CHAT_MARKS], [128001], 16))
+        self.assertEqual((chat[1], sorted(chat[2]['eos_token_ids']),
+                          chat[2]['batch_size']),
+                         (8192, [128001, 128012], 16))
+        self.assertEqual({k: chat[2][k] for k in ('strategy', 'temperature',
+                                                  'p', 'k')},
+                         d2l._CPT_GSM8K['decoding']['chat'])
+        seeds = [d2l._math500_seed(it['id']) for it in items]
+        self.assertEqual(chat[2]['seed'], seeds)
+        # a namespace of its own: an id GSM8K could hold draws other numbers
+        self.assertNotEqual(seeds, [d2l._gsm8k_seed(it['id'])
+                                    for it in items])
+        for c in (comp, forced):
+            self.assertEqual((c[2].get('strategy', 'greedy'), 'seed' in c[2]),
+                             ('greedy', False))
+        self.assertEqual((forced[1], forced[2]['batch_size']), (32, 8))
+        r = res.set_index(['format', 'item_id'])
+        self.assertEqual(list(r.loc['completion', 'score']), [1, 0, 0])
+        self.assertEqual(list(r.loc['completion', 'chat_tokens']),
+                         [False, True, False])
+        self.assertEqual(list(r.loc['chat', 'score']), [1, 0, 0])
+        self.assertEqual(list(r.loc['chat', 'forced']), [1, 1, 0])
+        self.assertEqual(list(r.loc['chat', 'cut']), [False, True, False])
+        with self.assertRaises(ValueError):
+            d2l.score_gsm8k(None, SmolTok(), items, kind='aime')
+
+    def test_math_sampled_settings(self):
+        """The rung's chat replies are sampled with GSM8K's decoding (the
+        Minerva completion and the forced answers greedy), its budgets
+        and batches are the pre-registered ones, the decoding and
+        _MATH_SCORER are in every cached identity (a greedy file is
+        refused), and the regeneration passes kind='math' and the
+        decoding to score_gsm8k."""
+        st = d2l._smollm3_settings('math500')
+        self.assertEqual(st['decoding'], d2l._jsonable(
+            d2l._CPT_GSM8K['decoding']))
+        self.assertNotIn('completion', st['decoding'])  # greedy
+        self.assertEqual(st['scorer'], d2l._jsonable(d2l._MATH_SCORER))
+        self.assertEqual((st['budget'], st['batch'], st['force']), (
+            dict(completion=1024, chat=8192),
+            dict(completion=16, chat=16, force=8), 32))
+        greedy = {k: v for k, v in st.items() if k != 'decoding'}
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(d2l, '_job_root', lambda: root):
+            d2l._smollm3_cached('mid', 'math500', dict(settings=greedy),
+                                lambda: pd.DataFrame({'x': [1]}))
+            with self.assertRaisesRegex(ValueError, 'settings'):
+                d2l._smollm3_cached('mid', 'math500', dict(settings=st),
+                                    None)
+        got = {}
+        items = [dict(id=str(i)) for i in range(3)]
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(d2l, '_job_root', lambda: root), \
+                mock.patch.object(d2l, '_smollm3_items', lambda t: items), \
+                mock.patch.object(d2l, 'score_gsm8k', lambda m, t, its, **kw:
+                                  got.update(kw, items=its) or pd.DataFrame(
+                                      dict(format=['chat'], item_id=['0']))), \
+                mock.patch.object(d2l, 'gsm8k_force', lambda m, t, its, res,
+                                  force, *a: got.update(
+                                      forced=(force, a)) or res):
+            res = d2l._smollm3_answers(lambda: None, 'mid', 'math500', None)
+            self.assertEqual(os.listdir(os.path.join(root, 'smollm3', 'mid')),
+                             ['math500.json.gz'])  # the replies file removed
+        self.assertEqual(got['force'], 0)
+        self.assertEqual(got['forced'], (32, (8, None, '<|end_of_text|>',
+                                              'math')))
+        self.assertEqual(got['decoding'], d2l._CPT_GSM8K['decoding'])
+        self.assertEqual((got['kind'], got['end_token'], got['items']),
+                         ('math', '<|end_of_text|>', items))
+        self.assertEqual((res['task'][0], res['checkpoint'][0]),
+                         ('math500', 'mid-training'))
+
+
+    def test_math_answer_forms(self):
+        """Review of the restored rung (item 4): the cheap, unambiguous
+        forms are read (a space before a box's brace, a period inside the
+        box, one variable and '=', a leading '+', a word unit after the
+        closing $, a squared \\text{} unit); a mixed number, a second '='
+        or a list stays None; _MATH_SCORER was raised for both formats."""
+        mp = d2l.math_prediction_value
+        for s, want in {'5.': '5', '\\frac{1}{2}.': '1/2', 'x = 5': '5',
+                        'x=-\\frac{2}{3}': '-2/3', '+5': '5',
+                        '+\\frac{1}{2}': '1/2', '$5$ cm': '5',
+                        '$12$ square units.': '12', '5 \\text{cm}^2': '5',
+                        '5\\text{ m}^{3}': '5', '5\\text{ cm}$': '5'}.items():
+            self.assertEqual(mp(s), want, s)
+        for s in ('2\\frac{1}{2}', 'x = y = 5', '1, 2', 'x = 5, y = 3',
+                  '$5$ and $6$', 'xy = 5', '5 \\text{cm}^x'):
+            self.assertIsNone(mp(s), s)
+        self.assertIsNone(d2l.math_value('5.'))  # references stay strict
+        self.assertEqual(d2l.math_chat_answer(
+            '<think> a </think> so \\boxed {5}', 'eos'), '5')
+        self.assertEqual(d2l.math_chat_answer(
+            '<think> a </think> \\boxed{7.}', 'eos'), '7')
+        self.assertEqual(d2l.math_completion_answer(
+            'Final Answer: The final answer is $5$ cm.'), '5')
+        self.assertEqual(d2l.math_completion_answer('so \\boxed {x = 4}'),
+                         '4')
+        self.assertEqual(d2l._MATH_SCORER, dict(completion=4, chat=3))
+
+    def test_math_items_checked(self):
+        """Review items 1 and 7: MATH-500's identity records the ids
+        SHA-1, the source revision, the Minerva shots' SHA-1 and the seed
+        rule; a changed subset or order, source pin or prompt raises
+        before anything is scored."""
+        cfg = d2l._SMOLLM3_ANSWERS['math500']
+        st = d2l._smollm3_settings('math500')
+        for k in ('ids', 'source', 'shots', 'sample_seed'):
+            self.assertEqual(st[k], cfg[k], k)
+        self.assertEqual(cfg['source'], d2l.PRETRAIN_SOURCES['math500'][2])
+        self.assertEqual(cfg['sample_seed'], 'crc32(math500:{id})')
+        self.assertEqual(d2l._math500_seed('test/a/1.json'),
+                         zlib.crc32(b'math500:test/a/1.json'))
+        self.assertEqual(cfg['shots'], hashlib.sha1(
+            d2l._minerva_shots().encode()).hexdigest())
+        items = [dict(id=str(i)) for i in range(376)]
+        good = dict(cfg, ids=d2l._ids_sha1(items))
+        with mock.patch.dict(d2l._SMOLLM3_ANSWERS, math500=good), \
+                mock.patch.object(d2l, 'score_gsm8k', None):
+            with mock.patch.object(d2l, 'math500_items', lambda: items):
+                self.assertEqual(d2l._smollm3_items('math500'), items)
+            with mock.patch.object(d2l, 'math500_items', lambda: items[::-1]):
+                with self.assertRaisesRegex(ValueError, 'MATH-500 items'):
+                    d2l._smollm3_items('math500')
+            with mock.patch.object(d2l, 'math500_items', lambda: items), \
+                    mock.patch.object(d2l, '_MINERVA_DEMOS',
+                                      d2l._MINERVA_DEMOS[:3]):
+                with self.assertRaisesRegex(ValueError, 'shots changed'):
+                    d2l._smollm3_items('math500')
+            with mock.patch.object(d2l, 'math500_items', lambda: items), \
+                    mock.patch.dict(d2l.PRETRAIN_SOURCES, math500=(
+                        'dataset', 'HuggingFaceH4/MATH-500', '0' * 40,
+                        'mit')):
+                with self.assertRaisesRegex(ValueError, 'source changed'):
+                    d2l._smollm3_items('math500')
+        try:
+            real = d2l.math500_items()
+        except Exception as e:  # the dataset is not on this machine
+            self.skipTest(f'MATH-500 not available: {e}')
+        self.assertEqual(d2l._ids_sha1(real), cfg['ids'])
+        self.assertEqual(len(d2l._smollm3_items('math500')), 376)
+
+    def test_replies_kept_through_forcing(self):
+        """Review item 6: the replies are cached before the forced pass,
+        so a failure there keeps them; a resumed run generates no reply
+        again, forces them, writes the same frame as one score_gsm8k call
+        and removes the replies file."""
+        class SmolTok:
+            ids = {'<|end_of_text|>': 128001, '<|im_end|>': 128012}
+
+            def convert_tokens_to_ids(self, t):
+                return self.ids.get(t)
+
+            def decode(self, ids):
+                return decode_ids(ids)
+        items = [dict(id=f'test/algebra/{i}.json', question=f'q{i}',
+                      prompt=f'P{i}', reference='2/3') for i in range(3)]
+        replies = {
+            'completion': [Gen('The final answer is $\\frac{2}{3}$.', 'stop',
+                               after='Problem:'), Gen('x', 'stop'),
+                           Gen('\\boxed {0.5}', 'stop')],
+            'chat': [Gen('<think> a </think> \\boxed{\\dfrac{2}{3}}'),
+                     Gen('<think> long', 'length', 8192),
+                     Gen('<think> b </think> 0.66')],
+            'forced': [Gen('\\frac{2}{3}', 'stop')]}
+        calls, fail = [], {}
+
+        def generate(model, tok, prompts, max_new, **kw):
+            fmt = 'forced' if kw['stop'] == ['}$'] else 'chat' if prompts[
+                0].startswith('<|im_start|>') else 'completion'
+            calls.append(fmt)
+            if fmt == 'forced' and fail.get('oom'):
+                raise torch.cuda.OutOfMemoryError('forcing')
+            return replies[fmt]
+        cfg = d2l._SMOLLM3_ANSWERS['math500']
+        with mock.patch.object(d2l, 'generate', generate):
+            want = d2l.score_gsm8k(None, SmolTok(), items, budget=cfg[
+                'budget'], batch_size=cfg['batch'], force=cfg['force'],
+                decoding=cfg['decoding'], end_token='<|end_of_text|>',
+                kind='math')
+        calls.clear()
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(d2l, '_job_root', lambda: root), \
+                mock.patch.object(d2l, '_smollm3_items', lambda t: items), \
+                mock.patch.object(d2l, 'generate', generate), \
+                warnings_as_errors():
+            folder = os.path.join(root, 'smollm3', 'mid')
+            fail['oom'] = True
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                d2l._smollm3_answers(lambda: None, 'mid', 'math500',
+                                     SmolTok())
+            self.assertEqual(calls, ['completion', 'chat', 'forced'])
+            self.assertEqual(os.listdir(folder), ['math500-replies.json.gz'])
+            fail['oom'], calls[:] = False, []
+            got = d2l._smollm3_answers(lambda: None, 'mid', 'math500',
+                                       SmolTok())
+            self.assertEqual(calls, ['forced'])  # no reply generated again
+            self.assertEqual(os.listdir(folder), ['math500.json.gz'])
+        clean = lambda v: None if isinstance(v, float) and np.isnan(v) else v
+        for col in want.columns:
+            self.assertEqual([clean(v) for v in got[col]],
+                             [clean(v) for v in want[col]], col)
+        self.assertEqual(list(got[got['format'] == 'chat']['forced']),
+                         [1, 1, 0])
 
 
 @contextlib.contextmanager
@@ -1666,10 +2165,22 @@ def warnings_as_errors():
         yield
 
 
+class Ids(list):
+    """Token ids that decode to a given text (see decode_ids)."""
+
+
 class Gen:
-    """A d2l.Generation."""
-    def __new__(cls, text, reason='eos', n=5):
-        return d2l.Generation(text, list(range(n)), None, reason)
+    """A d2l.Generation. after: the stop string that ended it ('stop'),
+    which generate cuts from the text but not from the tokens."""
+    def __new__(cls, text, reason='eos', n=5, after=''):
+        ids = Ids(range(n))
+        ids.decoded = text + after
+        return d2l.Generation(text, ids, None, reason)
+
+
+def decode_ids(ids):
+    """A stub tokenizer's decode of a Gen's token ids."""
+    return getattr(ids, 'decoded', '')
 
 
 class FakeChatTokenizer:
@@ -1677,6 +2188,9 @@ class FakeChatTokenizer:
 
     def convert_tokens_to_ids(self, t):
         return self.ids[t]
+
+    def decode(self, ids):
+        return decode_ids(ids)
 
 
 class GSM8KTest(unittest.TestCase):
@@ -1753,10 +2267,140 @@ class GSM8KTest(unittest.TestCase):
         got = {}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
                 d2l, 'score_gsm8k', lambda *a, **kw: got.update(kw) or
-                pd.DataFrame({'score': [1.0]})), mock.patch.object(
+                pd.DataFrame({'format': list(kw['formats']),
+                              'score': 1.0})), mock.patch.object(
                 d2l, '_write_result', lambda *a, **kw: None):
             d2l._cpt_gsm8k_one(tmp, {}, lambda: (None, None), items)
         self.assertEqual(got['decoding'], d2l._CPT_GSM8K['decoding'])
+
+    def check_stops(self, tok, end_token):
+        """score_gsm8k's completion stops with the real generate and
+        tokenizer tok, on a model that writes a scripted reply."""
+        class Scripted(torch.nn.Module):
+            """Writes reply's tokens after a prompt of n tokens."""
+            def __init__(self, n, reply):
+                super().__init__()
+                self.n, self.w = n, torch.nn.Parameter(torch.zeros(1))
+                self.reply = tok(reply, add_special_tokens=False)[
+                    'input_ids']
+
+            def forward(self, X):
+                out = torch.zeros(*X.shape, len(tok))
+                nxt = self.reply[min(X.shape[1] - self.n,
+                                     len(self.reply) - 1)]
+                out[:, -1, nxt] = 1.0
+                return out
+        prompt = 'Q: What is 9 + 9?\nA:'
+        n = len(tok(prompt, add_special_tokens=False)['input_ids'])
+        items = [dict(id='0', question='q', prompt=prompt, reference='18')]
+        leak = (' So $\\boxed{18}$.\n</think>\n\n$\\boxed{18}$<|im_end|>'
+                ' The answer is 7.')
+        got = {}
+        for name, reply in (('leak', leak),
+                            ('q', ' The answer is 18.\n\nQ: How many?'),
+                            ('im_end', ' The answer is 18.<|im_end|>'),
+                            ('think', '<think> 18')):
+            with d2l._quiet():
+                got[name] = d2l.score_gsm8k(
+                    Scripted(n, reply), tok, items, formats=('completion',),
+                    force=0, end_token=end_token).iloc[0]
+        r = got['leak']
+        self.assertEqual(r['text'], ' So $\\boxed{18}$.\n')
+        self.assertEqual((r['score'], r['chat_tokens'], r['cut']),
+                         (1.0, True, False))
+        self.assertEqual(r['new_tokens'], len(tok(
+            ' So $\\boxed{18}$.\n</think>', add_special_tokens=False)[
+            'input_ids']))
+        self.assertEqual((got['q']['text'], got['q']['chat_tokens']),
+                         (' The answer is 18.\n\n', False))
+        self.assertEqual((got['im_end']['score'],
+                          got['im_end']['chat_tokens']), (1.0, True))
+        self.assertEqual((got['think']['text'], got['think']['chat_tokens'],
+                          got['think']['new_tokens']), ('', True, 1))
+
+    def test_completion_stops_at_marks(self):
+        """Run 4 (item 3): an 8-shot completion stops at a chat marker as
+        at 'Q:' (the real generate and Qwen3's tokenizer, a model that
+        writes a scripted reply): the scored text ends before the marker,
+        chat_tokens says the reply ended there (generate cuts the stop
+        string from the text, not from the tokens), and new_tokens counts
+        the tokens up to the marker, not the ones the leak wrote after."""
+        try:
+            tok = d2l._cpt_tokenizer('t2')
+        except Exception as e:  # the tokenizer is not on this machine
+            self.skipTest(f'Qwen3 tokenizer not available: {e}')
+        self.check_stops(tok, '<|endoftext|>')
+
+    def test_completion_stops_smollm3(self):
+        """The same stops under SmolLM3's generation tokenizer."""
+        try:
+            tok = d2l._smollm3_tokenizer('mid')
+        except Exception as e:  # the tokenizer is not on this machine
+            self.skipTest(f'SmolLM3 tokenizer not available: {e}')
+        self.check_stops(tok, '<|end_of_text|>')
+
+    def test_old_layout_refused(self):
+        """A combined gsm8k.json.gz or an old-style gsm8k-shard file (both
+        formats under one identity, before run 4) is refused, not ignored
+        (ignoring it would rescore 16K chat replies)."""
+        items = [dict(id='0', question='q', prompt='P', reference='18')]
+        fn = lambda: self.fail('nothing may be scored')
+        for name in ('gsm8k.json.gz', 'gsm8k-shard0of4.json.gz'):
+            with tempfile.TemporaryDirectory() as tmp:
+                open(os.path.join(tmp, name), 'w').close()
+                for shard in (None, (0, 1)):
+                    with self.assertRaisesRegex(ValueError, 'old layout'):
+                        d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items,
+                                           shard)
+        with tempfile.TemporaryDirectory() as tmp:  # kept copies are fine
+            open(os.path.join(tmp, 'gsm8k.json.gz.pre-run4'), 'w').close()
+            with mock.patch.object(d2l, 'score_gsm8k', lambda m, t, its,
+                                   formats, **kw: pd.DataFrame(dict(
+                                       format=list(formats), item_id='0'))):
+                res = d2l._cpt_gsm8k_one(tmp, dict(m='x'),
+                                         lambda: (None, None), items)
+        self.assertEqual(list(res['format']), ['completion', 'chat'])
+
+    def test_shards_one_format_done(self):
+        """One format with its file, the other only as shards: the merge
+        reads the first, merges and forces the second, scores nothing."""
+        items = [dict(id=str(i), question=f'q{i}', prompt=f'P{i}',
+                      reference='18') for i in range(64)]
+        calls = []
+
+        def generate(model, tok, prompts, max_new, **kw):
+            kind = 'force' if kw['stop'] == ['}'] else (
+                'completion' if kw['stop'] and kw['stop'][0] == 'Q:'
+                else 'chat')
+            calls.append(kind)
+            if kind == 'force':
+                return [Gen('18', 'stop') for _ in prompts]
+            if kind == 'completion':
+                return [Gen('The answer is 18.', 'stop') for _ in prompts]
+            return [Gen('<think> 18', 'length', max_new) for _ in prompts]
+        fn = lambda: (None, FakeChatTokenizer())
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                d2l, 'generate', generate):
+            d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items)  # one run
+            whole = d2l._read_result(os.path.join(tmp, 'gsm8k-chat.json.gz'),
+                                     'json-table')
+            os.remove(os.path.join(tmp, 'gsm8k-chat.json.gz'))
+            calls.clear()
+            for i in range(2):  # chat only: completion has its file
+                d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items, (i, 2))
+            self.assertEqual(set(calls), {'chat'})
+            self.assertEqual(sorted(f for f in os.listdir(tmp)), [
+                'gsm8k-chat-shard0of2.json.gz', 'gsm8k-chat-shard1of2.json.gz',
+                'gsm8k-completion.json.gz'])
+            calls.clear()
+            res = d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items)
+            self.assertEqual(set(calls), {'force'})  # merged, then forced
+            self.assertEqual(sorted(os.listdir(tmp)), [
+                'gsm8k-chat.json.gz', 'gsm8k-completion.json.gz'])
+        chat = res[res['format'] == 'chat'].reset_index(drop=True)
+        pd.testing.assert_frame_equal(chat, whole.reset_index(drop=True),
+                                      check_dtype=False)
+        self.assertEqual(chat['forced'].sum(), 64)
 
     def test_shard_bounds(self):
         b = d2l.gsm8k_shard_bounds
@@ -1784,7 +2428,8 @@ class GSM8KTest(unittest.TestCase):
 
             def generate(model, tok, prompts, max_new, batch_size=8, **kw):
                 kind = 'force' if kw['stop'] == ['}'] else (
-                    'completion' if kw['stop'] == ['Q:'] else 'chat')
+                    'completion' if kw['stop'] and kw['stop'][0] == 'Q:'
+                    else 'chat')
                 calls.extend((kind, tuple(prompts[j:j + batch_size]))
                              for j in range(0, len(prompts), batch_size))
                 if 'seed' in kw:
@@ -1803,24 +2448,25 @@ class GSM8KTest(unittest.TestCase):
                     self.assertIsNone(d2l._cpt_gsm8k_one(
                         tmp, dict(m='x'), fn, items, shard=(i, shards)))
                 if shards:
-                    os.rename(os.path.join(tmp, 'gsm8k-shard2of4.json.gz'),
-                              os.path.join(tmp, 'aside'))
+                    two = os.path.join(tmp, 'gsm8k-chat-shard2of4.json.gz')
+                    os.rename(two, os.path.join(tmp, 'aside'))
                     with self.assertRaises(FileNotFoundError):
                         d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items)
-                    os.rename(os.path.join(tmp, 'aside'),
-                              os.path.join(tmp, 'gsm8k-shard2of4.json.gz'))
+                    os.rename(os.path.join(tmp, 'aside'), two)
                     with self.assertRaises(ValueError):  # another model
                         d2l._cpt_gsm8k_one(tmp, dict(m='y'), fn, items)
                     n = len(calls)  # a shard already there is not rescored
                     d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items,
                                        shard=(1, 4))
                     self.assertEqual(len(calls), n)
-                    stale = os.path.join(tmp, 'gsm8k-shard0of2.json.gz')
+                    stale = os.path.join(tmp,
+                                         'gsm8k-chat-shard0of2.json.gz')
                     open(stale, 'w').close()  # another k: refused
                     with self.assertRaises(FileNotFoundError):
                         d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items)
                     os.remove(stale)
-                    open(os.path.join(tmp, 'gsm8k-shard3of4.json.gz.9.tmp'),
+                    open(os.path.join(tmp,
+                                      'gsm8k-chat-shard3of4.json.gz.9.tmp'),
                          'w').close()  # a temporary file: skipped
                 res = d2l._cpt_gsm8k_one(tmp, dict(m='x'), fn, items)
                 left = sorted(f for f in os.listdir(tmp)
@@ -1830,7 +2476,8 @@ class GSM8KTest(unittest.TestCase):
         four, four_calls, left, four_seeds = run(4)
         self.assertEqual(one_seeds, four_seeds)
         self.assertEqual(len(one_seeds), 100)
-        self.assertEqual(left, ['gsm8k.json.gz'])
+        self.assertEqual(left, ['gsm8k-chat.json.gz',
+                                'gsm8k-completion.json.gz'])
         pd.testing.assert_frame_equal(one.reset_index(drop=True),
                                       four.reset_index(drop=True))
         for kind in ('completion', 'chat'):
@@ -1858,12 +2505,26 @@ class GSM8KTest(unittest.TestCase):
             with mock.patch.object(d2l, '_CPT_GSM8K', greedy):
                 t2g = d2l._cpt_config({}, 'Qwen/Qwen3-0.6B-Base', 1, 2, 4)
         self.assertEqual(t2['gsm8k'], d2l._cpt_gsm8k_settings())
-        self.assertEqual(t2['gsm8k']['decoding']['chat']['temperature'],
-                         0.6)
-        self.assertEqual((t2['gsm8k']['batch'], t2['gsm8k']['scorer']),
-                         (d2l._GSM8K_BATCH, d2l._GSM8K_SCORER))
+        comp, chat = t2['gsm8k']['completion'], t2['gsm8k']['chat']
+        self.assertEqual(chat['decoding']['temperature'], 0.6)
+        self.assertIsNone(comp['decoding'])  # greedy
+        self.assertEqual((chat['batch'], chat['force_batch'], chat['force'],
+                          chat['budget'], chat['scorer']),
+                         (8, 2, 32, 16384, d2l._GSM8K_SCORER['chat']))
+        self.assertEqual((comp['batch'], comp['budget'], comp['scorer']),
+                         (32, 256, d2l._GSM8K_SCORER['completion']))
+        self.assertNotIn('force', comp)
         self.assertNotEqual(t2g['gsm8k'], t2['gsm8k'])
         self.assertNotIn('gsm8k', t1)
+        # a format's settings hold only its own: run 4's completion stops
+        # (scorer 3) leave the chat settings, and the chat file, as they
+        # were (scorer 2, the base's 19.6 GPU-hour 16K file)
+        with mock.patch.dict(d2l._GSM8K_SCORER, completion=4), \
+                mock.patch.dict(d2l._GSM8K_BATCH, completion=16), \
+                mock.patch.dict(d2l._CPT_GSM8K, budget=dict(
+                    completion=512, chat=16384)):
+            self.assertEqual(d2l._cpt_gsm8k_settings('chat'), chat)
+            self.assertNotEqual(d2l._cpt_gsm8k_settings('completion'), comp)
 
     def test_force_prompt(self):
         cue = 'The final answer is $\\boxed{'
@@ -1885,12 +2546,13 @@ class GSM8KTest(unittest.TestCase):
                      Gen('<think> it is 18'),
                      Gen('The answer is 18.'),
                      Gen('<think> 17 </think> 17')],
-            'completion': [Gen('So 18. The answer is 18.\n\n', 'stop'),
-                           Gen('The answer is 18.<|im_end|>\nThe answer '
-                               'is 19.', 'stop'),
+            'completion': [Gen('So 18. The answer is 18.\n\n', 'stop',
+                               after='Q:'),
+                           Gen('The answer is 18.\n', 'stop',
+                               after='</think>'),
                            Gen('The answer is 17.', 'stop'),
                            Gen('so 3', 'length', 256),
-                           Gen('<think> The answer is 18.', 'stop')]}
+                           Gen('', 'stop', 1, after='<think>')]}
         replies['forced'] = [Gen('18', 'stop'), Gen('17', 'stop')]
         calls = []
 
@@ -1916,7 +2578,9 @@ class GSM8KTest(unittest.TestCase):
         self.assertEqual(list(off['forced']), list(off['score']))
         self.assertEqual((comp[0], comp[1][0], comp[2], comp[3]['stop'],
                           comp[3]['eos_token_ids']),
-                         ('completion', 'P0', 256, ['Q:'], [151643]))
+                         ('completion', 'P0', 256,
+                          ['Q:', '<|im_start|>', '<|im_end|>', '<think>',
+                           '</think>'], [151643]))
         self.assertEqual((chat[1][0], chat[2], chat[3]['stop'],
                           sorted(chat[3]['eos_token_ids'])),
                          (d2l.gsm8k_chat_prompt('q0'), 16384, None,
@@ -1933,7 +2597,8 @@ class GSM8KTest(unittest.TestCase):
                          [False, True, False, False, False])
         open_think = r.loc['chat', 'thinks'] & ~r.loc['chat', 'closed']
         self.assertEqual(list(open_think), [False, True, True, False, False])
-        # completion: the text before a chat marker is the reply
+        # completion: generation stops at a chat marker, which ends the
+        # reply (chat_tokens: it ended there, read from the tokens)
         self.assertEqual(list(r.loc['completion', 'score']), [1, 1, 0, 0, 0])
         self.assertEqual(list(r.loc['completion', 'chat_tokens']),
                          [False, True, False, False, True])
@@ -1951,6 +2616,8 @@ class GSM8KTest(unittest.TestCase):
                          [None, '18', '17', None, None])
         self.assertEqual(kept(r.loc['completion', 'pred']),
                          ['18', '18', '17', '3', None])
+        self.assertEqual(list(r.loc['completion', 'new_tokens']),
+                         [5, 5, 5, 256, 1])
         self.assertEqual(kept(r.loc['completion', 'pred']),
                          kept(r.loc['completion', 'forced_pred']))
         self.assertTrue(r.loc['completion', 'forced_text'].isna().all())
@@ -2010,15 +2677,17 @@ class GSM8KTest(unittest.TestCase):
                                 t2['seq_len'], t2['batch_tokens'], 10, 0.1)
         log = []
 
-        def score(model, tok, items, decoding=None):
+        def score(model, tok, items, formats, decoding=None):
             log.append(('score', model['w']))
-            return pd.DataFrame(dict(format=['chat'], item_id=['0'],
-                                     score=[1.0], forced=[1.0], cut=[False],
-                                     thinks=[True], closed=[True],
-                                     chat_tokens=[False], new_tokens=[9],
-                                     text=['<think> x </think> 18'],
-                                     pred=['18'], forced_pred=['18'],
-                                     forced_text=[None]))
+            seen.append(list(formats))
+            return pd.DataFrame(dict(format=list(formats), item_id='0',
+                                     score=1.0, forced=1.0, cut=False,
+                                     thinks=True, closed=True,
+                                     chat_tokens=False, new_tokens=9,
+                                     text='<think> x </think> 18',
+                                     pred='18', forced_pred='18',
+                                     forced_text=None))
+        seen = []
 
         def load(model, path):
             log.append(('load', path))
@@ -2034,18 +2703,26 @@ class GSM8KTest(unittest.TestCase):
                 mock.patch.object(d2l, '_cpt_base_id',
                                   lambda cfg: ['qwen', 'rev']):
             res = d2l._cpt_gsm8k_all(cfgs)
-            self.assertEqual(list(res['arm']), ['base', 'A', 'B', 'C', 'A′'])
+            self.assertEqual(list(res['arm']), [a for a in ['base', 'A', 'B',
+                                                            'C', 'A′']
+                                                for _ in range(2)])
+            self.assertEqual(list(res['format'])[:2], ['completion', 'chat'])
             self.assertEqual(list(res.columns), d2l._CPT_COLUMNS['gsm8k'])
             self.assertEqual(log[0], ('score', 'base'))
             self.assertEqual([k for k, _ in log], ['score'] + ['load',
                                                                'score'] * 4)
             self.assertTrue(log[1][1].endswith(os.path.join(
                 't2-A', 'ckpt', 's305.safetensors')))
-            # the model's own file keeps the replies; the merge does not
-            own = d2l._read_result(os.path.join(root, 'cpt', 't2-base',
-                                                'gsm8k.json.gz'), 'json-table')
+            self.assertEqual(seen, [['completion', 'chat']] * 5)
+            # the model's own files keep the replies; the merge does not
+            folder = os.path.join(root, 'cpt', 't2-base')
+            own = d2l._read_result(os.path.join(folder, 'gsm8k-chat.json.gz'),
+                                   'json-table')
             self.assertEqual(list(own['text']), ['<think> x </think> 18'])
             self.assertIsNone(own['forced_text'].iloc[0])
+            self.assertEqual(list(own['format']), ['chat'])
+            self.assertEqual(own.attrs['config']['settings'],
+                             d2l._cpt_gsm8k_settings('chat'))
             log.clear()
             again = d2l._cpt_gsm8k_all(cfgs)  # read back: nothing scored
             self.assertEqual(log, [])
@@ -2059,10 +2736,24 @@ class GSM8KTest(unittest.TestCase):
                 d2l._cpt_gsm8k_all(cfgs)
             # a file scored under other answer rules is refused (F23
             # review finding 2)
-            with mock.patch.object(d2l, '_GSM8K_SCORER',
-                                   d2l._GSM8K_SCORER + 1), \
+            with mock.patch.dict(d2l._GSM8K_SCORER, chat=9), \
                     self.assertRaisesRegex(ValueError, 'settings.scorer'):
                 d2l._cpt_gsm8k_all(cfgs)
+            # run 4: new completion rules (a raised completion scorer) with
+            # the completion files gone rescore the completion format only;
+            # the chat files, whose settings did not change, are read back
+            for dirpath, _, files in os.walk(root):
+                for f in files:
+                    if f == 'gsm8k-completion.json.gz':
+                        os.remove(os.path.join(dirpath, f))
+            log.clear()
+            seen.clear()
+            with mock.patch.dict(d2l._GSM8K_SCORER, completion=9):
+                d2l._cpt_gsm8k_all(cfgs)
+                self.assertEqual(seen, [['completion']] * 5)
+                self.assertEqual(d2l._read_result(os.path.join(
+                    folder, 'gsm8k-completion.json.gz'), 'json-table').attrs[
+                    'config']['settings']['scorer'], 9)
 
     def test_models_side_by_side(self):
         """F23: the base alone (arms=()), then one arm per process; the
@@ -2072,14 +2763,13 @@ class GSM8KTest(unittest.TestCase):
                                 t2['seq_len'], t2['batch_tokens'], 10, 0.1)
         log, n = [], [0]
 
-        def score(model, tok, items, decoding=None):
+        def score(model, tok, items, formats, decoding=None):
             log.append(('score', model['w']))
             n[0] += 1  # the order in which the models were scored
-            return pd.DataFrame(dict(format=['chat'], item_id=['0'],
-                                     score=[float(n[0])],
-                                     forced=[1.0], cut=[False],
-                                     thinks=[True], closed=[True],
-                                     chat_tokens=[False], new_tokens=[9]))
+            return pd.DataFrame(dict(format=list(formats), item_id='0',
+                                     score=float(n[0]), forced=1.0,
+                                     cut=False, thinks=True, closed=True,
+                                     chat_tokens=False, new_tokens=9))
 
         def load(model, path):
             log.append(('load', path))
@@ -2095,18 +2785,18 @@ class GSM8KTest(unittest.TestCase):
                 mock.patch.object(d2l, '_cpt_base_id',
                                   lambda cfg: ['qwen', 'rev']):
             alone = d2l._cpt_gsm8k_all(cfgs, arms=['B'], base=False)
-            self.assertEqual(list(alone['arm']), ['B'])  # no base needed
+            self.assertEqual(list(alone['arm']), ['B', 'B'])  # no base
             self.assertEqual([k for k, _ in log], ['load', 'score'])
             self.assertFalse(os.path.exists(os.path.join(
-                root, 'cpt', 't2-base', 'gsm8k.json.gz')))
+                root, 'cpt', 't2-base')))
             log.clear()
             base = d2l._cpt_gsm8k_all(cfgs, arms=())
-            self.assertEqual(list(base['arm']), ['base'])
+            self.assertEqual(list(base['arm']), ['base', 'base'])
             self.assertEqual(log, [('score', 'base')])
             for arm in ('C', 'A′', 'A', 'B'):  # any order, one per process
                 log.clear()
                 one = d2l._cpt_gsm8k_all(cfgs, arms=[arm])
-                self.assertEqual(list(one['arm']), ['base', arm])
+                self.assertEqual(list(one['arm']), ['base', 'base', arm, arm])
                 if arm == 'B':  # scored above, read back
                     self.assertEqual(log, [])
                     continue
@@ -2115,10 +2805,10 @@ class GSM8KTest(unittest.TestCase):
             log.clear()
             merged = d2l._cpt_gsm8k_all(cfgs)  # what cpt-qwen-evals calls
             self.assertEqual(log, [])
-            self.assertEqual(list(merged['arm']), ['base', 'A', 'B', 'C',
-                                                   'A′'])
-            self.assertEqual(list(merged['score']), [2.0, 5.0, 1.0, 3.0,
-                                                     4.0])  # B scored first
+            chat = merged[merged['format'] == 'chat']
+            self.assertEqual(list(chat['arm']), ['base', 'A', 'B', 'C', 'A′'])
+            self.assertEqual(list(chat['score']), [2.0, 5.0, 1.0, 3.0,
+                                                   4.0])  # B scored first
             with self.assertRaisesRegex(ValueError, 'no configuration'):
                 d2l._cpt_gsm8k_all(cfgs, arms=['D'])
 
@@ -2228,13 +2918,59 @@ class PageCellsTest(unittest.TestCase):
                                           'mean', 'GSM8K', 'chat'])
         self.assertLessEqual(max(map(len, out)), 80)
         out = run_cell('continued-pretraining-gsm8k', ns).splitlines()
-        self.assertEqual(len(out), 12)
+        self.assertEqual(len(out), 17)
         self.assertLessEqual(max(map(len, out)), 80)
         self.assertEqual(out[1].split()[0], 'base')
         self.assertEqual(out[6], 'change against the base, points '
                                  '[95% CI, paired items]')
         self.assertRegex(out[8], r'^ *A +[-+]\d+\.\d \[[-+]\d+\.\d, '
                                  r'[-+]\d+\.\d\] +[-+]')
+
+    def test_gsm8k_leaked_items(self):
+        """Run 4 (item 3): the third table gives per arm the number of
+        items whose 8-shot reply ended at a chat marker and the 8-shot
+        change against the base on those items and on the others (paired,
+        whole points, no '-0'), '–' under 10 items (none, or one: the
+        bootstrap needs two), and the page cell stays within 80 columns
+        and 17 lines."""
+        n = 200
+        rows = []
+        for arm in ('base', 'A', 'B', 'C'):
+            for fmt in ('completion', 'chat'):
+                for i in range(n):
+                    leaked = fmt == 'completion' and (
+                        arm == 'A' and i < 40 or arm == 'C' and i == 0)
+                    score = 0.0 if leaked else float(i % 2)
+                    if arm == 'base' and i < 40:
+                        score = 1.0  # the base answers the leaked items
+                    rows.append(dict(arm=arm, format=fmt, item_id=str(i),
+                                     score=score, forced=score, cut=False,
+                                     thinks=True, closed=True,
+                                     chat_tokens=leaked, new_tokens=9))
+        gsm = pd.DataFrame(rows)
+        rates, change, leak = d2l.gsm8k_tables(gsm)
+        self.assertEqual(list(change.columns), ['arm', '8-shot', 'chat',
+                                                'forced'])
+        lk = leak.set_index('arm')
+        self.assertEqual(list(leak.columns), ['arm', 'leaked',
+                                              '8-shot Δ leaked',
+                                              '8-shot Δ not leaked'])
+        self.assertEqual(list(lk['leaked']), [40, 0, 1])
+        self.assertEqual(lk.loc['A', '8-shot Δ leaked'], '-100 [-100, -100]')
+        self.assertEqual(lk.loc['A', '8-shot Δ not leaked'], '0 [0, 0]')
+        self.assertEqual(lk.loc['B', '8-shot Δ leaked'], '–')
+        self.assertRegex(lk.loc['B', '8-shot Δ not leaked'],
+                         r'^-10 \[-\d+, -\d+\]$')
+        self.assertEqual(lk.loc['C', '8-shot Δ leaked'], '–')  # one item
+        self.assertEqual(rates.set_index('model').loc[
+            'A', '8-shot chat tokens'], '20%')
+        runs = synthetic_runs()  # leaked items on every arm, few
+        out = run_cell('continued-pretraining-gsm8k', dict(
+            page_ns(), runs=runs)).splitlines()
+        self.assertEqual(len(out), 17)
+        self.assertLessEqual(max(map(len, out)), 80)
+        self.assertEqual(out[12].split()[:2], ['arm', 'leaked'])
+        self.assertNotIn('-0 ', ' '.join(out[13:]) + ' ')
 
     def test_frontier_cells(self):
         ns = dict(page_ns(), runs=synthetic_runs())
@@ -2306,24 +3042,31 @@ class PageCellsTest(unittest.TestCase):
                'lm-traces-val-v1', 'lm-cpt-t1-v2',
                'lm-pes2o-12m-v1', 'lm-pes2o-val-v1', 'lm-cpt-runs-v1',
                'lm-cpt-t1-v1', 'lm-smollm3-trajectory-v1',
-               'lm-cpt-runs-v2'}  # recipe 1's arms (replaced 2026-11-30)
+               'lm-cpt-runs-v2',  # recipe 1's arms (replaced 2026-11-30)
+               # run 4 (2026-12-10): the NuminaMath mix, its arms, greedy SmolLM3
+               'lm-cpt-qwen-manifest-v5', 'lm-cpt-runs-v3',
+               'lm-smollm3-trajectory-v2'}
         keys = {v[0] for v in d2l.PRETRAIN_ARTIFACTS.values()}
         self.assertFalse(old & keys)
         # run step (2026-11-29): the replaced keys are deregistered, except
         # SmolLM3's v1, whose cloze scores the v2 regeneration copies
         self.assertEqual(old & set(d2l.DATA_HUB),
                          {'lm-smollm3-trajectory-v1'})
+        # run 4: every name is registered
+        pending = set()
         for name in ('cpt-qwen-manifest', 'cpt-traces-12m', 'cpt-traces-val',
                      'cpt-fwedu-replay-12m', 'cpt-t1', 'cpt-runs',
                      'smollm3-trajectory'):
-            self.assertIn(d2l.PRETRAIN_ARTIFACTS[name][0], d2l.DATA_HUB)
-        for name, new in (('cpt-runs', 'lm-cpt-runs-v3'),
+            key = d2l.PRETRAIN_ARTIFACTS[name][0]
+            if key not in pending:
+                self.assertIn(key, d2l.DATA_HUB)
+        for name, new in (('cpt-runs', 'lm-cpt-runs-v4'),
                           ('cpt-t1', 'lm-cpt-t1-v3'),
-                          ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v5'),
+                          ('cpt-qwen-manifest', 'lm-cpt-qwen-manifest-v6'),
                           ('cpt-traces-12m', 'lm-traces-12m-v2'),
                           ('cpt-traces-val', 'lm-traces-val-v2'),
                           ('smollm3-trajectory',
-                           'lm-smollm3-trajectory-v2')):
+                           'lm-smollm3-trajectory-v3')):
             self.assertEqual(d2l.PRETRAIN_ARTIFACTS[name][0], new)
         with open(PAGE) as f:
             src = f.read()
@@ -2616,15 +3359,30 @@ class TracesCorpusTest(unittest.TestCase):
 class MixCorpusTest(unittest.TestCase):
     """Recipe 2's training selection on small fixtures: 40 long
     conversations (some over the length cap, some open, one asking a
-    held-out question, one copying a held-out reply) and 30 NuminaMath-CoT
-    rows (some from a dropped source, one without a box, one with two
-    different boxed answers, one with a GSM8K test 13-gram, one equal to a
-    short benchmark question, one with a special-token string, one asking
-    a held-out question, one quoting a held-out user turn), against 4
-    held-out conversations; 8-token windows."""
+    held-out question, one copying a held-out reply) and 30 rows of a
+    short-solution collect file (some from a dropped source, one without a
+    box, one with two different boxed answers, one whose answer is not the
+    reference, one with a GSM8K test 13-gram, one whose solution holds
+    one, one equal to a short benchmark question, one with a special-token
+    string, one asking a held-out question, one quoting a held-out user
+    turn; ten problems of three solutions each, ranks 0 to 2, the planted
+    ones their own problems), against 4 held-out conversations; 8-token
+    windows."""
     GSM = TracesCorpusTest.GSM
     SHORT_Q = 'What is 7 times 8?'  # too short for a 13-gram
     CAP = 130  # the fixture's long_cap (word ids)
+    SHORT_SHA1 = 'f' * 40  # the fixture's collect file
+
+    def short_file(self):
+        """builder.short_file standing in for the fixture's collect
+        file."""
+        return mock.patch.object(builder, 'short_file', lambda d2l: (
+            '/fixture/cpt-short.jsonl.gz', self.SHORT_SHA1))
+
+    def pins(self):
+        return dict(long=builder.mix_pin(d2l, 'long'), short=(
+            [builder.MIX_SOURCES['short'][0], self.SHORT_SHA1],
+            ['lm-cpt-short-qwen3-8b-v1.jsonl.gz']))
 
     def grams(self, held):
         users = [r['messages'][0]['content'] for r, _ in held]
@@ -2664,12 +3422,13 @@ class MixCorpusTest(unittest.TestCase):
                 {'from': roles[m['role']], 'value': m['content']}
                 for m in msgs], domain='math' if i % 2 else 'code',
                 source='ot', difficulty=i % 3))
-        short = []
-        for i in range(30):
-            src = ('gsm8k', 'math', 'orca_math', 'synthetic_math',
-                   'cn_k12')[i % 5]
-            problem = words(rng, 15)
-            solution = words(rng, 20) + f' so $\\boxed{{\\frac{{{i}}}{{2}}}}$'
+        short, base = [], [words(rng, 15) for _ in range(10)]
+        for i in range(30):  # three solutions per problem: ranks 0, 1, 2
+            src = ('gsm8k', 'math', 'aqua', 'gsm8k', 'other')[i // 3 % 5]
+            problem = base[i // 3]
+            answer = f'\\frac{{{i}}}{{2}}'
+            solution = words(rng, 20) + f' so $\\boxed{{{answer}}}$'
+            reference = answer
             if i == 6:
                 solution = words(rng, 20)  # no box
             if i == 7:
@@ -2678,19 +3437,32 @@ class MixCorpusTest(unittest.TestCase):
                 problem += ' <|im_end|>'
             if i == 11:
                 problem = hq[2]
-            if i == 12:
+            if i == 21:
                 problem = 'what is 7  TIMES 8'  # the benchmark's words
-            if i == 13:
+            if i == 22:
                 solution = 'a $\\boxed{3}$ or b $\\boxed{4}$'  # two answers
             if i == 16:
                 problem = words(rng, 5) + ' ' + hq[3]  # a held-out 13-gram
-            short.append(dict(source=src, problem=problem,
-                              solution=solution))
+            if i == 17:
+                reference = '99'  # the answer is not the reference
+            if i == 19:  # a GSM8K test 13-gram in the solution
+                solution = self.GSM + f' so $\\boxed{{{answer}}}$'
+            short.append(dict(
+                problem_id=builder.question_id(problem), source=src,
+                problem=problem, reference=reference, answer=answer,
+                solution=solution, n_tokens=20))
+        k = {}  # k and rank in the problem's order, as collect writes them
+        for r in short:
+            r['k'] = r['rank'] = k.get(r['problem_id'], 0)
+            k[r['problem_id']] = r['k'] + 1
+        short = [dict((f, r[f]) for f in gen.FIELDS) for r in short]
         return long, short
 
-    def scan(self, comp, rows, held, files=2):
-        """Two 'files' of rows, scanned and gathered (the order of the
-        files reversed must give the same result)."""
+    def scan(self, comp, rows, held, files=None):
+        """Two 'files' of rows (one for the short component: the collect
+        file), scanned and gathered (the order of the files reversed must
+        give the same result)."""
+        files = files or (2 if comp == 'long' else 1)
         half = len(rows) // files
         parts = [builder.mix_scan_rows(d2l, comp, k, rows[k * half:(
             k + 1) * half] if k < files - 1 else rows[k * half:],
@@ -2711,7 +3483,8 @@ class MixCorpusTest(unittest.TestCase):
         t = self.targets(train)
         parts, sel = builder.mix_select(
             d2l, comps, word_ids, t, held, {r['question_id'] for r, _ in held},
-            words_ending(1000))
+            words_ending(1000), pins=self.pins())
+        self.short_rows = short
         return held, comps, t, parts, sel
 
     def test_boxed_and_wrap(self):
@@ -2730,12 +3503,13 @@ class MixCorpusTest(unittest.TestCase):
         self.assertEqual(a('\\boxed{5} or \\boxed{6}'), (None, 'multi_box'))
         self.assertEqual(a('none'), (None, 'no_box'))
         self.assertEqual(a('\\boxed{ }'), (None, 'no_box'))
-        m = builder.numina_messages('What is 1+1?', 'One and one: $2$.', '2')
+        m = builder.wrap_messages('What is 1+1?', 'One and one: $2$.', '2')
         self.assertEqual(m, [
             dict(role='user', content='What is 1+1?'),
             dict(role='assistant', content='<think> One and one: $2$.\n'
                  '</think>\n\n$\\boxed{2}$')])
-        row = dict(source='gsm8k', problem='p', solution='s $\\boxed{7}$')
+        row = dict(source='gsm8k', problem='p', solution='s $\\boxed{7}$',
+                   reference='7', rank=0)
         reply = builder.short_messages(row)[1]['content']
         self.assertEqual(reply, '<think> s $\\boxed{7}$\n</think>\n\n'
                          '$\\boxed{7}$')
@@ -2758,6 +3532,19 @@ class MixCorpusTest(unittest.TestCase):
         self.assertEqual(cand('short', dict(row, solution='s')), 'no_box')
         self.assertEqual(cand('short', dict(
             row, solution='\\boxed{1}, \\boxed{2}')), 'multi_box')
+        # the answer re-scored against the reference (the generator's
+        # scorer): another number fails, another form of it passes
+        self.assertEqual(cand('short', dict(row, reference='8')),
+                         'incorrect')
+        self.assertIsNone(cand('short', dict(
+            row, source='aqua', solution='so \\boxed{50\\%}',
+            reference='50')))
+        self.assertIsNone(cand('short', dict(
+            row, source='math', solution='\\boxed{\\dfrac{1}{2}}',
+            reference='\\frac12')))
+        self.assertEqual(cand('short', dict(
+            row, source='math', solution='\\boxed{2 \\cos a \\sin b}',
+            reference='2 \\sin b \\cos a')), 'incorrect')
         conv = lambda reply: dict(conversations=[
             {'from': 'human', 'value': 'q'}, {'from': 'gpt', 'value': reply}])
         self.assertIsNone(cand('long', conv('<think> a </think> b')))
@@ -2780,7 +3567,7 @@ class MixCorpusTest(unittest.TestCase):
             self.assertFalse(builder.short_wrapped(dict(rec, messages=bad),
                                                    sources), old)
         self.assertEqual(sorted(mix['short_sources']),
-                         ['gsm8k', 'math', 'orca_math', 'synthetic_math'])
+                         ['aqua', 'gsm8k', 'math'])
         self.assertEqual((mix['long'], mix['short']), (0.6, 0.4))
         self.assertEqual(builder.TRACES['mix']['long_cap'], 8192)
         self.assertEqual(builder.TRACES['mix']['max_chars'], 64_000)
@@ -2798,9 +3585,13 @@ class MixCorpusTest(unittest.TestCase):
         self.assertTrue(all(d['messages'] for d in docs))
         (sdocs, scounts), _ = self.scan('short', short, held)
         self.assertEqual((scounts['rows'], scounts['source'],
-                          scounts['no_box'], scounts['multi_box']),
-                         (30, 6, 1, 1))
-        self.assertEqual(len(sdocs), 22)
+                          scounts['no_box'], scounts['multi_box'],
+                          scounts['incorrect']), (30, 6, 1, 1, 1))
+        self.assertEqual(len(sdocs), 21)
+        self.assertEqual(sorted({d['file'] for d in sdocs}), [0])
+        self.assertEqual([d['rank'] for d in sdocs],
+                         [short[d['row']]['rank'] for d in sdocs])
+        self.assertEqual({d['rank'] for d in sdocs}, {0, 1, 2})
         self.assertTrue(all(d['domain'] == 'math' for d in sdocs))
         self.assertTrue(all(builder.short_wrapped(d, self.mix()[
             'short_sources']) for d in sdocs))
@@ -2831,8 +3622,9 @@ class MixCorpusTest(unittest.TestCase):
         keep = lambda rec, ids: ('ending' if ending(rec, ids) != 'complete'
                                  else 'length' if len(ids) > cap else None)
         self.assertEqual(builder.MIX_RULES, (
-            'contaminated', 'benchmark_exact', 'special', 'heldout_question',
-            'heldout_ngram', 'ending', 'length', 'overlap'))
+            'contaminated', 'contaminated_reply', 'benchmark_exact',
+            'special', 'heldout_question', 'heldout_ngram', 'ending',
+            'length', 'overlap'))
         for comp, rows, kw in (('long', long, dict(keep=keep)),
                                ('short', short, {})):
             (docs, _), _ = self.scan(comp, rows, held)
@@ -2848,6 +3640,7 @@ class MixCorpusTest(unittest.TestCase):
                 rules = [
                     ('contaminated', 'gsm8k' in d['contam'] or
                      'math500' in d['contam']),
+                    ('contaminated_reply', bool(d.get('contam_reply'))),
                     ('benchmark_exact', bool(d['exact'])),
                     ('special', d['special']),
                     ('heldout_question', d['question_id'] in held_q),
@@ -2879,7 +3672,7 @@ class MixCorpusTest(unittest.TestCase):
                 self.assertTrue(all(len(x) <= cap for _, x in pairs))
             else:
                 self.assertEqual(
-                    [drops[k] for k in builder.MIX_RULES[:5]], [1] * 5)
+                    [drops[k] for k in builder.MIX_RULES[:6]], [1] * 6)
             # a target the supply cannot reach
             with self.assertRaises(RuntimeError):
                 builder.select_mix(d2l, docs, word_ids, total + 1, held_q,
@@ -2903,11 +3696,16 @@ class MixCorpusTest(unittest.TestCase):
             n = [len(x) + 1 for _, x in pairs]
             self.assertTrue(sum(n) >= t[comp] > sum(n) - n[-1])  # whole
             ids = [e[0] for e in c['entries']]
-            self.assertEqual(ids, sorted(ids))
+            # long in id order; short in (group, rank, id) order
+            g = t['mix']['short_groups']
+            order = [(g[e[3]], e[6], e[0]) for e in c['entries']] \
+                if comp == 'short' else ids
+            self.assertEqual(order, sorted(order))
             self.assertEqual(ids, [r['doc_id'] for r, _ in pairs])
             self.assertEqual(c['counts']['tokens'], sum(n))
             self.assertEqual(c['counts']['documents'], len(n))
-            self.assertEqual(len(c['entries'][0]), 6)
+            self.assertEqual(len(c['entries'][0]), 7 if comp == 'short'
+                             else 6)
             self.assertEqual(sum(v['tokens'] for v in c['counts'][
                 'by_source'].values()), sum(n))
             self.assertEqual(c['counts']['endings']['complete'][
@@ -2916,11 +3714,60 @@ class MixCorpusTest(unittest.TestCase):
                          {'gsm8k': 1, 'math500': 0})
         self.assertEqual(parts['short']['counts']['contaminated'],
                          {'gsm8k': 1, 'math500': 0, 'heldout': 2})
+        self.assertEqual(parts['short']['counts']['contaminated_reply'],
+                         {'gsm8k': 1, 'math500': 0})
+        self.assertEqual(parts['short']['order']['key'],
+                         '(group, rank, doc_id)')
+        self.assertIn('2308.01825', parts['short']['order']['reason'])
         self.assertEqual(parts['long']['pin'],
                          list(d2l.PRETRAIN_SOURCES['openthoughts3'][1:3]))
         self.assertEqual(len(parts['long']['files']), 120)
-        self.assertEqual(parts['short']['pin'][0], 'AI-MO/NuminaMath-CoT')
-        self.assertEqual(len(parts['short']['files']), 5)
+        self.assertEqual(parts['short']['pin'], [
+            'lm-cpt-short-qwen3-8b-v1', self.SHORT_SHA1])
+        self.assertEqual(parts['short']['files'],
+                         ['lm-cpt-short-qwen3-8b-v1.jsonl.gz'])
+        self.assertEqual(set(parts['short']['provenance']),
+                         {'gsm8k', 'math', 'aqua', 'solutions'})
+        # the short target (400): GSM8K and MATH first, every rank of a
+        # problem, AQuA-RAT only after them; counts and shares per rank
+        c = parts['short']['counts']
+        g = t['mix']['short_groups']
+        docs = sorted(comps['short'][0],
+                      key=lambda r: builder.short_order(r, g))
+        keys = [builder.short_order(r, g) for r in docs]
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual([g[r['source']] for r in docs][-1], 1)
+        ranks = [e[6] for e in parts['short']['entries']]
+        self.assertEqual(set(c['by_rank']), {'0', '1', '2'} & set(
+            map(str, ranks)))
+        self.assertGreater(len(set(ranks)), 1)
+        self.assertEqual(c['by_rank']['0']['documents'], ranks.count(0))
+        self.assertEqual(sum(v['tokens'] for v in c['by_rank'].values()),
+                         c['tokens'])
+        self.assertEqual(sum(v['documents'] for s in c['by_source_rank']
+                             .values() for v in s.values()), len(ranks))
+        self.assertLessEqual(set(c['by_source']), {'gsm8k', 'math'})
+        self.assertAlmostEqual(sum(c['shares']['by_source'].values()), 1,
+                               places=3)
+        # a larger target reaches AQuA-RAT, after every GSM8K and MATH one
+        big = self.build(train=1610)[3]['short']  # 644 of 645
+        self.assertIn('aqua', big['counts']['by_source'])
+        grp = [g[e[3]] for e in big['entries']]
+        self.assertEqual(grp, sorted(grp))
+        self.assertEqual(grp.count(0), sum(
+            1 for r in docs if g[r['source']] == 0 and
+            builder.static_rule(r, {x['question_id'] for x, _ in held})
+            is None) - big['counts']['drops']['overlap'])
+        # a smaller target takes rank-0 documents only
+        small = self.build(train=200)[3]['short']
+        self.assertEqual({e[6] for e in small['entries']}, {0})
+        self.assertLess(len(small['entries']), ranks.count(0))
+        # a target the supply cannot fill stops the build, naming it
+        held, comps, t, _, _ = self.build()
+        with self.assertRaisesRegex(SystemExit, 'short component: only'):
+            builder.mix_select(d2l, comps, word_ids, dict(t, short=10 ** 6),
+                               held, {r['question_id'] for r, _ in held},
+                               words_ending(1000), pins=self.pins())
         merged = builder.mix_train(sel)
         ids = [r['doc_id'] for r, _ in merged]
         self.assertEqual(ids, sorted(ids))
@@ -2981,25 +3828,90 @@ class MixCorpusTest(unittest.TestCase):
 
     def test_check_and_manifest(self):
         held, comps, t, parts, sel = self.build()
+        rows = self.short_rows
         split = self.split_of(held)
-        lic = {c: 'apache-2.0' for c in ('long', 'short')}
+        lic = dict(long='apache-2.0', short={
+            k: v[3] for k, v in builder.SHORT_PINS.items()})
         mix = dict(parts, targets=t, licences=lic,
+                   short_artifact=parts['short']['pin'],
                    heldout_ids_sha1=builder.entries_sha1(split['heldout']))
         pairs = dict(sel, heldout=held)
         targets = dict(builder.TRACES, train=1000, gram=8,
                        mix=self.mix(), heldout=4, val=150, seq_len=4,
                        batch=2, steps=1, overlap_target=0.5)
-        fails = lambda m=mix, p=pairs: [
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(self.short_file())
+        stack.enter_context(mock.patch.dict(builder.T2_OUT,
+                                            unregistered=True))
+        # the fixture's collect file is a local test build, not the
+        # registered one (run 4 registered lm-cpt-short-qwen3-8b-v1)
+        stack.enter_context(mock.patch.dict(d2l.DATA_HUB, {
+            k: v for k, v in d2l.DATA_HUB.items()
+            if k != 'lm-cpt-short-qwen3-8b-v1'}, clear=True))
+        fails = lambda m=mix, p=pairs, r=rows: [
             text for good, text in builder.check_mix(
-                d2l, split, m, p, targets, words_ending(1000)) if not good]
+                d2l, split, m, p, targets, words_ending(1000), r)
+            if not good]
         self.assertEqual(fails(), [])
+        # the selection proven the prefix of the eligible candidates: a
+        # re-scan of the collect file; an eligible document skipped fails
+        flt = (self.grams(held), ['<|im_end|>'], self.exact())
+        prefix = lambda m=mix, p=pairs: [
+            text for good, text in builder.check_mix(
+                d2l, split, m, p, targets, words_ending(1000), rows, flt,
+                word_ids) if not good]
+        lines = builder.check_mix(d2l, split, mix, pairs, targets,
+                                  words_ending(1000), rows, flt, word_ids)
+        self.assertTrue(any('the prefix of' in x for _, x in lines))
+        self.assertEqual(prefix(), [])
+        n = len(parts['short']['entries']) // 2
+        skip = dict(parts['short'], entries=parts['short']['entries'][:n] +
+                    parts['short']['entries'][n + 1:])
+        self.assertTrue(any('the prefix of' in f for f in prefix(
+            m=dict(mix, short=skip), p=dict(
+                pairs, short=sel['short'][:n] + sel['short'][n + 1:]))))
         # a short document out of its wrap, a long one over the cap, a
         # held-out question, a changed target: each fails one line
         r0, x0 = sel['short'][0]
         msgs = [r0['messages'][0], dict(r0['messages'][1], content=r0[
             'messages'][1]['content'].replace('<think> ', '<think>\n'))]
         self.assertEqual(len(fails(p=dict(pairs, short=[(dict(
-            r0, messages=msgs), x0)] + sel['short'][1:]))), 1)
+            r0, messages=msgs), x0)] + sel['short'][1:]), r=None)), 1)
+        # the short checks: an answer that is not the reference, a rank
+        # other than the file's, the documents out of (rank, id) order,
+        # another collect file, licence or registration
+        e0 = parts['short']['entries'][0]
+        wrong = [dict(r, reference='12345') if i == e0[5] else r
+                 for i, r in enumerate(rows)]
+        self.assertEqual(len(fails(r=wrong)), 1)
+        self.assertIn('every answer matches', fails(r=wrong)[0])
+        moved = [dict(r, rank=r['rank'] + 1) if i == e0[5] else r
+                 for i, r in enumerate(rows)]
+        self.assertEqual(len(fails(r=moved)), 1)
+        flip = dict(parts['short'], entries=parts['short']['entries'][::-1])
+        self.assertTrue(any('(group, rank, id) order' in f for f in fails(
+            m=dict(mix, short=flip), p=dict(pairs, short=sel['short'][
+                ::-1]))))
+        for m in (dict(mix, short_artifact=['k', '0' * 40]),
+                  dict(mix, licences=dict(lic, short=dict(
+                      lic['short'], math='cc-by-nc-4.0')))):
+            self.assertEqual(len(fails(m=m)), 1)
+        with mock.patch.dict(d2l.DATA_HUB, {
+                'lm-cpt-short-qwen3-8b-v1': ('u', '0' * 40)}):
+            self.assertEqual(len(fails()), 1)  # registered: another sha1
+        with mock.patch.dict(d2l.DATA_HUB, {
+                'lm-cpt-short-qwen3-8b-v1': ('u', self.SHORT_SHA1)}):
+            self.assertEqual(fails(), [])
+            with mock.patch.dict(builder.T2_OUT, unregistered=False):
+                self.assertEqual(fails(), [])
+        # unregistered: refused unless --allow-unregistered (test builds)
+        hub = {k: v for k, v in d2l.DATA_HUB.items()
+               if k != 'lm-cpt-short-qwen3-8b-v1'}
+        with mock.patch.dict(d2l.DATA_HUB, hub, clear=True), \
+                mock.patch.dict(builder.T2_OUT, unregistered=False):
+            self.assertEqual(len(fails()), 1)
+            self.assertIn('NOT registered', fails()[0])
         r1, x1 = sel['long'][0]
         long = [(r1, np.concatenate([x1, x1]))] + sel['long'][1:]
         self.assertTrue(any('at most' in f for f in fails(p=dict(
@@ -3007,9 +3919,10 @@ class MixCorpusTest(unittest.TestCase):
         bad = dict(parts['short'], entries=[
             parts['short']['entries'][0][:1] + [split['heldout'][0][1]] +
             parts['short']['entries'][0][2:]] + parts['short']['entries'][1:])
-        self.assertEqual(fails(m=dict(mix, short=bad)),
+        self.assertEqual(fails(m=dict(mix, short=bad))[1:],
                          ['no held-out question or text in the mix; ids '
-                          'unique'])
+                          'unique'])  # [0]: its problem id is not the row's
+        self.assertIn('problem id', fails(m=dict(mix, short=bad))[0])
         self.assertEqual(len(fails(m=dict(mix, targets=dict(
             t, long=t['long'] + 1)))), 1)
         # a held-out reply in training: both overlap lines fail
@@ -3031,7 +3944,7 @@ class MixCorpusTest(unittest.TestCase):
             got = list(shards['traces'].meta(0)['doc_id'])
             self.assertEqual(got, [e[0] for e in builder.mix_entries(mix)])
             with open(os.path.join(root, 'traces', 'manifest.json')) as f:
-                self.assertIn('NuminaMath-CoT', json.load(f)['attribution'])
+                self.assertIn('Qwen3-8B', json.load(f)['attribution'])
             with open(os.path.join(root, 'val_domain', 'manifest.json')) as f:
                 self.assertEqual(json.load(f)['attribution'],
                                  builder.TRACES_ATTRIBUTION)
@@ -3040,19 +3953,31 @@ class MixCorpusTest(unittest.TestCase):
                                         hv)
         self.assertEqual([x[0] for x in res['sources']['traces']],
                          ['open-thoughts/OpenThoughts3-1.2M',
-                          'AI-MO/NuminaMath-CoT'])
+                          'lm-cpt-short-qwen3-8b-v1'])
         self.assertEqual(len(res['sources']['traces'][0]), 2 + 120)
+        self.assertEqual(res['sources']['traces'][1], [
+            'lm-cpt-short-qwen3-8b-v1', self.SHORT_SHA1,
+            'lm-cpt-short-qwen3-8b-v1.jsonl.gz'])
+        self.assertEqual(res['sources']['short']['solutions'], [
+            'Qwen/Qwen3-8B', 'b968826d9c46dd6066d109eabc6255188de91218'])
+        self.assertEqual(set(res['sources']['short']),
+                         {'gsm8k', 'math', 'aqua', 'solutions'})
         self.assertEqual(res['sources']['heldout'][2:], split['files'])
         got = res['licence']
-        self.assertEqual(got['traces'], 'apache-2.0')
+        self.assertEqual(got['traces'], ['apache-2.0', 'mit'])
         self.assertEqual(got['traces_licences'], mix['licences'])
-        self.assertEqual(set(got['numinamath_provenance']),
-                         {'gsm8k', 'math', 'orca_math', 'synthetic_math',
-                          'solutions'})
-        self.assertIn('MIT', got['numinamath_provenance']['gsm8k'])
-        for name in ('OpenThoughts3-1.2M', 'NuminaMath-CoT', 'FineWeb-Edu',
-                     'GPT-4o', 'GPT-4-Turbo', 'GSM8K', 'MATH'):
+        self.assertEqual(set(got['short_provenance']),
+                         {'gsm8k', 'math', 'aqua', 'solutions'})
+        self.assertIn('MIT', got['short_provenance']['gsm8k'])
+        self.assertIn('Qwen3-8B', got['short_provenance']['solutions'])
+        for name in ('OpenThoughts3-1.2M', 'Qwen3-8B', 'FineWeb-Edu',
+                     'GSM8K', 'MATH', 'AQuA-RAT', 'AoPS'):
             self.assertIn(name, res['attribution'])
+        for name in ('NuminaMath', 'GPT-4'):
+            self.assertNotIn(name, res['attribution'])
+            self.assertNotIn(name, json.dumps(got))
+        self.assertEqual(set(res['counts']['mix']['short']) >= {
+            'by_rank', 'by_source_rank', 'by_source'}, True)
         self.assertEqual(res['ids_sha1'], dict(
             train=builder.entries_sha1(builder.mix_entries(mix)),
             heldout=__import__('hashlib').sha1(' '.join(
@@ -3069,34 +3994,42 @@ class MixCorpusTest(unittest.TestCase):
         self.assertEqual(res['targets']['mix'], t)
         with self.assertRaises(ValueError):
             builder.traces_result(d2l, split, dict(mix, licences=dict(
-                lic, short='cc-by-nc-4.0')), 'table', {}, hv)
+                lic, short=dict(lic['short'], aqua='cc-by-nc-4.0'))),
+                'table', {}, hv)
 
     def test_manifest_keys(self):
-        """The build writes v5 while v4 (recipe 1) is registered and
-        compares the unchanged streams with v4; once v5 is registered it
-        writes v5 again, compared with v4 while v4 stays in DATA_HUB."""
+        """The build writes the next free key while the registered manifest
+        is recipe 1's (v4) or the NuminaMath-CoT mix's (v5): v6 now; once
+        v6 is registered it writes v6 again (never rewritten), compared with
+        v4 while v4 stays in DATA_HUB, else with the registered one."""
         self.assertEqual(builder.RECIPE1_MANIFEST, 'lm-cpt-qwen-manifest-v4')
+        self.assertEqual(builder.NUMINA_MANIFEST, 'lm-cpt-qwen-manifest-v5')
         hub = {'lm-cpt-qwen-manifest-v4': ('u', 's')}
         art = lambda key: mock.patch.dict(
             d2l.PRETRAIN_ARTIFACTS, {'cpt-qwen-manifest': (key,
                                                            'json-table')})
+        v = lambda n: f'lm-cpt-qwen-manifest-v{n}'
         with mock.patch.dict(d2l.DATA_HUB, hub, clear=True):
-            with art('lm-cpt-qwen-manifest-v4'):
-                self.assertEqual(builder.manifest_keys(d2l), (
-                    'lm-cpt-qwen-manifest-v5', 'lm-cpt-qwen-manifest-v4'))
-            d2l.DATA_HUB['lm-cpt-qwen-manifest-v5'] = ('u', 's')
-            with art('lm-cpt-qwen-manifest-v5'):
-                self.assertEqual(builder.manifest_keys(d2l), (
-                    'lm-cpt-qwen-manifest-v5', 'lm-cpt-qwen-manifest-v4'))
-                del d2l.DATA_HUB['lm-cpt-qwen-manifest-v4']
-                self.assertEqual(builder.manifest_keys(d2l), (
-                    'lm-cpt-qwen-manifest-v5', 'lm-cpt-qwen-manifest-v5'))
+            with art(v(4)):
+                self.assertEqual(builder.manifest_keys(d2l), (v(5), v(4)))
+            d2l.DATA_HUB[v(5)] = ('u', 's')
+            with art(v(5)):
+                self.assertEqual(builder.manifest_keys(d2l), (v(6), v(4)))
+            d2l.DATA_HUB[v(6)] = ('u', 's')
+            with art(v(6)):
+                self.assertEqual(builder.manifest_keys(d2l), (v(6), v(4)))
+                del d2l.DATA_HUB[v(4)]
+                self.assertEqual(builder.manifest_keys(d2l), (v(6), v(6)))
+        # the library as built: v5 registered, so the build writes v6
+        self.assertEqual(builder.manifest_keys(d2l)[0], v(6))
 
     def test_end_to_end(self):
         """mix_split and mix_pairs on tiny parquet files (row groups of
         three, non-candidates between candidates) through a stand-in
-        hf_hub_download: the scan, mix.json, its reuse, the re-read by
-        (file, row) with ids and sources checked."""
+        hf_hub_download and a tiny collect file named by D2L_CPT_SHORT:
+        the scan, mix.json, its reuse, the re-read by (file, row) with ids
+        and sources checked; the collect file unregistered and unnamed
+        stops the build."""
         import pyarrow as pa
         import pyarrow.parquet as pq
         rng = np.random.default_rng(2)
@@ -3116,23 +4049,32 @@ class MixCorpusTest(unittest.TestCase):
                 write(f, [ot3(conversation(words(rng, 20), words(rng, 60),
                                            closed=i % 3 != 1), i)
                           for i in range(9)])
-            write('n.parquet', [dict(
-                source=('gsm8k', 'cn_k12')[i % 4 == 1],
-                problem=words(rng, 15),
-                solution=words(rng, 20) + f' $\\boxed{{{i}}}$')
-                for i in range(16)])
+            short = []
+            for i in range(16):
+                problem = words(rng, 15)
+                short.append(dict(
+                    problem_id=builder.question_id(problem),
+                    source=('gsm8k', 'other')[i % 4 == 1], k=0,
+                    rank=int(i % 2), problem=problem, reference=str(i),
+                    answer=str(i), n_tokens=20,
+                    solution=words(rng, 20) + f' $\\boxed{{{i}}}$'))
+            collect = os.path.join(tmp, 'short.jsonl.gz')
+            gen.write_gz_lines(short, collect)
             fetch = lambda repo, name, repo_type, revision: os.path.join(
                 tmp, name)
+            licences = {k: v[3] for k, v in builder.SHORT_PINS.items()}
             patches = [
                 mock.patch('huggingface_hub.hf_hub_download', fetch),
+                mock.patch.dict(os.environ, {'D2L_CPT_SHORT': collect}),
                 mock.patch.dict(d2l.PRETRAIN_SOURCE_FILES, {
-                    'openthoughts3-all': ('a.parquet', 'b.parquet'),
-                    'numinamath-cot': ('n.parquet',)}),
+                    'openthoughts3-all': ('a.parquet', 'b.parquet')}),
                 mock.patch.dict(builder.TRACES, workers=1, train=500,
                                 gram=8, mix=self.mix()),
                 mock.patch.object(builder, 'trace_licence', lambda d2l,
                                   name='openthoughts3': d2l.PRETRAIN_SOURCES[
                                       name][3]),
+                mock.patch.object(builder, 'short_licences',
+                                  lambda d2l: licences),
                 mock.patch.object(builder, 'benchmark_texts', lambda d2l: {
                     'gsm8k': [self.GSM, self.SHORT_Q], 'math500': []}),
                 mock.patch.object(builder, 'special_strings',
@@ -3152,10 +4094,21 @@ class MixCorpusTest(unittest.TestCase):
                                  (18, 6, 12))
                 c = mix['short']['counts']
                 self.assertEqual((c['rows'], c['source']), (16, 4))
-                for comp, name in (('long', None), ('short', 'n.parquet')):
-                    for e in mix[comp]['entries']:  # (file, row) in place
-                        f = name or ('a.parquet', 'b.parquet')[e[4]]
-                        self.assertEqual(files[f][e[5]]['source'], e[3])
+                with open(collect, 'rb') as f:
+                    sha1 = __import__('hashlib').sha1(f.read()).hexdigest()
+                self.assertEqual(mix['short']['pin'],
+                                 ['lm-cpt-short-qwen3-8b-v1', sha1])
+                self.assertEqual(mix['short_artifact'], mix['short']['pin'])
+                self.assertEqual(mix['licences'], dict(
+                    long='apache-2.0', short=licences))
+                for e in mix['long']['entries']:  # (file, row) in place
+                    f = ('a.parquet', 'b.parquet')[e[4]]
+                    self.assertEqual(files[f][e[5]]['source'], e[3])
+                for e in mix['short']['entries']:
+                    self.assertEqual((e[4], short[e[5]]['source'],
+                                      short[e[5]]['rank']), (0, e[3], e[6]))
+                ranks = [e[6] for e in mix['short']['entries']]
+                self.assertEqual(ranks, sorted(ranks))
                 self.assertTrue(any(e[5] % 3 for e in mix['long'][
                     'entries']))  # rows past a group's first
                 again, none = builder.mix_split(d2l, None, root, split)
@@ -3173,13 +4126,31 @@ class MixCorpusTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'source'):
                     builder.mix_pairs(d2l, None, bad)
                 bad = json.loads(json.dumps(mix))
+                bad['short']['entries'][0][5] += 1
+                with self.assertRaisesRegex(ValueError, 'id'):
+                    builder.mix_pairs(d2l, None, bad)
+                bad = json.loads(json.dumps(mix))
                 bad['long']['entries'][0][5] += 1
                 with self.assertRaisesRegex(ValueError, 'id'):
                     builder.mix_pairs(d2l, None, bad)
+                # another collect file: mix.json is refused
+                gen.write_gz_lines(short[:-1], collect + '2')
+                with mock.patch.dict(os.environ,
+                                     {'D2L_CPT_SHORT': collect + '2'}), \
+                        self.assertRaises(SystemExit):
+                    builder.mix_split(d2l, None, root, split)
+            env = {k: v for k, v in os.environ.items()
+                   if k != 'D2L_CPT_SHORT'}
+            hub = {k: v for k, v in d2l.DATA_HUB.items()
+                   if k != 'lm-cpt-short-qwen3-8b-v1'}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.dict(d2l.DATA_HUB, hub, clear=True), \
+                    self.assertRaisesRegex(SystemExit, 'not registered'):
+                builder.short_file(d2l)
 
     def test_mix_json_reread(self):
-        """mix.json is reused only under the same targets, licences and
-        held-out set; both cards are re-read on the reuse path."""
+        """mix.json is reused only under the same targets, licences, collect
+        file and held-out set; every card is re-read on the reuse path."""
         held, comps, t, parts, sel = self.build()
         split = self.split_of(held)
         read = []
@@ -3187,9 +4158,17 @@ class MixCorpusTest(unittest.TestCase):
         def licence(d2l, name='openthoughts3'):
             read.append(name)
             return d2l.PRETRAIN_SOURCES[name][3]
-        with mock.patch.object(builder, 'trace_licence', licence):
+
+        def short(d2l):
+            read.append('short')
+            return {k: v[3] for k, v in builder.SHORT_PINS.items()}
+        with mock.patch.object(builder, 'trace_licence', licence), \
+                mock.patch.object(builder, 'short_licences', short), \
+                self.short_file():
             head = builder.mix_header(d2l, split)
             self.assertEqual(head['targets'], builder.mix_targets())
+            self.assertEqual(head['short_artifact'], [
+                'lm-cpt-short-qwen3-8b-v1', self.SHORT_SHA1])
             with tempfile.TemporaryDirectory() as root:
                 def write(**kw):
                     with open(os.path.join(root, 'mix.json'), 'w') as f:
@@ -3200,42 +4179,69 @@ class MixCorpusTest(unittest.TestCase):
                 self.assertIsNone(again)
                 self.assertEqual(mix['short'], json.loads(json.dumps(
                     parts['short'])))
-                self.assertEqual(read, ['openthoughts3', 'numinamath-cot'])
+                self.assertEqual(read, ['openthoughts3', 'short'])
                 for kw in (dict(targets=dict(head['targets'], long=1)),
-                           dict(licences=dict(head['licences'],
-                                              short='cc-by-nc-4.0')),
+                           dict(licences=dict(head['licences'], short=dict(
+                               head['licences']['short'],
+                               gsm8k='cc-by-nc-4.0'))),
+                           dict(short_artifact=['k', '0' * 40]),
                            dict(heldout_ids_sha1='0' * 40)):
                     write(**kw)
                     with self.assertRaises(SystemExit):
                         builder.mix_split(d2l, None, root, split)
-        _, repo, rev, lic = d2l.PRETRAIN_SOURCES['numinamath-cot']
-        card = lambda found: mock.patch(
-            'huggingface_hub.HfApi', lambda: mock.Mock(dataset_info=lambda
-                *a, **k: mock.Mock(sha=rev, card_data={'license': found})))
-        with card(lic):
-            self.assertEqual(builder.trace_licence(d2l, 'numinamath-cot'),
-                             'apache-2.0')
-        with card('cc-by-nc-4.0'), self.assertRaises(SystemExit):
-            builder.trace_licence(d2l, 'numinamath-cot')
+        # the cards: lists of one licence read as that licence; a model
+        # card for the teacher; a changed licence or pin stops the build
+        pins = builder.SHORT_PINS
+        self.assertEqual(pins['solutions'][:3], (
+            'model', 'Qwen/Qwen3-8B',
+            'b968826d9c46dd6066d109eabc6255188de91218'))
+        self.assertEqual({k: v[3] for k, v in pins.items()}, dict(
+            gsm8k='mit', math='mit', aqua='apache-2.0',
+            solutions='apache-2.0'))
+        rev = {v[1]: v[2] for v in pins.values()}
+
+        def card(change=None, sha=None):
+            def info(repo, revision):
+                lic = pins[next(k for k, v in pins.items()
+                                if v[1] == repo)][3]
+                if repo == change:
+                    lic = 'cc-by-nc-4.0'
+                return mock.Mock(sha=sha or rev[repo],
+                                 card_data={'license': [lic]})
+            return mock.patch('huggingface_hub.HfApi', lambda: mock.Mock(
+                dataset_info=info, model_info=info))
+        with card():
+            self.assertEqual(builder.short_licences(d2l),
+                             {k: v[3] for k, v in pins.items()})
+        for kw in (dict(change='deepmind/aqua_rat'),
+                   dict(change='Qwen/Qwen3-8B'), dict(sha='0' * 40)):
+            with card(**kw), self.assertRaises(SystemExit):
+                builder.short_licences(d2l)
 
     def test_dirs_and_streams(self):
-        self.assertTrue(d2l._CPT_DIRS['t2'].endswith('cpt-qwen-traces-v2'))
+        self.assertTrue(d2l._CPT_DIRS['t2'].endswith('cpt-qwen-traces-v3'))
         self.assertTrue(d2l._CPT_DIRS['heldout'].endswith(
             'cpt-qwen-traces-v1'))
         self.assertEqual(builder.split_root(d2l), os.path.join(
             ROOT, 'data', 'lm', 'cpt-qwen-traces-v1'))
         self.assertEqual(d2l._CPT_STREAMS[0][2:],
-                         ('OpenThoughts3-1.2M + NuminaMath-CoT', 'Apache-2.0'))
+                         ('OpenThoughts3-1.2M + Qwen3-8B CoT',
+                          'Apache-2.0, MIT'))
         shards = {k: mock.Mock(n_docs=1, n_tokens=2)
                   for k, *_ in d2l._CPT_STREAMS}
         src = lambda tier: d2l._shard_table(shards, tier).iloc[0]['source']
         self.assertEqual(src('t2'),
-                         'OpenThoughts3-1.2M + NuminaMath-CoT, ChatML')
+                         'OpenThoughts3-1.2M + Qwen3-8B CoT, ChatML')
+        self.assertNotIn('numinamath-cot', d2l.PRETRAIN_SOURCES)
+        lic = lambda tier: d2l._shard_table(shards, tier).iloc[0]['licence']
+        self.assertEqual((lic('t2'), lic('t1')),
+                         ('Apache-2.0, MIT', 'Apache-2.0'))
         self.assertEqual(src('t1'), 'OpenThoughts3-1.2M, plain text')
-        # recipe 2's manifest is registered (2026-11-30); recipe 1's stays
-        # registered for the builder's comparisons
+        # run 4's manifest (Qwen3-8B short solutions) is registered; recipe
+        # 1's stays registered for the builder's comparisons
         self.assertEqual(d2l.PRETRAIN_ARTIFACTS['cpt-qwen-manifest'][0],
-                         'lm-cpt-qwen-manifest-v5')
+                         'lm-cpt-qwen-manifest-v6')
+        self.assertIn('lm-cpt-qwen-manifest-v6', d2l.DATA_HUB)
         self.assertIn(builder.RECIPE1_MANIFEST, d2l.DATA_HUB)
 
     def test_conversations_from_recipe1(self):
@@ -3262,6 +4268,303 @@ class MixCorpusTest(unittest.TestCase):
                 d2l.trace_conversations()
             self.assertEqual(ran, ['cpt-qwen-heldout'])
         self.assertIn('cpt-qwen-heldout', builder.STAGES)
+
+
+class ShortScorerTest(unittest.TestCase):
+    """gen_cpt_short's verification rules: to_number, aqua_number, the
+    MATH equivalence port, math_hedged, the problem filters (parse_row)
+    and the builder's use of the generator's box parser."""
+
+    def test_to_number(self):
+        F = __import__('fractions').Fraction
+        for s, want in (('7', 7), ('-3', -3), ('.5', F(1, 2)),
+                        ('1,200 dollars', 1200), ('\\$5.00', 5),
+                        ('50\\%', 50), ('Rs. 1200', 1200),
+                        ('\\text{Rs. } 50', 50), ('x = 5', 5),
+                        ('2\\frac{1}{2}', F(5, 2)), ('\\dfrac{3}{4}', F(3, 4)),
+                        ('3/4', F(3, 4)), ('12 \\text{ cm}^2', 12),
+                        ('5 hours', 5), ('90^\\circ', 90)):
+            self.assertEqual(gen.to_number(s), want, s)
+        for s in ('3 or 4', '5 \\text{ and } 7', '5 hours 30 minutes',
+                  '4 \\text{ apples and } 5', '5e3', 'V324W', 'L20',
+                  '30 \\text{ chocolate and } 30 \\text{ vanilla}', 'x',
+                  None, ''):
+            self.assertIsNone(gen.to_number(s), s)  # findings 1, 2
+        self.assertTrue(gen.correct('gsm8k', '\\$1,200', '1200'))
+        self.assertFalse(gen.correct('gsm8k', '1200 or 1300', '1200'))
+
+    def test_aqua_number(self):
+        for o, want in (('A)$.80', '.80'), ('B)Rs. .5', '.5'),
+                        ('D)Rs.1,200', '1200'), ('E)250', '250'),
+                        ('A)12 km/hr', '12'), ('B)20%', '20'),
+                        ('A)A)250', '250'), ('B)\u20b9 300', '300'),
+                        ('C)3/4', '3/4'), ('D)Rs.1000/-', '1000'),
+                        ('E)US $ 20', '20'), ('A)1.5 hrs', '1.5')):
+            self.assertEqual(gen.aqua_number(o), want, o)
+        for o in ('C)less than -3', 'D)more than 12', 'E)divisible by 7',
+                  'B)a loss of $5', 'C)decrease by 16%', 'C)16% loss',
+                  'D)3 pm', 'E)4x', 'A)none of these', 'B)2 and 3'):
+            self.assertIsNone(gen.aqua_number(o), o)  # finding 4
+
+    def test_is_equiv(self):  # cases of the official MATH equivalence
+        for a, b in (('\\frac{1}{2}', '1/2'), ('\\dfrac{3}{4}', '\\frac34'),
+                     ('0.5', '.5'), ('x = 5', '5'), ('10\\%', '10'),
+                     ('5 \\text{ cm}', '5'), ('\\sqrt2', '\\sqrt{2}'),
+                     ('\\left( 1, 2 \\right)', '(1,2)'), ('5^{\\circ}', '5'),
+                     ('\\$5', '5')):
+            self.assertTrue(gen.is_equiv(a, b), (a, b))
+        self.assertFalse(gen.is_equiv('3', '4'))
+        self.assertTrue(gen.correct('math', '5 \\text{ cm}', '5'))
+        for a in ('5 \\text{ and } -5', 'm = 5 \\text{ and } m = -5',
+                  '5\\text{or}6', '5 \\text{ or } 6'):  # finding 2
+            self.assertTrue(gen.math_hedged(a), a)
+            self.assertFalse(gen.correct('math', a, '5'), a)
+
+    def test_parse_row(self):
+        row = lambda **kw: gen.parse_row(kw.pop('src'), 'f', 0, kw)
+        p, r, m, why = row(src='gsm8k', question='Q?', answer='x\n#### 1,200')
+        self.assertEqual((p, r, why), ('Q?', '1200', None))
+        math = dict(src='math', problem='P', level='Level 1', type='Algebra')
+        self.assertEqual(row(**math, solution='so 5')[3], 'no_box')
+        self.assertEqual(row(**math, solution='\\boxed{2} or \\boxed{-2}')[3],
+                         'multi_ref')  # finding 3
+        p, r, m, why = row(**math, solution='\\boxed{\\frac12}, i.e. '
+                           '\\boxed{\\dfrac{1}{2}}')  # one answer twice
+        self.assertEqual((r, why, m['level']), ('\\dfrac{1}{2}', None,
+                                                 'Level 1'))
+        aqua = dict(src='aqua', question='How many?', correct='B')
+        self.assertEqual(row(**aqua, options=['A)1', 'B)less than 2'])[3],
+                         'option')
+        self.assertEqual(row(**dict(aqua, question='Which of the following '
+                                    'is prime?'), options=['A)1', 'B)2'])[3],
+                         'refers_options')
+        p, r, m, why = row(**aqua, options=['A)1', 'B)$.25'])
+        self.assertEqual((r, why, m['correct']), ('.25', None, 'B'))
+
+    def test_recheck_problems(self):
+        up = {'math': {'f': [dict(problem='P', solution='\\boxed{2}, '
+                                  '\\boxed{3}', level='', type='')]},
+              'aqua': {'f': [dict(question='Q', options=['A)less than 3'],
+                                  correct='A'),
+                             dict(question='R', options=['A)$.5'],
+                                  correct='A')]},
+              'gsm8k': {'f': []}}
+        ps = [dict(source='math', problem_id='m', problem='P',
+                   reference='3', meta=dict(file='f', row=0)),
+              dict(source='aqua', problem_id='a', problem='Q',
+                   reference='3', meta=dict(file='f', row=0)),
+              dict(source='aqua', problem_id='b', problem='R',
+                   reference='5', meta=dict(file='f', row=1))]
+        kept, counts = gen.recheck_problems(ps, up.get)
+        self.assertEqual(list(kept), ['b'])
+        self.assertEqual(kept['b']['reference'], '.5')
+        self.assertEqual(counts, dict(gsm8k={}, math=dict(multi_ref=1),
+                                      aqua=dict(option=1,
+                                                reference_changed=1)))
+
+    def test_one_box_parser(self):  # finding 12
+        self.assertIs(builder.boxed_answers, gen.boxed_answers)
+        self.assertIs(builder.last_boxed, gen.last_boxed)
+
+
+class CollectShortTest(unittest.TestCase):
+    """tools/gen_cpt_short.py --stage collect on a tiny generation (three
+    problems, two shards, chunks of one problem): every reply re-scored
+    (a stored verdict overridden), only usable ones kept (correct,
+    finished, one distinct box) with their rank by k, deterministic bytes,
+    and an unfinished or inconsistent generation refused."""
+    PROBLEMS = [  # source, problem, reference, the upstream row
+        ('gsm8k', 'Tom has 3 apples and buys 4 more. How many now?', '7',
+         dict(question='Tom has 3 apples and buys 4 more. How many now?',
+              answer='3 + 4 = <<3+4=7>>7\n#### 7')),
+        ('math', 'What is $\\frac{1}{2}+\\frac{1}{4}$?', '\\frac{3}{4}',
+         dict(problem='What is $\\frac{1}{2}+\\frac{1}{4}$?',
+              solution='It is $\\boxed{\\frac{3}{4}}$.', level='Level 1',
+              type='Prealgebra')),
+        ('aqua', 'A shirt costs Rs. 40 after a 20% discount. Price?', '50',
+         dict(question='A shirt costs Rs. 40 after a 20% discount. Price?',
+              options=['A)Rs. 45', 'B)Rs. 50', 'C)Rs. 55', 'D)60', 'E)65'],
+              correct='B')),
+        # passed the problems stage before the multi_ref rule: collect
+        # drops it (its human solution boxes two answers)
+        ('math', 'Solve $x^2=4$.', '-2',
+         dict(problem='Solve $x^2=4$.', solution='$x=\\boxed{2}$ or '
+              '$x=\\boxed{-2}$.', level='Level 1', type='Algebra'))]
+    REPLIES = [  # by problem: [(text, finish_reason, stored correct)] by k
+        [('3 + 4 = 7, so \\boxed{7}.', 'stop', True),
+         ('so \\boxed{8}', 'stop', False),
+         ('\\boxed{8} or \\boxed{7}', 'stop', False),
+         ('then $\\boxed{7}$', 'stop', True)],
+        [('\\boxed{\\dfrac{3}{4}}', 'stop', False),  # re-scored
+         ('\\boxed{0.75', 'length', False)],
+        [('Rs. \\boxed{50}', 'length', True)],  # cut: not usable
+        [('so \\boxed{-2}', 'stop', True), ('\\boxed{2}', 'stop', False)]]
+
+    def upstream(self, source):
+        """gen._rows for the fake upstream: one file per source."""
+        return iter([('f', [r for s, _, _, r in self.PROBLEMS
+                            if s == source])])
+
+    def generation(self, root, drop=None):
+        """drop: (source, k) of a reply left out (its first problem)."""
+        problems, n = [], {}
+        for s, p, r, _ in self.PROBLEMS:
+            problems.append(dict(source=s, problem_id=gen.problem_id(p),
+                                 problem=p, reference=r,
+                                 meta=dict(file='f', row=n.get(s, 0))))
+            n[s] = n.get(s, 0) + 1
+        replies = {p['problem_id']: self.REPLIES[i]
+                   for i, p in enumerate(problems)}
+        path = os.path.join(root, 'problems.jsonl.gz')
+        gen.write_gz_lines(problems, path)
+        samples = {s: max(len(self.REPLIES[i]) for i, x in
+                          enumerate(self.PROBLEMS) if x[0] == s)
+                   for s in n}
+        meta = dict(teacher=gen.TEACHER, prompt_suffix=gen.PROMPT_SUFFIX,
+                    sampling=gen.SAMPLING, chat_template=gen.CHAT_TEMPLATE,
+                    seed='crc32', engine=gen.ENGINE, samples=samples,
+                    limit=0, shards=2, chunk=1, versions={}, problems=path,
+                    problems_sha1=gen.file_sha1(path))
+        with open(os.path.join(root, 'meta.json'), 'w') as f:
+            json.dump(meta, f)
+        mine = sorted(problems, key=lambda p: p['problem_id'])
+        first = {}
+        for p in problems:
+            first.setdefault(p['source'], p['problem_id'])
+        for s in range(2):
+            for c, p in enumerate(mine[s::2]):
+                pid = p['problem_id']
+                rows = [dict(problem_id=pid, source=p['source'],
+                             k=k, seed=0, prompt_tokens=10, n_tokens=5 + k,
+                             finish_reason=fin, answer=None, correct=ok,
+                             multi_box=False, text=text)
+                        for k, (text, fin, ok) in enumerate(replies[pid])
+                        if (p['source'], k) != drop or
+                        first[p['source']] != pid]
+                gen.write_gz_lines(rows, os.path.join(
+                    root, f'part-{s}-{c:04d}.jsonl.gz'))
+        return {p['source']: p['problem_id'] for p in problems[:3]}
+
+    def collect(self, root, out='short.jsonl.gz'):
+        args = types.SimpleNamespace(out=root, problems=None,
+                                     collect_out=os.path.join(root, out))
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(gen, '_rows', self.upstream), \
+                mock.patch.object(gen, 'apache_text', lambda: 'APACHE'):
+            gen.stage_collect(args)
+        with gzip.open(args.collect_out, 'rt') as f:
+            rows = [json.loads(line) for line in f]
+        with open(args.collect_out[:-len('.jsonl.gz')] + '.json') as f:
+            return rows, json.load(f), args.collect_out
+
+    def test_collect(self):
+        with tempfile.TemporaryDirectory() as root:
+            ids = self.generation(root)
+            rows, summary, path = self.collect(root)
+            got = [(r['source'], r['k'], r['rank']) for r in rows]
+            self.assertEqual(sorted(got), sorted([
+                ('gsm8k', 0, 0), ('gsm8k', 3, 1), ('math', 0, 0)]))
+            self.assertEqual([(r['problem_id'], r['k']) for r in rows],
+                             sorted((r['problem_id'], r['k']) for r in rows))
+            self.assertEqual(list(rows[0]), list(gen.FIELDS))
+            m = next(r for r in rows if r['source'] == 'math')
+            self.assertEqual((m['problem_id'], m['reference'], m['answer'],
+                              m['solution']),
+                             (ids['math'], '\\frac{3}{4}', '\\dfrac{3}{4}',
+                              '\\boxed{\\dfrac{3}{4}}'))
+            c = summary['counts']
+            self.assertEqual({s: (v['generated'], v['correct'], v['usable'],
+                                  v['problems_usable'], v['rescored'])
+                              for s, v in c.items()},
+                             dict(gsm8k=(4, 3, 2, 1, 1), math=(2, 1, 1, 1, 1),
+                                  aqua=(1, 1, 0, 0, 0)))
+            self.assertEqual(c['gsm8k']['multi_box'], 1)
+            self.assertEqual(c['gsm8k']['tokens_usable'], 5 + 8)
+            self.assertEqual({s: v['dropped_at_collect']
+                              for s, v in c.items()},
+                             dict(gsm8k={}, math=dict(multi_ref=1), aqua={}))
+            self.assertEqual(c['math']['problems'], 1)
+            self.assertEqual(summary['problems']['sha1'], gen.file_sha1(
+                os.path.join(root, 'problems.jsonl.gz')))
+            self.assertEqual(summary['scorer'], gen.SCORER)
+            n = summary['notices']
+            self.assertEqual({k: v['licence'] for k, v in n.items()}, dict(
+                gsm8k='MIT', math='MIT', aqua='Apache-2.0',
+                solutions='Apache-2.0'))
+            self.assertIn('Copyright (c) 2021 OpenAI', n['gsm8k']['text'])
+            self.assertIn('Copyright (c) 2021 Dan Hendrycks',
+                          n['math']['text'])
+            self.assertIn('Copyright 2017 Google Inc.', n['aqua']['text'])
+            self.assertEqual(n['solutions']['text'], 'APACHE')
+            self.assertIn('Qwen3-8B', summary['attribution'])
+            self.assertEqual(summary['licences'], dict(
+                gsm8k='MIT', math='MIT', aqua='Apache-2.0',
+                solutions='Apache-2.0'))
+            self.assertEqual(set(summary['provenance']),
+                             {'gsm8k', 'math', 'aqua', 'solutions'})
+            with open(path, 'rb') as f:
+                one = f.read()
+            self.assertEqual(summary['sha1'],
+                             __import__('hashlib').sha1(one).hexdigest())
+            _, _, again = self.collect(root, 'again.jsonl.gz')
+            with open(again, 'rb') as f:
+                self.assertEqual(f.read(), one)  # no name, no time
+            # the builder reads every kept row as a candidate
+            for r in rows:
+                msgs, why = builder.mix_candidate(
+                    d2l, 'short', r, builder.TRACES['mix'])
+                self.assertIsNone(why)
+
+    def test_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.generation(root, drop=('gsm8k', 2))  # a sample missing
+            with self.assertRaisesRegex(SystemExit, 'samples'):
+                self.collect(root)
+        with tempfile.TemporaryDirectory() as root:
+            self.generation(root)
+            os.remove(os.path.join(root, 'part-1-0000.jsonl.gz'))
+            with self.assertRaisesRegex(SystemExit, 'not finished'):
+                self.collect(root)
+        with tempfile.TemporaryDirectory() as root:
+            self.generation(root)
+            shutil.copy(os.path.join(root, 'part-0-0001.jsonl.gz'),
+                        os.path.join(root, 'part-0-0007.jsonl.gz'))
+            with self.assertRaisesRegex(SystemExit, 'does not ask'):
+                self.collect(root)
+        for over in (False, True):  # a problem with no reply at all
+            with tempfile.TemporaryDirectory() as root:
+                self.generation(root, drop=('aqua', 0))
+                with mock.patch.object(gen, 'prompt_too_long',
+                                       lambda ps: [over] * len(ps)):
+                    if over:
+                        _, summary, _ = self.collect(root)
+                        self.assertEqual(len(summary['skipped_prompt']), 1)
+                        self.assertEqual(summary['counts']['aqua'][
+                            'problems'], 0)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, 'budget'):
+                            self.collect(root)
+        with tempfile.TemporaryDirectory() as root:
+            self.generation(root)
+            with open(os.path.join(root, 'meta.json')) as f:
+                meta = json.load(f)
+            with open(os.path.join(root, 'meta.json'), 'w') as f:
+                json.dump(dict(meta, sampling=dict(meta['sampling'],
+                                                   temperature=1.0)), f)
+            with self.assertRaisesRegex(SystemExit, 'sampling'):
+                self.collect(root)
+        for k, v in (('engine', dict(gen.ENGINE, max_model_len=8192)),
+                     ('chat_template', dict(enable_thinking=True)),
+                     ('problems_sha1', '0' * 40)):
+            with tempfile.TemporaryDirectory() as root:
+                self.generation(root)
+                with open(os.path.join(root, 'meta.json')) as f:
+                    meta = json.load(f)
+                with open(os.path.join(root, 'meta.json'), 'w') as f:
+                    json.dump(dict(meta, **{k: v}), f)
+                with self.assertRaisesRegex(SystemExit,
+                                            k.replace('problems_', '')):
+                    self.collect(root)
 
 
 class FakeTokenizer:

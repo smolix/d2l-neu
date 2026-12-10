@@ -1,57 +1,27 @@
 # Collective Communication at Scale
 :label:`sec_lm_collectives`
 
-<!-- Author brief, copied verbatim from the Language Models part plan
-(docs/llm/language_models_part_plan.md, "5.7 Collective Communication at Scale · T4 (T3 core; T0 simulator; T2 pair)").
-Blueprint: docs/llm/blueprints/ch05_hardware.md section 5.5.
-The plan is a specification, not book text; this comment is replaced
-when the section is written.
+Whenever our four GPUs exchanged gradients, we called one function,
+`all_reduce`, and imagined one algorithm behind it, the ring of
+:numref:`subsec_mg-ring`. In :numref:`sec_lm_server_paths` we went a step
+further and summarized the whole operation by two numbers, a latency
+$\alpha$ and a bandwidth $\beta$, so that a message of $S$ bytes takes
+$\alpha + S/\beta$. The line fitted well. A good fit makes it easy to forget
+that somebody decided what was being fitted.
 
-**Idea:** A collective's time is an algorithm's step count times a protocol's latency plus the bytes over the slowest link it uses, and the library picks both per message size and topology.
-**Opening:** The reader fitted alpha and beta to all-reduces on the build box in `sec_multi_gpu_concise` and to each link class in 5.5, and read in `sec_performance-further-reading` that NCCL combines two binary trees for small messages. One concrete example: across two nodes a 1 MB all-reduce takes longer than the alpha-beta line of 5.6 predicts, and a 1 GB all-reduce runs faster than the single-rail ring allows (to be measured). The open question: what the library does between the ring and the tree, which protocol carries each message, and whether its choice is the right one.
-**Teaches:**
-- Algorithms: the ring (restated), the pipelined double binary tree (every rank is a leaf in one tree and interior in the other, so each sends 2S bytes in 2d latency steps), the hierarchical all-reduce across nodes (reduce-scatter in the node, all-reduce of each shard across the ranks on its rail, all-gather in the node), in-network reduction (NVLS inside an NVSwitch fabric, SHARP in InfiniBand switches) with its bandwidth term S / beta, and the cross-node all-to-all with the PXN detour over NVLink to the GPU on the destination's rail.
-- Protocols: Simple (bulk data, then a flag), LL (eight-byte lines of data and flag, lowest latency, half the bandwidth), LL128 (128-byte lines, needs NVLink's ordering), and why small messages take LL and large ones Simple; the latency floor per step is a protocol property, so alpha is fitted per (algorithm, protocol) pair.
-- Channels, SMs and buffers: a collective is a kernel that runs on SMs, one channel per parallel ring or tree with its own buffer, so channels trade SM time against bandwidth and compete with compute kernels on the same GPU; what `NCCL_DEBUG=INFO` prints about channels, trees and transports.
-- Topology detection and the tuner: NCCL reads the PCIe, NVLink and NIC graph, searches ring and tree orders, estimates the time of each (algorithm, protocol) pair per size from a table of latencies and bandwidths and takes the minimum; `NCCL_ALGO` and `NCCL_PROTO` force a pair, which is how the notebook tests the tuner.
-**Derivation:** Ring against pipelined double binary tree and their crossover (blueprint ch05 5.5 D1). With G ranks, per-rank bandwidth beta and per-step latency alpha, T_ring = 2(G-1) alpha + 2((G-1)/G) S / beta and T_tree = 2 d alpha + 2 S / beta with d the hops from a leaf to the root, so the tree wins iff S < S* = G alpha beta (G - 1 - d). Smallest numeric case: G = 16 ranks over two nodes, alpha = 10 microseconds, beta = 25 GB/s per rank and d = 4 give S* = 16 x 1e-5 x 2.5e10 x 11 = 44 MB; the hierarchical variant replaces the single-rail ring's (G-1) steps at NIC bandwidth by (g-1) steps at NVLink bandwidth plus (n-1) steps at NIC bandwidth on a shard of S / g, and its speedup over a flat single-rail ring tends to g when NVLink is much faster than the NIC (D2 of the same blueprint section).
-**Notebook:**
-1. Question: does NCCL's choice of algorithm and protocol per message size follow the alpha-beta crossovers derived above, on one node and across two, and does the hand-written hierarchical all-reduce match the library's default?
-2. T0: `d2l.sim_collective` simulates ring and tree event by event on a graph of full-duplex links and reproduces the closed forms within 1% far from the crossover and 5% near it, for G in {4, 8, 16, 32}.
-3. T3 and T4 (committed sweeps from the one allocation shared with 5.6): nccl-tests all-reduce from 8 bytes to 4 GiB with `NCCL_ALGO` in {Ring, Tree, NVLS where available} crossed with `NCCL_PROTO` in {LL, LL128, Simple} and the default, on 8 and on 16 ranks; all-gather, reduce-scatter and all-to-all at the default; the `NCCL_DEBUG=INFO` header of one run.
-4. Fit alpha and beta per (algorithm, protocol) with `d2l.fit_alpha_beta`; overlay the forced pairs and the default; locate the measured crossovers.
-5. The hierarchical all-reduce written in PyTorch from reduce-scatter, all-reduce and all-gather (`d2l.hier_allreduce`) against the default across two nodes, with all NICs and with one NIC (`NCCL_IB_HCA` restricted), which isolates the rail effect.
-6. T2 pair: the LL against Simple crossover at g = 2 over the NVLink bridge (ring and tree coincide at two ranks, so only the protocol crossover is visible; the text says so).
-7. Reduced T1 configuration: the simulator, the committed logs, and the gloo loopback group, which shows only the latency floor and is labelled as not a datacenter network.
-8. Claims that survive noise: the default's time is never above the best forced pair by more than noise at any size (the tuner is right to within noise); LL wins at small sizes and Simple at large ones, with the measured crossover within a factor of two of the fitted prediction; the hand-written hierarchical all-reduce matches the default on all rails and beats the flat single-rail ring by a factor that approaches g at large sizes (direction, number printed).
-**Figures:** `fig_lm_hw_ring_tree` (ring against double binary tree: data halves, each rank a leaf in one tree and interior in the other); `fig_lm_hw_protocols` (LL line of data and flag against Simple's bulk-then-flag; bytes on the wire); `fig_lm_hw_algo_crossover` (plot: time against size for the forced pairs and the default, crossovers marked).
-**Restate / forward:** `subsec_mg-ring` and `eq_ring_traffic` (the ring moves 2(k-1)/k of the message); `sec_performance-further-reading` "Collective Algorithms beyond the Ring" and "Bus Bandwidth" (double trees in about log k steps; the busbw convention), in one sentence each; `tab_collectives`; 5.5's alpha-beta per link. Forward: 6.7 (which collective each axis pays).
-**Exercises:** 7 to 9. Derive that each rank sends 2S bytes over the two trees (derive); derive S* for 2, 4 and 16 nodes with the fitted alpha and beta (derive); derive the in-network bound and the busbw it implies (derive); measure busbw against `NCCL_MIN_NCHANNELS` (measure); measure a matmul running concurrently with an all-reduce and the slowdown of each (measure); check the `NCCL_DEBUG=INFO` header for channels and transports and compare with the fitted bandwidth (check); open: write a two-dimensional all-reduce in `torch.distributed` that beats the default on a one-NIC node.
-**Writer notes:** Demystifying NCCL (arXiv 2507.04786) is the primary reference for protocols, channels and the tuner, and the NCCL environment page is the source for every variable the notebook sets; the NCCL 2.4 post is the source for the double binary tree and the 2.12 post for PXN. Pitfalls (blueprint 5.5): `NCCL_TESTS_SPLIT` prints per-group bandwidth; a single-NIC restriction is also a common accidental misconfiguration (wrong `NCCL_IB_HCA`, a NIC down), so read the header before trusting a slow result; bus bandwidth across nodes can exceed the NIC rate for all-to-all (intra-node share) and for in-network reduction, so it is not a link measurement; alpha from NCCL differs from `ib_write_lat`. Hardware fallbacks: no NVLS or SHARP (omit the in-network series; state the bound and check it in the simulator only); the T2 pair's TCP-loopback trick may fail across NCCL versions (drop it and let the gloo run carry the T1 role); a shared RoCE fabric (repeat three times at different hours, widen the claim threshold). Not re-taught: the ring derivation, the alpha-beta definition and fit (5.5), the busbw convention beyond one sentence, DDP bucketing (`sec_multi_gpu_concise`). Channels consume SMs, which is why 6.2's overlap is not free; say so in one sentence and let 6.8 show it in a trace. Exports: `d2l.ring_allreduce_time`, `d2l.tree_allreduce_time`, `d2l.hier_allreduce_time`, `d2l.a2a_inter_node_time`, `d2l.sharp_allreduce_time`, `d2l.sim_collective`, `d2l.hier_allreduce`; artifact `lm-hw-cluster-nccl` gains the per-(algorithm, protocol) sweeps, and its `alpha_beta.json` records carry `algo` and `proto` fields (schema change against `01_interfaces.md`; 6.x consumers read the default-pair rows unless they ask for a pair). Detail: blueprint ch05 5.5 (N2, N3, D1 to D3, risks). NVLS is forced on the T3 node if it is NVSwitch (one series); the hand-written hierarchical version uses two process groups, as the device mesh is 6.1's.
-**Sources:**
-- Papers: [Demystifying NCCL: An In-depth Analysis of GPU Communication Protocols and Algorithms](https://arxiv.org/abs/2507.04786) (protocols, algorithms, channels, tuner); Patarasuk and Yuan, [Bandwidth optimal all-reduce algorithms for clusters of workstations](https://doi.org/10.1016/j.jpdc.2008.09.002) (the ring's optimality); Thakur, Rabenseifner and Gropp, "Optimization of Collective Communication Operations in MPICH" (IJHPCA 2005; cited by title, the book's existing bibliography key) (recursive halving and doubling); [TACCL: Guiding Collective Algorithm Synthesis using Communication Sketches](https://arxiv.org/abs/2111.04867) (synthesized topology-specific algorithms, one sentence); [Rail-only](https://arxiv.org/abs/2307.12169) (what rails mean for the hierarchical all-reduce).
-- Code and documentation: [NCCL environment variables](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html) (`NCCL_ALGO`, `NCCL_PROTO`, `NCCL_MIN_NCHANNELS`, `NCCL_IB_HCA`); [NCCL collective operations](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html); NVIDIA, [Massively scale deep learning training with NCCL 2.4](https://developer.nvidia.com/blog/massively-scale-deep-learning-training-nccl-2-4/) (double binary trees) and [Doubling all2all performance with NCCL 2.12](https://developer.nvidia.com/blog/doubling-all2all-performance-with-nvidia-collective-communication-library-2-12/) (PXN); [nccl-tests](https://github.com/NVIDIA/nccl-tests); [SHARP documentation](https://docs.nvidia.com/networking/display/sharpv300).
-- Courses, tutorials and blogs: [Scaling Book: How to Think About GPUs](https://jax-ml.github.io/scaling-book/gpus/) (collectives on GPU networks); Stas Bekman, [Machine Learning Engineering Open Book](https://github.com/stas00/ml-engineering) (NCCL tuning and benchmark scripts); [CMU 11-968 LLM Systems syllabus](https://www.cmu.edu/online/welcome/pdfs/11968-llm-systems-syllabus-f25.pdf) (communication before parallelism).
--->
+That somebody is the library. NCCL, which carries out the all-reduces of
+PyTorch on GPUs, knows several algorithms for the operation and several ways
+of handing a block of bytes from one GPU to the next. It chooses among them
+anew for every call, by the size of the message and the wiring of the
+machine. A postal service treats a postcard and a shipping container
+differently for the same reason: what is dispatched quickest is seldom what
+moves the most per hour. We never saw the choice, because it was always made
+for us. Which alternatives does the library have, and does it choose well?
 
-<!-- Placeholder (prose): opening, from the reader. The reader fitted an
-alpha and a beta to all-reduces in sec_multi_gpu_concise and to every link
-class of this box in sec_lm_server_paths (one line t = alpha + S / beta per
-collective), and that line fits NCCL's default well. Two symptoms on the
-box (the cell below prints both from the committed box-coll run, which the
-tuner section computes further down): at one mid-size message, forcing
-another (algorithm, protocol) pair beats NCCL's own choice (quote the size,
-both pairs and both times as printed; if the line says NCCL is within
-noise everywhere, say so and drop this symptom); and NCCL's own model of
-its large-message pair assumes a bus bandwidth about ten times what the
-box measures (quote both numbers: the tuner's model is a table of
-latencies and bandwidths, not a measurement). The
-question: what the library does between the ring and the tree, which
-protocol carries each message, and whether its choice is right. Idea (plan):
-a collective's time is an algorithm's step count times a protocol's latency
-plus the bytes over the slowest link it uses, and the library picks both per
-message size and topology. Hand-off: no new alpha-beta theory (22.5), no
-ring derivation (subsec_mg-ring, eq_ring_traffic), busbw in one sentence. -->
+Two observations suggest that the question is worth asking. They come from
+*the box*, as this chapter calls the machine this book is built on, four RTX
+4090 cards in one PCIe server (:numref:`fig_pcie_topology`). The next cell
+prints them from a recorded run that we take apart later in this section.
 
 ```{.python .input #collectives-imports}
 %%tab pytorch
@@ -79,35 +49,111 @@ ab = d2l.box_alpha_beta()  # sec_lm_server_paths' all-reduce on all cards
 d2l.coll_symptoms(d2l.hw_box_log('box-coll'), ab)
 ```
 
+The first line concerns a message of 128 KiB. NCCL chose a combination that
+it calls Ring/LL and needed 99 µs. Another combination, Ring/Simple, which
+we forced upon it, needed 82. The second line compares two bus bandwidths
+for Ring/Simple, in the convention of
+:numref:`subsec_lm_hw_box_collectives` under which an all-reduce reads as
+the rate of one link: the 24 GB/s that NCCL assumes when it decides, and the
+2.4 GB/s that we measured. So the library chooses, its choice is not always
+the fastest, and it decides from a description of our machine that is wrong
+by a factor of ten.
+
+The idea of this section fits into one sentence. The time of a collective is
+a number of steps times the latency of one step, plus the bytes that its
+busiest link has to carry divided by the rate of that link. An *algorithm*
+fixes the steps and the bytes. A *protocol*, the convention by which one GPU
+learns that the bytes of another have arrived, fixes the latency of a step
+and takes a share of the rate. The library keeps a table of both and picks
+the pair with the smallest predicted time. We count steps and bytes for four
+algorithms, look at the protocols and at what a collective occupies on a
+GPU, and then test NCCL's choice on the box. :numref:`sec_lm_networks`
+computed its ratios of communication to computation for a ring that runs at
+the rate of its links. Here we find out what a library runs instead.
+
 ## Algorithms
 :label:`subsec_lm_hw_coll_algos`
 
-<!-- Placeholder (prose): the algorithms as step counts and bytes per
-rank. The ring, restated in two sentences (2 (G - 1) steps of S / G each;
-eq_ring_traffic). The pipelined double binary tree (NCCL 2.4 post): two
-binary trees over the ranks, each carrying half the message in small
-chunks, reduced up and broadcast down; every rank is a leaf in one tree
-and interior in the other, so each rank sends 2 S bytes in all and pays 2 d
-latency steps (d hops from a leaf to the root), the depth growing as log G
-instead of G. Across nodes the tree runs inside a node as a chain of the g
-GPUs, so d = (g - 1) hops at the node's latency plus log2 n hops across
-nodes. The hierarchical all-reduce: reduce-scatter in the node,
-all-reduce of each GPU's shard of S / g across the nodes on its own NIC (a
-rail, Rail-only paper), all-gather in the node; the slow network carries
-S / g per GPU instead of S. In-network reduction (SHARP in InfiniBand
-switches, NVLS inside an NVSwitch fabric): each GPU sends S once and
-receives the sum once, bandwidth term S / beta, a factor 2 (G - 1) / G
-below the ring's, so its busbw can approach twice the link rate. The
-cross-node all-to-all: a share g / G of each GPU's bytes stays in the node,
-the rest crosses its NIC; PXN (NCCL 2.12 post) first moves a byte over the
-node's links to the GPU on the destination's rail (its time function,
-d2l.a2a_inter_node_time, is in the library: this section computes nothing
-with it). One sentence that these are the time functions chapter 23
-composes. -->
+To compare algorithms we need a few letters. A *rank* is one participant of
+a collective, for us one GPU together with the process that drives it. We
+write $G$ for the number of ranks. It is the $k$ of
+:numref:`sec_lm_server_paths`, renamed because a cluster needs two more
+counts: $n$ *nodes*, as its servers are called, with $g$ GPUs each, so that
+$G = ng$. As before, every rank contributes a message of $S$ bytes, a step
+from one rank to the next has a latency $\alpha$, and a link carries $\beta$
+bytes per second in each direction.
 
-<!-- Figure: fig_lm_hw_ring_tree (generator ring-tree): a ring of 8 ranks
-against NCCL's double binary tree on 8 ranks (data halves; each rank a leaf
-in one tree and interior in the other, colours per tree). -->
+The method is the same for every algorithm. We count the steps that have to
+follow one another, because each of them costs one $\alpha$. And we count
+the bytes that the busiest rank sends, because they all pass through one
+link of rate $\beta$. The rest of this subsection is this count, done four
+times.
+
+The ring we counted in :numref:`subsec_mg-ring`. It runs a reduce-scatter
+and an all-gather of $G - 1$ steps each, and in every step each rank passes
+$S/G$ bytes to its neighbor. Hence
+
+$$
+T_\textrm{ring} = 2(G-1)\Bigl(\alpha + \frac{S}{G\beta}\Bigr)
+= 2(G-1)\,\alpha + \frac{2(G-1)}{G}\,\frac{S}{\beta}.
+$$
+:eqlabel:`eq_lm_hw_ring_time`
+
+The second term is as small as it can be when the GPUs do the adding
+themselves :cite:`Patarasuk.Yuan.2009`: no rank sends more than $2S$ bytes,
+however many ranks there are. The first term is the trouble. On four GPUs
+the ring has six steps. On 1,024 GPUs it has 2,046, and at 10 µs per step
+the first 20 ms pass whatever the size of the message.
+
+A tree has fewer steps. Arrange the ranks as a binary tree. The leaves send
+their data to their parents, every parent adds what it receives to its own
+data and sends the result upward, and the root ends up with the sum, which
+then travels down the same edges. If a leaf is $d$ hops from the root, the
+round trip takes $2d$ steps, and $d$ is about $\log_2 G$: 20 steps for 1,024
+ranks, where the ring had 2,046. The bytes are another matter. If every rank
+waits for a whole message before it sends anything, each hop carries all $S$
+bytes, one hop after the other, and the transfer takes $2d\,S/\beta$. This
+was the tree of :numref:`subsec_lm_hw_box_collectives`. Two refinements
+repair it :cite:`Sanders.Speck.Traff.2009`, and NCCL has used both since its
+version 2.4.
+
+The first is *pipelining*. The message is cut into small chunks, and a rank
+forwards a chunk as soon as it has added it. All levels of the tree are then
+at work at the same time, and the transfer is as long as the busiest rank
+needs, whatever the depth. Which rank is the busiest? A rank with two
+children. On the way up it receives $S$ bytes from each child and sends $S$
+to its parent. On the way down it receives $S$ and sends $S$ to each child.
+That makes $3S$ bytes in each direction of its link. A leaf sends $S$ and
+receives $S$. About half of the ranks of a binary tree are leaves, and their
+links stand idle two thirds of the time.
+
+The second refinement puts the idle links to work. Build a second tree in
+which the roles are exchanged, so that every leaf of the first tree is an
+inner rank of the second, and send one half of the message through each. A
+rank then moves $\tfrac{3}{2}S$ bytes as an inner rank of one tree and
+$\tfrac{1}{2}S$ as a leaf of the other, $2S$ in each direction, and
+
+$$
+T_\textrm{tree} = 2d\,\alpha + \frac{2S}{\beta}.
+$$
+:eqlabel:`eq_lm_hw_tree_time`
+
+This is the *double binary tree*. Compare the two formulas. Per byte the
+tree is slightly worse than the ring, by the factor $G/(G-1)$. In latency it
+is better by the factor $(G-1)/d$, and that factor is large.
+
+One detail of NCCL's trees matters for $d$. Inside a node NCCL does not
+branch. The $g$ GPUs of a node form a chain, and only the ends of the chains
+are joined into a binary tree across the nodes. A leaf is then
+$d = (g - 1) + \lceil \log_2 n \rceil$ hops from the root.
+`tree_allreduce_time` computes $d$ in this way, with one latency for the
+hops inside a node and another for the hops between nodes. Its argument
+`pipelined=False` gives the plain tree in which every hop carries the whole
+message.
+
+<!-- Figure slot: fig_lm_hw_ring_tree: a ring of 8 ranks next to NCCL's two
+binary trees on 8 ranks; each tree carries one half of the message, and
+every rank is a leaf in one tree and an inner rank in the other. -->
 
 ```{.python .input #collectives-closed-forms-def}
 %%tab pytorch
@@ -133,18 +179,41 @@ def tree_allreduce_time(S, n, g, a_in, a_out, beta, pipelined=True):  #@save
 ### Ring against Tree
 :label:`subsec_lm_hw_ring_tree`
 
-<!-- Placeholder (prose): derivation D1 (blueprint ch05 5.5): with G ranks,
-per-rank bandwidth beta and per-step latency alpha, T_ring = 2 (G - 1) alpha
-+ 2 ((G - 1) / G) S / beta and T_tree = 2 d alpha + 2 S / beta; their
-difference 2 alpha (G - 1 - d) - 2 S / (G beta) changes sign at S* = G alpha
-beta (G - 1 - d): below it the tree's log-depth latency wins, above it the
-ring's slightly smaller bandwidth term. The smallest numeric case (plan):
-G = 16 ranks, alpha = 10 us, beta = 25 GB/s (a 200 Gb/s NIC). With one rank
-per node the tree is binary, d = log2 16 = 4, and S* = 44 MB (first line).
-On two nodes of eight (the plan's "two nodes") NCCL's tree runs as a chain
-of the eight GPUs inside each node plus one hop across, d = 7 + 1 = 8, and
-S* drops to 28 MB (second line; the same alpha inside and across the
-nodes, an idealization). -->
+Which of the two is faster depends on the size of the message, and we can
+say where they change places. Subtract :eqref:`eq_lm_hw_tree_time` from
+:eqref:`eq_lm_hw_ring_time`:
+
+$$
+T_\textrm{ring} - T_\textrm{tree}
+= 2\alpha\,(G - 1 - d) - \frac{2S}{G\beta}.
+$$
+
+The tree saves $2(G - 1 - d)$ steps, and the ring saves one part in $G$ of
+the bytes. The difference vanishes at
+
+$$
+S^* = G\,\alpha\beta\,(G - 1 - d),
+$$
+:eqlabel:`eq_lm_hw_ring_tree`
+
+and the tree is the faster algorithm for every message smaller than $S^*$.
+It is instructive to read the three factors one by one. The product
+$\alpha\beta$ is the half-bandwidth size of
+:numref:`subsec_lm_hw_measure_links`, the size of a message that spends as
+long on a link as the latency of a step. The factor $G - 1 - d$ counts the
+steps saved. The factor $G$ is there because the ring's advantage is so
+small, a single part in $G$ of the bytes. Together they grow about as $G^2$:
+a cluster of twice the size has its crossover at four times the message.
+
+Let us put in numbers for 16 ranks behind NICs of 200 Gb/s, that is,
+$\beta = 25$ GB/s, with $\alpha = 10$ µs, so that $\alpha\beta$ is 250 kB.
+If every rank sits in a node of its own, the tree is binary with $d = 4$,
+and $S^* = 16 \times 250\ \textrm{kB} \times 11 = 44$ MB. On two nodes of
+eight GPUs NCCL's tree has $d = 7 + 1 = 8$, and $S^*$ falls to
+$16 \times 250\ \textrm{kB} \times 7 = 28$ MB. In both cases we give the
+hops inside a node the same latency as the hops between nodes, which is an
+idealization. The cell computes both sizes and asserts that the two time
+functions agree there.
 
 ```{.python .input #collectives-closed-forms}
 %%tab pytorch
@@ -159,21 +228,88 @@ for n_nodes, g in ((16, 1), (2, 8)):  # one rank per node; two nodes of 8
           f'tree = {t * 1e3:.2f} ms there)')
 ```
 
-<!-- Placeholder (prose): D2, the hierarchical all-reduce and in-network
-reduction as time functions. The hierarchical one replaces the flat ring's
-(G - 1) steps at NIC bandwidth by (g - 1) steps at NVLink bandwidth plus
-(n - 1) steps at NIC bandwidth on a shard of S / g. At 1 GB on 2 nodes of
-8, against a flat ring that leaves each node through one NIC (every step
-as slow as the NIC), with NVLink 3's per-direction rate inside the node
-(links table, quoted): quote both hierarchical times. Most of the gain is
-the rails: with one NIC per GPU the eight shards leave the node in
-parallel (first speedup); squeezed through one NIC they do not (second).
-Without latency and with NVLink much faster than the NIC the speedup is
-(G - 1) / (n - 1): 15 on two nodes, falling toward g as the node count
-grows (third line; derive it in one line). In-network reduction: each GPU
-sends S once and receives the sum once, so the bandwidth term is S / beta,
-a factor 2 (G - 1) / G below the ring's, and the bus bandwidth (the
-nccl-tests convention) exceeds the link rate (fourth line). -->
+On 16 ranks the two algorithms change places at a few tens of megabytes,
+where either of them takes two to four milliseconds. Below that size the
+tree is faster, above it the ring. Since $S^*$ grows with the square of the
+number of ranks, the territory of the ring shrinks quickly as a cluster
+grows (exercise :exref:`ex_lm_hw_coll-crossover`). The ring is an algorithm
+for few ranks and large messages.
+
+### Hierarchical and In-Network Reduction
+:label:`subsec_lm_hw_coll_hier`
+
+Both formulas contain a single $\beta$. A cluster has two
+(:numref:`sec_lm_networks`): the links inside a node, NVLink where there is
+one, and the NICs between the nodes, which are an order of magnitude slower.
+What does a ring do with two kinds of link? A ring is a convoy. In every
+step all ranks pass a segment to their neighbors at once, and the step is
+over when the slowest of them has finished. In a ring through two nodes of
+eight GPUs, fourteen of the sixteen edges stay inside a node and two cross
+from one node to the other. The two set the pace for all sixteen, and the
+fast links wait.
+
+The *hierarchical all-reduce* avoids this by doing in three stages what the
+ring does in one. First, the GPUs of each node run a reduce-scatter among
+themselves, over the fast links. Afterwards GPU $i$ of a node holds the
+node's sum for slice $i$ of the message, which is $S/g$ bytes. Second, the
+GPUs with the number $i$ in all nodes all-reduce their slices with one
+another. On a server built for training every GPU has a NIC of its own, and
+NIC $i$ of every node is attached to the same switches, which together are
+called rail $i$ (:numref:`subsec_lm_hw_scaleout`). The $g$ all-reduces of
+the second stage therefore run side by side, each on its own rail. Third, an
+all-gather inside each node distributes the finished slices. If the middle
+stage is a ring over the $n$ nodes, the three stages take
+
+$$
+T_\textrm{hier} =
+2(g-1)\Bigl(\alpha_\textrm{in} + \frac{S}{g\,\beta_\textrm{in}}\Bigr)
++ 2(n-1)\Bigl(\alpha_\textrm{out} + \frac{S}{g\,n\,\beta_\textrm{out}}\Bigr),
+$$
+:eqlabel:`eq_lm_hw_hier_time`
+
+with one latency and one rate for the links inside a node and another pair
+for the NICs. The slow network now carries a message of $S/g$ per NIC, where
+the ring pushed segments of the whole message through a single one. Each
+node adds up before it sends.
+
+How much is gained? Take the case that flatters the idea most: no latency,
+and links inside the node so fast that the first term vanishes. A ring that
+leaves every node through one NIC takes $2(G-1)S/(G\beta_\textrm{out})$, and
+the ratio of the two times is
+
+$$
+\frac{T_\textrm{ring}}{T_\textrm{hier}}
+= \frac{2(G-1)/G}{2(n-1)/(g\,n)} = \frac{G-1}{n-1}.
+$$
+
+For two nodes of eight this is 15, and as the number of nodes grows it falls
+toward $g$. Two effects are multiplied in it. The $g$ NICs of a node work in
+parallel, which accounts for a factor of $g$. And fewer bytes cross, because
+a node sends its sum once, where the ring passes partial sums back and
+forth. On two nodes the eight NICs together carry $S$ bytes in each
+direction, against $\tfrac{15}{8}S$ through the one NIC of the ring. If a
+node has a single NIC, its $g$ slices have to queue for it, and the first
+effect is lost. `hier_allreduce_time` has an argument `rails` for this
+case.
+
+The last algorithm changes the rules. The bandwidth term of the ring is
+optimal as long as only GPUs can add. A switch that adds does better. Every
+GPU sends its $S$ bytes to the switch once, the switches add the streams as
+they pass through and return the sum, and the whole operation takes
+
+$$
+T_\textrm{net} = \alpha + \frac{S}{\beta}.
+$$
+
+InfiniBand switches offer this under the name SHARP
+:cite:`Graham.Bureddy.Lui.ea.2016`, and recent generations of NVSwitch offer
+it inside a server or a rack, where NCCL calls the algorithm NVLS. The bytes
+on the link of a GPU fall from $2(G-1)S/G$ to $S$, almost by half. This has
+an amusing consequence for benchmarks. Bus bandwidth multiplies $S/t$ by
+$2(G-1)/G$, so that a ring reads as the rate of its links
+(:numref:`subsec_lm_hw_box_collectives`). Applied to a reduction in the
+network, the same factor reports nearly twice the rate of the links. Nothing
+is wrong with such a number except the belief that it measures a link.
 
 ```{.python .input #collectives-hier-forms-def}
 %%tab pytorch
@@ -192,6 +328,12 @@ def sharp_allreduce_time(S, alpha, beta):  #@save
     once to the switches and receives the reduced S once."""
     return alpha + S / beta
 ```
+
+The next cell evaluates the three formulas for one all-reduce of 1 GB on two
+nodes of eight GPUs. The NIC and the latency are those of the previous
+example. Inside a node we assume the 300 GB/s per direction of NVLink 3,
+quoted from the links table of :numref:`sec_lm_server_paths`. All of the
+numbers below are computed, and none of them is measured.
 
 ```{.python .input #collectives-hier-forms}
 %%tab pytorch
@@ -216,12 +358,49 @@ print(f'in-network: {t_net * 1e3:.0f} ms (flat ring {flat * 1e3:.0f} ms), '
       f'busbw {busbw / 1e9:.0f} GB/s on {beta / 1e9:.0f} GB/s links')
 ```
 
-<!-- Placeholder (prose): NCCL's two trees. In the first tree the odd ranks
-are leaves and each even rank r has the children r - b / 2 and r + b / 2
-(b its lowest set bit); the second tree mirrors the ranks (G - 1 - r) for
-even G and shifts them by one for odd G, so a leaf of one tree is interior
-in the other. One sentence: double_binary_tree builds both as parent
-maps, as NCCL's trees.cc does. -->
+The ring through one NIC per node needs 75 ms. The hierarchical all-reduce
+needs 11 ms when every GPU has its own NIC, which is 6.8 times less, and 46
+ms when the node has a single one, 1.6 times less. The 6.8 falls short of
+the ideal 15 because the stages inside the nodes are not instantaneous:
+they take about half of the 11 ms. The third line is the ideal ratio
+$(G-1)/(n-1)$ for 2, 8 and 64 nodes, on its way from 15 to $g = 8$. The last
+line is the reduction in the network: 40 ms, and a bus bandwidth of 47 GB/s
+on links of 25.
+
+One collective remains, the all-to-all of expert parallelism
+(:numref:`subsec_lm_hw_bisection`), and between nodes it meets the rails in
+an awkward way. Of the bytes of a GPU the share $g/G$ goes to GPUs of its
+own node, and the rest leaves through its NIC. But GPU $i$ of one node and
+GPU $j$ of another are attached to different rails, so a message between
+them has to change rails somewhere. It can do so in the upper level of the
+network, where the rails meet. Since version 2.12 NCCL prefers the route
+that :numref:`subsec_lm_hw_scaleout` described for rail-only networks, and
+calls it PXN: the sender first hands the bytes over NVLink to GPU $j$ of its
+own node, whose NIC is on the right rail, and the message then stays on one
+rail. The detour through a neighbor is the shorter way.
+`d2l.a2a_inter_node_time` is the corresponding count. We compute nothing
+with it here. Together with the four functions above it is what
+:numref:`sec_lm_composing_parallelism` uses to compute the communication
+time of each parallel axis.
+
+### Simulation of the Closed Forms
+:label:`subsec_lm_hw_coll_sim`
+
+The formulas rest on counting, and counting assumes things: that latency and
+transfer simply add, that the busiest rank is never kept waiting, that the
+chunks of two trees do not get in each other's way. Before we let the
+formulas decide anything, we check them against a simulation that assumes
+none of this and moves every message individually. The check concerns our
+arithmetic. It says nothing about any hardware.
+
+The simulation needs the trees themselves. NCCL derives its first tree from
+the binary digits of the rank. On eight ranks, rank 0 is the root, rank 4 is
+its only child, ranks 2 and 6 are the children of rank 4, and the odd ranks
+are the leaves, three hops from the root. The second tree is the mirror
+image, with rank $7 - r$ in the place of rank $r$, so that the even ranks
+become the leaves. For an odd number of ranks the second tree is shifted by
+one rank instead. `double_binary_tree` returns both trees as maps from a
+rank to its parent.
 
 ```{.python .input #collectives-trees-def}
 %%tab pytorch
@@ -243,37 +422,15 @@ def double_binary_tree(G):  #@save
     return tree(lambda p: p), tree(second)
 ```
 
-<!-- Placeholder (prose): the simulator, the T0 check of the closed forms
-(not of the hardware). Every rank has one sending and one receiving port of
-beta bytes/s (full duplex, one switch); a message passes through both
-ports at once (cut-through) and arrives alpha later; a port serves its
-waiting messages in chunk order, as a channel processes its chunks in
-order. The ring moves one segment per step, as the closed form counts it;
-the tree cuts each half of S into 1,000 chunks. The sizes are in units of
-the tree's own balance point S_b = d alpha beta, where its latency term
-2 d alpha equals its bandwidth term 2 S / beta (S*, the ring/tree
-crossover, grows as G squared and is no reference for the tree). Then claim
-C1 as the table below reads it (ruling in the spec log): the ring is
-exact; the tree is within 1% of 2 d alpha + 2 S / beta far from S_b on
-both sides (0.01 and 100 S_b), and at S_b the simulated tree is faster
-than the closed form by up to about a quarter, never slower: while one
-tree's first chunks climb toward its root, each rank's ports already carry
-the other tree's chunks, so part of the latency hides behind the transfer.
-The closed form adds the two terms and is an upper bound, provided the
-chunks are fine enough that the pipeline's fill (about 2 d S / (2 C beta)
-for C chunks per half) is negligible: with 10 chunks instead of 1,000 the
-simulator runs up to a third above it. Quote the largest deficit as
-printed. -->
-
-<!-- Placeholder (prose): fix pass F2 (C1, coordinator decision): the line
-under the table states C1 as measured: ring exact; the tree exceeds the
-closed form by at most 0.3% (at 100 S_b, G = 16 and 32), is within 0.5% of
-it far from S_b, and up to 24.9% below it at S_b (G = 4), not monotone in G
-(-24.9, -8.2, -12.3, -4.7%). Never "never above". Drop the cause sentence
-above ("while one tree's first chunks climb ..."): F2's single-tree check
-(one tree carrying all of S, same rules) sits near its own closed form at
-S_b only for G = 4 (+0.1%) and 7-12% above it for G = 8-32, so the overlap
-of the two trees is not shown to be the cause; state the pattern only. -->
+The rules of the simulator are few. All ranks hang off one ideal switch.
+Every rank has one port for sending and one for receiving, each of rate
+$\beta$. A message occupies the port of its sender and the port of its
+receiver for the same time, its bytes divided by $\beta$, and arrives
+$\alpha$ later. A port serves one message at a time, the lowest chunk first.
+The ring moves one segment of $S/G$ bytes per rank and step, as the formula
+counts it. The tree cuts each half of the message into chunks and sends
+every chunk from the leaves up one of the two trees and from the root down
+again.
 
 ```{.python .input #collectives-simulator-def}
 %%tab pytorch
@@ -343,6 +500,15 @@ def sim_collective(topo, algo, S, chunks):  #@save
     return end
 ```
 
+A formula of two terms is most likely to fail where the terms are equal, so
+we test there and far away on either side. We take 4 to 32 ranks, each in a
+node of its own, so that the trees are binary and $d = \lceil \log_2 G
+\rceil$. For the tree the two terms are equal at the *balance size*
+$S_b = d\,\alpha\beta$, which lies between 0.5 and 1.25 MB here. The cell
+simulates ring and tree at $0.01\,S_b$, at $S_b$ and at $100\,S_b$, with
+1,000 chunks per half, and tabulates by how many percent the simulated time
+deviates from the formula.
+
 ```{.python .input #collectives-simulator}
 %%tab pytorch
 factors = (0.01, 1, 100)  # S / S_b: far below, at and far above balance
@@ -367,88 +533,210 @@ assert (err[[cols[0], cols[-1]]].abs() < 1).all().all()  # C1: far from S_b
 assert (err[cols] < 1).all().all()  # C1: less than 1% above the closed form
 ```
 
+The ring agrees with :eqref:`eq_lm_hw_ring_time` to the last digit, as it
+must: the simulator performs the very steps that the formula counts. The
+tree agrees to within half a percent wherever one of its two terms
+dominates. At the balance size it does not agree. There the simulated tree
+is faster than :eqref:`eq_lm_hw_tree_time`, by a quarter on 4 ranks and by
+8, 12 and 5 percent on 8, 16 and 32. It is never slower by more than 0.3%.
+The formula adds a latency and a transfer, and where the two are of equal
+size the simulated time stays below their sum, by an amount that does not
+change in any regular way with the number of ranks. We have not isolated the
+cause. For the use we make of the formula the result is reassuring: it is
+accurate where one term dominates, and in between it errs on the pessimistic
+side. The number of chunks matters as well, and exercise
+:exref:`ex_lm_hw_coll-chunks` takes it up.
+
 ## Protocols
 :label:`subsec_lm_hw_protocols`
 
-<!-- Placeholder (prose): a protocol is how a receiver learns that the
-bytes it waits for have arrived (Demystifying NCCL). Simple: bulk data,
-then a flag after a memory fence; full bandwidth, the highest latency per
-step. LL (low latency): every 8-byte line carries 4 bytes of data and a
-4-byte flag written together, so the receiver polls the line itself; no
-fence, lowest latency, half the bandwidth. LL128: 128-byte lines with 120
-bytes of data and an 8-byte flag; near full bandwidth at low latency, but
-it relies on 128-byte stores arriving in order, which NVLink guarantees and
-PCIe does not, so NCCL disables it on PCIe-only nodes (the box's INFO
-digest below shows it disabled: quote the line). Forced with NCCL_PROTO,
-LL128 still runs here and passes a one-iteration result check, but that is
-no evidence that it is safe: the NCCL environment page warns that forcing
-a protocol NCCL has not enabled can corrupt data. The tuner section
-therefore shows it (dashed, "off") and never counts it as a better
-choice. Small messages take
-LL, large ones Simple, and alpha belongs to an (algorithm, protocol) pair,
-which is why the tuner section fits one alpha and beta per pair. -->
+An algorithm says which rank sends what to whom. It does not say how the
+receiving rank learns that the bytes have come, and this is less trivial
+than it sounds. Two GPUs communicate through a buffer that one of them
+writes and the other reads, and nothing interrupts the reader when the
+writer is done. The reader's threads have to keep looking. If they read too
+early, they add stale bytes to the sum, and no error message will say so. A
+*protocol* is the convention that tells the reader when the buffer is safe
+to read. NCCL has three :cite:`Hu.Shen.Bonato.ea.2025`.
 
-<!-- Figure: fig_lm_hw_protocols (generator protocols): bytes on the wire
-for Simple (data block, fence, flag) against LL (8-byte lines of 4 data +
-4 flag bytes) and LL128 (120 + 8). -->
+*Simple* sends the data and the signal separately. The sender writes a large
+block and afterwards advances a counter, which the receiver watches. In
+between it has to make sure that the block is visible before the counter is,
+by a memory fence, an instruction that waits until all earlier writes have
+completed. Nothing but data crosses the link, so Simple runs at the full
+rate of the path. The fence and the size of the blocks make it the protocol
+with the highest latency per step.
+
+*LL*, for low latency, sends the data and the signal together. The buffer is
+divided into lines of 8 bytes, of which 4 hold data and 4 hold a flag, and a
+line is written by a single store. The receiver reads a line and sees from
+the flag whether it is the line it has been waiting for. LL needs no fence
+and no counter, and its latency is the lowest of the three. But half of
+everything that crosses the link is flags, so LL reaches half of the rate at
+best.
+
+*LL128* does the same with lines of 128 bytes, 120 of data and 8 of flag.
+This promises a low latency at fifteen sixteenths of the full rate, and one
+may wonder why the other two protocols exist. The catch is the single store.
+A line of 128 bytes has to arrive whole and in order, which NVLink
+guarantees and PCIe does not. NCCL therefore enables LL128 only where the
+GPUs are joined by NVLink. :numref:`tab_lm_hw_protocols` puts the three side
+by side.
+
+:NCCL's three protocols: what crosses the link, how much of it is data, and where NCCL enables the protocol.
+:label:`tab_lm_hw_protocols`
+
+| protocol | unit on the link | data in a unit | latency of a step | enabled |
+|---|---|---|---|---|
+| Simple | a block, then a counter | all of it | highest | everywhere |
+| LL | a line of 8 bytes | 4 bytes, one half | lowest | everywhere |
+| LL128 | a line of 128 bytes | 120 bytes, 15/16 | low | where the links are NVLink |
+
+Small messages should therefore travel by LL and large ones by Simple, with
+LL128 between them where it is allowed. The latency of a step, moreover,
+belongs to the protocol as much as to the link, so that an $\alpha$ is the
+property of a pair of algorithm and protocol. NCCL's log writes such
+pairs as Ring/LL or Tree/Simple, and so shall we. The single $\alpha$ that
+:numref:`sec_lm_server_paths` fitted to each collective described whichever
+pairs the library happened to choose along the sweep.
+
+A warning is in order. The environment variable `NCCL_PROTO` forces a
+protocol on any machine, LL128 included, and NCCL's documentation states
+that enabling LL128 where the hardware does not support it can corrupt data.
+Further below we force it on the box all the same, because a measurement may
+take risks that a training job may not. We mark its curves as disabled, and
+we never count it as a choice. An all-reduce that is fast and sometimes
+wrong is of no use to anybody.
+
+<!-- Figure slot: fig_lm_hw_protocols: the bytes on the link under Simple (a
+block of data, a fence, a counter), LL (8-byte lines of 4 data and 4 flag
+bytes) and LL128 (128-byte lines of 120 data and 8 flag bytes). -->
 
 ## Channels, Buffers and SMs
 :label:`subsec_lm_hw_channels`
 
-<!-- Placeholder (prose): a collective is a kernel. NCCL launches one CUDA
-block per channel; each channel runs its own ring (or tree) over its own
-slice of the message with its own buffers in each peer's memory (or, on
-this box, in shared host memory). More channels move more bytes in
-parallel and take more SMs, so a collective competes with compute kernels
-for SMs and memory bandwidth: one sentence that this is why overlapping
-communication with computation in Chapter 23 is not free. Then the box's
-own account, read from NCCL_DEBUG=INFO (the cell runs one all-reduce
-sweep and digests the header): the version, the transport between every
-pair of ranks (SHM/direct/direct: shared host memory, since peer access is
-refused, sec_lm_server_paths), the number of channels and their ring
-order, the tree of the first channels (inside one node NCCL's tree is a
-chain of the GPUs, so ring and tree differ only in protocol choices here),
-the tuner's model of each (algorithm, protocol) pair it may use (latency
-and bandwidth; NCCL's table holds algorithm bandwidths, the digest converts
-them to the bus bandwidth nccl-tests reports, the convention of every fit
-in this chapter, so they compare directly with the measured 2.4 GB/s) and
-the pairs it disabled, and the pair it chose at each size. Quote these
-lines; they are the box's facts, deterministic for the pinned NCCL. A
-reader on another machine sees their own. -->
+So far a collective was traffic on links. On the GPU it is a program. When
+PyTorch calls `all_reduce`, NCCL launches a kernel on every GPU, and the
+kernel runs on the SMs, the streaming multiprocessors that also run every
+matrix product (:numref:`subsec_hw-gpu`). Its threads load numbers from the
+tensor and from the buffer of the incoming link, add them, and store the
+result into the buffer of the outgoing link. We have met this kernel
+already. On the box it is its loads and stores through shared memory, and
+not the wires, that hold NCCL to a few GB/s
+(:numref:`subsec_lm_hw_box_collectives`).
+
+One ring or one pair of trees does not keep a fast link busy, and it cannot
+make use of several NICs. NCCL therefore runs several copies of an algorithm
+side by side. Each copy is a *channel*. A channel has its own order of the
+ring or its own trees, its own slice of the message, its own buffers, and
+its own block of threads on the GPU. More channels move more bytes per
+second. They also take SMs and memory bandwidth away from whatever else the
+GPU is doing. NCCL gives a small message few channels and a large message
+all it has. During training, whatever else is the backward pass. We saw the
+effect in :numref:`sec_multi_gpu_concise`, where the computation slowed down
+while an all-reduce ran beside it, and it is the reason why
+:numref:`chap_lm_parallelism` cannot treat communication that overlaps with
+computation as free.
+
+How many channels are there, in which order do they visit the ranks, and
+over which transport? NCCL says so itself when the environment variable
+`NCCL_DEBUG=INFO` is set. Its log is long. `nccl_info` runs a short sweep of
+all-reduces with the variable set and condenses the log to a few lines. The
+cell runs on your machine and describes your machine. The output below is
+that of the box.
 
 ```{.python .input #collectives-debug-header}
 %%tab pytorch
 info = d2l.nccl_info(gpus=tuple(range(min(n, 4))))  # NCCL_DEBUG=INFO, digested
 ```
 
+Take the lines in turn. The transport between the ranks is `SHM`, shared
+host memory, as :numref:`sec_lm_server_paths` found. There are four
+channels, and each runs its ring in the order 0, 1, 2, 3. The tree of the
+first channel is the chain 3, 2, 1, 0: inside one node, as we said, NCCL's
+tree does not branch. This limits what the box can show. With
+$d = G - 1 = 3$ the tree has as many steps as the ring,
+:eqref:`eq_lm_hw_ring_tree` gives $S^* = 0$, and the crossover of ring and
+tree cannot appear on a single node.
+
+The fourth line is NCCL's own model of the machine: a latency and a
+bandwidth for every pair that it is prepared to use. `nccl_info` converts
+the bandwidths to bus bandwidths, so that they compare with our fits. Read
+it against what we know. The LL128 pairs are disabled, as they should be on a
+machine without NVLink. Ring/LL is credited with half the bandwidth of
+Ring/Simple, 12 against 24 GB/s, and with less than a third of its latency,
+which is the account of the two protocols that we have just given. And the
+tree pairs are credited with far less bandwidth than the ring pairs, 4.3
+against 12 GB/s under LL and 16.5 against 24 under Simple, at latencies of
+the same order. If one works through the table, no message size remains at
+which a tree comes out first. The last line reports what NCCL chose during
+the sweep: Ring/LL up to 128 KiB and Ring/Simple from 512 KiB. The sizes of
+this sweep are a factor of four apart, so the change lies somewhere between
+the two.
+
 ## The Tuner
 :label:`subsec_lm_hw_tuner`
 
-<!-- Placeholder (prose): how NCCL chooses. At communicator creation it
-detects the topology (PCIe tree, NVLink, NICs; the graph of
-sec_lm_server_paths), searches ring and tree orders over it, and fills a
-table of latency and bandwidth per (algorithm, protocol) (the model lines
-above); for each call it predicts latency + size / bandwidth for every
-enabled pair and takes the smallest. NCCL_ALGO and NCCL_PROTO force a pair
-(NCCL environment page), which is how to test the tuner: run every pair
-over all sizes and see whether the default is ever slower than the best
-forced pair. The plot: each forced pair's time relative to the default's
-(thin; the default is the bold black line at 1) against message size; the
-dotted line marks where Ring/Simple overtakes Ring/LL; the LL128 pairs are
-dashed and labelled "off" (NCCL's tuner disables them on this node,
-Protocols). Forcing changes more than the pair: even the forced copy of
-the pair NCCL itself chose sits off 1 at some sizes (the tuner verdict
-below measures this "cost of forcing"), so a curve below 1 is not yet a
-better choice. A pair NCCL refuses, that hangs (each sweep has a timeout),
-returns wrong results, that NCCL quietly replaces (its INFO lines report
-another pair) or whose run reports no choice at all is dropped from the
-plot and the fits; the printed lines name it and why: quote them. Claim
-C2, first half: LL wins at the smallest size and Simple at the largest;
-the two lines under the plot give each gap in noise units, and a gap
-within 3 units is called within noise (quote the verdicts; the assert
-fails only if a size is clearly the other way round). Inside one node the
-tree is a chain, so ring and tree differ little here; the ring/tree
-crossover of D1 is a multi-node effect (pending C-T4). -->
+We can now say how NCCL chooses. When a process group is created, NCCL
+explores the machine: the PCIe tree, the NVLinks and the NICs of
+:numref:`sec_lm_server_paths`. It searches for the rings and trees with the
+best links, and from what it finds it fills in the table that we have just
+read, for the all-reduce and for every other collective. Then, at every
+call, it computes
+
+$$
+t = \textrm{latency} + \frac{\textrm{size}}{\textrm{bandwidth}}
+$$
+
+for each enabled pair and takes the pair with the smallest $t$. This part of
+NCCL is called the *tuner*. Its formula is the line of
+:numref:`subsec_lm_hw_measure_links` once more, used this time to decide and
+not to describe.
+
+Let us redo one of its decisions by hand. The formula wants bandwidths in
+bytes of message per second, which are the bus bandwidths of the log divided
+by $2(G-1)/G = 1.5$: 8 GB/s for Ring/LL and 16 GB/s for Ring/Simple. The two
+predicted times are equal at
+
+$$
+S = \frac{(43 - 13)\ \mu\textrm{s}}
+{1/(8\ \textrm{GB/s}) - 1/(16\ \textrm{GB/s})} = 480\ \textrm{kB},
+$$
+
+or about 470 KiB, between the 128 and the 512 KiB at which we saw the choice
+change.
+
+Where do the entries of the table come from? NCCL times nothing when it
+starts. It computes every entry from constants that describe classes of
+links and the three protocols. The table is a model of the machine, and the
+second line of our opening cell showed how far a model can be from a
+machine: 24 GB/s assumed, 2.4 delivered. Does the choice suffer?
+
+### Forced Pairs
+:label:`subsec_lm_hw_forced_pairs`
+
+There is a direct way to find out. The environment variables `NCCL_ALGO` and
+`NCCL_PROTO` take the decision away from the tuner and force one pair for
+all sizes. We run the all-reduce on the four cards of the box from 8 bytes
+to 256 MiB in factors of two, once as NCCL chooses and once for each of the
+six pairs of Ring or Tree with LL, LL128 or Simple. If the tuner is right,
+the default is nowhere slower than the best forced pair.
+
+Forcing can go wrong in ways that a timing does not show. NCCL may refuse a
+pair, hang, return wrong sums, or silently run another pair than the one
+requested. Every pair is therefore first run once with the log switched on
+and with a check of its results, and a pair that fails is dropped and named
+in the output. On the box all six pass. For the two LL128 pairs this proves
+little, given the warning above, and the plot draws them dashed and labels
+them "off".
+
+As everywhere in this chapter, the cell shows a recorded run, the median of
+three separate processes, and repeats a few points on your machine as a live
+check (:numref:`subsec_lm_hw_measure`). The plot shows the time of every
+forced pair divided by the time of the default. The default is thus the bold
+line at 1, and a curve below 1 is a pair that was faster. The dotted
+vertical line marks the size at which forced Ring/Simple overtakes forced
+Ring/LL.
 
 ```{.python .input #collectives-forced-pairs}
 %%tab pytorch
@@ -458,33 +746,48 @@ units = d2l.protocol_order(pairs)  # Ring/LL at 8 B, Ring/Simple at 256 MiB
 assert (units > -3).all()  # C2: neither size clearly the other way round
 ```
 
-<!-- Placeholder (prose): one alpha and one beta per pair, the two-regime
-fit of sec_lm_server_paths (alpha from the messages up to 64 KiB, beta, in
-the bus-bandwidth convention, from those of 4 MiB and more), with 95%
-intervals over the three regeneration processes. The fits predict where
-Ring/Simple overtakes Ring/LL, alpha_Simple - alpha_LL over phi (1 /
-beta_LL - 1 / beta_Simple); claim C2, second half (spec fallback: quote
-both sizes, not asserted). On this box the prediction is ill-conditioned:
-every pair runs through the same host-staged shared-memory path, which
-caps all of them near the same beta (quote the betas: LL is not at half
-of Simple's here, because the protocol is not the bottleneck, the path
-is), so the formula divides a small alpha difference by a small
-difference of inverse betas (if a regeneration fits LL's beta at or above
-Simple's, the line says that no crossover is predicted and why: say so).
-The measured crossover comes from what the lines do not model (NCCL uses
-fewer channels for small messages, visible in the INFO choice lines). Say
-this plainly: the alpha-beta line of one pair is good, the difference of
-two nearly equal lines is not. The "(off)" rows are LL128, fitted but not
-a choice NCCL would make here. -->
+The plot has three regions. On the left, below a few kilobytes, no forced
+pair comes near the default. All of them take 1.3 to 1.6 times as long,
+including Ring/LL, the very pair that the default uses there. Forcing a pair
+evidently changes more than the pair. We have not traced what else it
+changes, and until it is accounted for, a curve away from 1 is no verdict on
+the tuner. On the right, from a few tens of megabytes, all pairs lie within
+a tenth of the default: for large messages on this machine neither the
+algorithm nor the protocol matters. The differences are in the middle,
+between a few kilobytes and a few megabytes. There the curves step up and
+down, and one pair, Tree/Simple, needs more than three times as long as the
+default near 1 MiB.
 
-<!-- Placeholder (prose): fix pass F2 (C2): the last line under the table
-gives each fit against its measured times from 16 KiB to 1 MiB (box-coll
-v2: Ring/LL +2% to +78%, Ring/Simple -2% to +47%) and the two fitted lines
-against each other (+11% at 16 KiB, 0% at 1 MiB): the fits miss by more
-than the lines differ, so they cannot place the crossover. C2 fails the 2x
-bar (87 KiB measured, 600 KiB predicted; v1 gave 280: two nearly parallel
-lines put their intersection anywhere, which is the point); say so, do not
-widen the bar. -->
+The first line of the output is the live check, and it does not reassure:
+one of its nine points differs from the recorded run by 42%. Timings of this
+kind move from one session to the next. Every comparison below is therefore
+made within the recorded session and in units of that session's own noise.
+
+The other two lines test what the protocols led us to expect, LL ahead for
+the smallest message and Simple for the largest. A gap between two pairs is
+measured in *noise units*. One unit is the larger of the two pairs' median
+absolute deviations over the three processes, and at least 2% of the faster
+time. A gap of fewer than three units we call noise. At 8 bytes Ring/LL
+needs 36 µs and Ring/Simple 38. At 256 MiB Ring/Simple needs 169 ms and
+Ring/LL 174. Both gaps have the expected sign, and both are within noise. On
+the box the two protocols differ in the middle of the plot and hardly at all
+at its ends.
+
+To put numbers on the pairs, we fit each of them as
+:numref:`subsec_lm_hw_box_collectives` did: $\alpha$ from the messages of up
+to 64 KiB, and $\beta$, as a bus bandwidth, from those of 4 MiB and more,
+with 95% intervals over the three processes. Two fits predict where two
+pairs change places, in the same way as the two rows of the tuner's table
+did. Ring/Simple should overtake Ring/LL at
+
+$$
+S_\times = \frac{\alpha_\textrm{Simple} - \alpha_\textrm{LL}}
+{\phi\,\bigl(1/\beta_\textrm{LL} - 1/\beta_\textrm{Simple}\bigr)},
+\qquad \phi = \frac{2(G-1)}{G}.
+$$
+
+The cell prints the fits, this prediction, and the measured crossover that
+the dotted line marks.
 
 ```{.python .input #collectives-fit-pairs}
 %%tab pytorch
@@ -492,44 +795,98 @@ fits = d2l.fit_pairs(pairs)
 d2l.show_pair_fits(fits)
 ```
 
-<!-- Placeholder (prose): is the default right? Forcing a pair changes
-more than the pair (the first line: the default against a forced copy of
-its own choice, the "cost of forcing"; quote it), so the test compares
-forced with forced: at every size the forced copy of the pair NCCL chose
-against the best other forced pair NCCL's tuner enables (LL128 left out),
-in noise units (the largest of the median absolute deviation over the
-regeneration's processes, the cost of forcing at that size, and 2% of the
-time). Claim C3: no enabled pair beats NCCL's choice by more than 3 noise
-units. If the second line shows more, name the size and the pair as
-printed: the tuner's table is a model of the hardware (its last line:
-where the table switches from LL to Simple against where the forced pairs
-cross; the INFO digest above showed how far its bandwidths are from the
-measured ones), and on a PCIe node that stages every byte through host
-memory its model can be wrong at some sizes; that misprediction is the
-teaching point, stated, not hidden. -->
+Look at the bandwidths first. Every pair, whatever its algorithm and its
+protocol, settles between 2.1 and 2.5 GB/s. NCCL's table gave LL half the
+bandwidth of Simple. Measured, the two ring pairs have 2.31 and 2.34 GB/s,
+and their intervals overlap. This is the finding of
+:numref:`sec_lm_server_paths` once more. On the box the rate is set by the
+kernel's copies through shared memory, which every protocol has to make, and
+the overhead of a protocol disappears behind them. The latencies are closer
+together than the table's as well. The forced pairs have 31 to 39 µs, and
+Ring/LL is about 5 µs ahead of Ring/Simple where the table promised 30. The
+default has a lower $\alpha$ than any forced pair, which is the left region
+of the plot in one number.
+
+Now the crossover. Measured, Ring/Simple overtakes Ring/LL at 87 KiB. The
+fits predict 600 KiB, seven times too much. The reason is in the formula.
+Its numerator is a difference of 5 µs between two latencies, and its
+denominator is the difference between two inverse bandwidths that agree to
+about one percent. Worse, the interval of Ring/LL's bandwidth, 2.21 to 2.42
+GB/s, contains that of Ring/Simple, so the data do not even determine the
+sign of the denominator. By these fits the two lines might cross almost
+anywhere, or nowhere (exercise :exref:`ex_lm_hw_coll-fits`). The last line
+of the output shows the same weakness from another side. Between 16 KiB and
+1 MiB each fit misses its own measurements by tens of percent, by up to 78%
+for Ring/LL, while the two fitted lines differ from each other by 11% at
+most. The fits err by more than they differ.
+
+There is a general point here, and it is the one to take away from this
+cell. The line $\alpha + S/\beta$ of one pair is a good summary of that
+pair: it gives its latency and its plateau. The difference of two nearly
+equal lines is not a good summary of anything. A model can be accurate
+enough to predict a time and still be useless for predicting a decision.
+Where the two pairs change places on the box is settled by the steps of the
+curves in the middle of the plot, and a straight line has no steps.
+
+We return to the question: is the default right? The left region of the plot
+told us how the test has to be set up. We compare forced runs with forced
+runs. At every size the forced copy of the pair that NCCL chose there meets
+the best other forced pair among those that the tuner enables. The noise
+unit grows accordingly. It is now the largest of three quantities: the
+median absolute deviations of the two times, 2% of the time, and the *cost
+of forcing* at that size, by which we mean the difference between the
+default and the forced copy of its own choice.
 
 ```{.python .input #collectives-tuner-verdict}
 %%tab pytorch
 regret = d2l.tuner_regret(pairs)
 ```
 
-<!-- Placeholder (prose): fix pass F11 (claim C3, its fallback, as
-measured): NCCL's choice is within 3 noise units of the best enabled forced
-pair at 24 of 26 sizes, not at every size. The largest miss: at 128 KiB
-forced Ring/Simple is 15% faster than NCCL's Ring/LL (6.9 noise units;
-box-coll v2). The
-tuner's model is the reason, stated as the teaching point: it credits
-Ring/Simple with 24 GB/s busbw on this node against the measured 2.4, and
-its table switches from LL to Simple at 470 KiB while the forced pairs
-cross at 87 KiB. Quote size, pair and units from the printed lines. -->
+The first line gives the cost of forcing: 7% in the median, and 49% at 64
+bytes. The third line is the verdict. At 24 of the 26 sizes no enabled pair
+beats NCCL's choice by more than three noise units. The second line names
+the largest exception, and it is the first line of our opening cell: at 128
+KiB forced Ring/Simple is 15% faster than forced Ring/LL, about seven noise
+units. The fourth line explains it. NCCL's table changes from Ring/LL to
+Ring/Simple at 470 KiB, as we computed by hand. The forced pairs change
+places at 87 KiB. Between the two sizes the tuner stays with LL although
+Simple has already overtaken it, and 128 KiB lies in between.
 
-<!-- Placeholder (prose): the hierarchical all-reduce by hand, from three
-torch.distributed calls on two process groups (the device mesh is Chapter
-23's): reduce-scatter in the intra group, all-reduce of the shard in the
-inter group, all-gather in the intra group. The groups may run different
-backends: here the intra group is NCCL and the inter group gloo, which
-works on CPU tensors only, so the shard crosses through a pinned host
-copy. -->
+How should we judge the tuner? It is a table, the table is a model, and for
+a machine that stages every byte through host memory the model is poor: off
+by ten in bandwidth, and by six in the difference of the two latencies. And
+yet the damage is 15% at worst, in a window of sizes between 87 and 470 KiB.
+The reason is that a decision needs less than a prediction. The tuner only
+has to rank the pairs, and a wrong table ranks them wrongly only between the
+true crossover and the assumed one. On the box there is a second, less
+flattering reason: the pairs differ so little that few wrong choices could
+do much harm. The tuner was wrong about nearly every number in its table and
+right about 24 of 26 decisions.
+
+What follows for practice? Leave the choice to NCCL. `NCCL_ALGO` and
+`NCCL_PROTO` are instruments for experiments like this one: a pair that is
+forced for all sizes is the wrong pair for some of them, and forcing has a
+cost of its own. A sweep like ours is worth its time in one situation, when
+a job sends messages of one size over and over, as tensor parallelism does
+with its activations, on a machine that is not of the kind the table was
+written for. The sweep shows whether that size falls into such a window. And
+before you blame NCCL for a slow collective, read its log. The transport,
+the channels and the table say what NCCL believes about the machine, and a
+wrong belief is easier to find there than in a timing.
+
+## The Hierarchical All-Reduce by Hand
+:label:`subsec_lm_hw_hier_by_hand`
+
+One algorithm of this section is not among the values of `NCCL_ALGO`, the
+hierarchical all-reduce. It can be written in a dozen lines, because
+`torch.distributed` offers its three stages as functions. We need two kinds
+of process group: one for the ranks of a node, `intra_group`, and one for
+the ranks that share a rail, `inter_group`. `reduce_scatter_tensor` leaves
+each rank with its slice of the node's sum, `all_reduce` on the second group
+adds the slices across the nodes, and `all_gather_into_tensor` puts the
+message together again. The two groups need not use the same library. If the
+second one uses gloo, the library that PyTorch uses for collectives on CPU
+tensors, the slice crosses through a copy in pinned host memory.
 
 ```{.python .input #collectives-hier-code}
 %%tab pytorch
@@ -555,30 +912,20 @@ def hier_allreduce(tensor, intra_group, inter_group):  #@save
     return tensor
 ```
 
-<!-- Placeholder (prose): the box as two "nodes": the pairs 0-1 and 2-3
-(each behind one host bridge) are the nodes, NCCL's shared-memory path is
-their fast link, and gloo over the loopback interface between 0-2 and 1-3
-is the slow network (an emulated slow network, labelled so; not a
-datacenter network). The rows: the flat all-reduce on a gloo group of all
-four (the all-slow baseline), on NCCL (the default), the hierarchical one,
-and its two stages alone; measured time against hier_allreduce_time and
-ring_allreduce_time with the committed fits of sec_lm_server_paths (the
-NCCL pair, all four cards) and sec_lm_networks (gloo on 2 and 4 ranks).
-Claim C4 takes the branch the last line before the live lines prints (the
-gate fixed in the spec log, "The 22.6 gate rule", computed from gloo's
-4-rank fit against NCCL's shared-memory path on the four cards; the
-"2-rank stages" line is not the gate's quantity). If it says "C4 stands",
-the hierarchical all-reduce beats the flat gloo baseline by a factor that
-approaches the intra/inter bandwidth ratio at large sizes (quote the gain
-and the ratio as printed); if it says "C4 fallback", the box cannot
-emulate a slow network by bandwidth (gloo is the slow group by latency
-only) and C4 is only the next sentence. Either way the closed form
-predicts the measured gain within 20% (asserted when the fits are there),
-and the bandwidth and latency ratios of the gate line are stated. The
-model leaves out the host copies of the gloo stage, which is why the
-inter stage runs above it. Correctness: hier_allreduce equals a
-CPU sum of every rank's input (the line below; on a machine without four
-GPUs it runs on four CPU processes with gloo). -->
+The box has no second node, so we pretend. GPUs 0 and 1 form one "node" and
+GPUs 2 and 3 another, each pair behind its own host bridge, with NCCL inside
+the pairs. Between the pairs, from GPU 0 to GPU 2 and from GPU 1 to GPU 3,
+the slices travel by gloo over the loopback interface, the network path of
+the operating system that has no card behind it, one "rail" per GPU. These
+are the gloo groups that :numref:`subsec_lm_hw_software_floor` timed, and
+what was said there holds here: this emulates a slow network, and it is not
+a data-center network. The table compares five timings at two sizes: a flat
+all-reduce over gloo on all four ranks, which is the baseline in which every
+link is slow, a flat all-reduce over NCCL, our three-stage function, and,
+for orientation, an all-reduce inside the pairs and one between the pairs,
+each alone. The model columns are :eqref:`eq_lm_hw_ring_time`
+and :eqref:`eq_lm_hw_hier_time` with the latencies and bandwidths that the
+two previous sections fitted.
 
 ```{.python .input #collectives-hier-run}
 %%tab pytorch
@@ -590,49 +937,35 @@ if not np.isnan(predicted):  # NaN without the two earlier sections' fits
     assert abs(gain / predicted - 1) < 0.2  # C4: the closed form predicts it
 ```
 
-<!-- Placeholder (prose): fix pass F6: the gloo ranks are pinned to physical cores from box-net v2 and box-coll v2 on (sec_lm_networks), which raises gloo's beta and halves its alpha; C4's branch, the gain and the gate's bandwidth and latency ratios are quoted from the v2 pair only, and stated as properties of this box's gloo setup, not of gloo itself. -->
+The function is correct: by the last line, its result equals the sum of all
+ranks' inputs computed on the CPU, up to rounding. At 256 MiB it is 1.4
+times faster than the flat all-reduce over gloo, where the formulas predict
+1.6. That is all the box can say, and we should be clear about how little it
+is. The hierarchical version is slower than the flat all-reduce over NCCL,
+so on this machine nothing is gained over the library. And our slow network
+is slow in the wrong way. The line that begins with "C4 gate" (C4 is the
+name of this test in our records) compares the two transports: NCCL's
+shared-memory path has 1.7 times the bandwidth of gloo and one thirty-fourth
+of its latency, whereas a NIC differs from NVLink chiefly in bandwidth, by a
+factor of twelve in our example. What we timed is therefore not the effect
+of rails. The model also misses one stage badly, the one between the pairs,
+which takes 122 ms where the formula says 66. The formula leaves out the
+copies between the GPU and pinned host memory that our gloo stage makes.
+Whether they account for the gap we have not measured.
 
-<!-- Placeholder (prose): fix pass F12 (claim C4, from the v2 pair): the gate
-fails clearly now (gloo's pinned 4-rank beta 1.46 GB/s, 95% 1.45-1.47,
-against NCCL's shared memory 2.36: 1.6x the bandwidth, 1/37 the latency),
-so C4 is its fallback: the closed form predicts the measured
-hierarchical/flat gain within 20% (at 256 MiB 1.4x measured, 1.6x by the
-model; the v1 "at its edge" wording is gone). Separately, stated and not
-part of the 20% test: the intra/inter bandwidth ratio is 2.0x measured and
-1.2x from the fits, and the model's inter stage (66 ms at 256 MiB) is about
-half the measured 122 ms (candidate cause, not measured: the loopback fit
-leaves out the gloo stage's copies between GPU and host), so the measured
-gain falls short of the model's. By the gate's rule this box's gloo setup cannot emulate a slow
-network by bandwidth (it is slower by latency). -->
+### Predictions for Two Nodes
+:label:`subsec_lm_hw_coll_two_nodes`
 
-<!-- Placeholder (prose): fix pass F12 review (C4): the latency ratio in
-the gate line ("1/37") comes from box-net v2's 4-rank gloo alpha, which a
-start-up transient inflates by about 10% (sec_lm_networks, N2); about 1/34
-from v2's steady points. Quote it from box-net v3. C4's branch, its gain
-and every bandwidth figure are unchanged (256 MiB is bandwidth-bound). -->
-
-<!-- Placeholder (prose): fix pass runs (C4 gate from box-net v3): gloo on
-4 ranks 1.42 GB/s busbw (95% 1.25-1.58) against NCCL's shared memory 2.36:
-1.7x the bandwidth, 1/34 the latency; the interval is not below half, so
-C4 stays at its fallback. At 256 MiB hierarchical 1.4x faster than flat
-gloo, 1.6x by the model (flat gloo model 285 ms, from v3's beta). -->
-
-<!-- Placeholder (prose): what the box cannot show. The ring/tree crossover
-of D1 needs a tree deeper than a chain (several nodes), the rail effect of
-D2 needs one NIC per GPU, and SHARP and NVLS need the switches. Campaign
-C-T4 (two 8 x A100 nodes with RDMA, shared with sec_lm_networks) runs the
-same forced pairs, NVLS or CollNet where the fabric has them, and the
-hierarchical all-reduce against the default with all NICs and with one
-(NCCL_IB_HCA). Claim C5 (pending): the measured ring/tree crossover within
-2x of D1, and the hierarchical all-reduce close to the default on all rails
-and faster than it on one NIC. Until the log is committed the cell prints
-one status line and the prose says "pending: part of the A100 campaign". -->
-<!-- Placeholder (prose and code, fix pass F14 review): C5's second half is
-the log's entry `hier` (tools/hw_campaign/hier_t4.py: the page's
-hier_allreduce with NCCL inside and across the two nodes against NCCL's
-default, column nics 'all' or 'one'); when the log is registered the cell
-below also prints the default and the hierarchical time at the largest
-size for each, and the sentence quotes them. -->
+Three things in this section are beyond the box. A tree deeper than a chain
+needs several nodes. The effect of rails needs a NIC for every GPU.
+Reduction in the network needs switches that reduce. The run that
+:numref:`subsec_lm_hw_two_nodes` waits for, on two nodes of eight A100 GPUs
+each, with one NIC per GPU that reads and writes GPU memory directly (RDMA),
+will also serve this section (C-T4 is our name for it). It repeats the
+forced pairs on 16 ranks, and it compares our `hier_allreduce` with NCCL's
+default, once with all NICs and once with NCCL restricted to one NIC per
+node by the variable `NCCL_IB_HCA`. The cell below is ready for the log, and
+until then it prints one status line.
 <!-- campaign: lm-hw-cluster-nccl-v1 -->
 
 ```{.python .input #collectives-cluster-twin}
@@ -640,23 +973,555 @@ size for each, and the sentence quotes them. -->
 d2l.show_pair_fits(d2l.fit_pairs(d2l.hw_campaign_log('cluster-nccl')))
 ```
 
+We commit to three predictions now, so that the run can contradict us.
+
+First, forced Ring and forced Tree change places at a size within a factor
+of two of :eqref:`eq_lm_hw_ring_tree`, evaluated with $G = 16$, $d = 8$ and
+the $\alpha$ and $\beta$ fitted on that cluster. If the fitted values are
+near those of our example, this is 28 MB, and a crossover between 14 and 56
+MB confirms the count. No crossover at all, or one at a few hundred
+kilobytes, would mean that the steps or the bytes are not what we assumed.
+NCCL's log, which prints its trees, would then be the place to look.
+
+Second, with all eight NICs of a node in use, our three calls take about as
+long as NCCL's default at large sizes. NCCL's channels already spread over
+the NICs, and little is left for us to gain.
+
+Third, with one NIC per node the advantage of the hierarchical all-reduce
+over a flat ring shrinks from the factor of about 7 of our example to less
+than 2. If NCCL's default on one NIC is such a ring, our function beats it
+by about that margin. If it does not, the log will show which algorithm the
+default ran in the ring's place.
+
+A word of caution goes with the third experiment. A node that is restricted
+to one NIC is also a common accident, caused by a wrong value of
+`NCCL_IB_HCA` or by a NIC that is down, and it looks like a slow network.
+Read the transport lines of the log before you believe a slow result. Until
+the run exists, no number of the box stands in for a number of that cluster.
+
+A collective across nodes was the last operation that this chapter had to
+time, and like every operation before it we measured it in seconds.
+Electricity and hardware are paid for in other units.
+:numref:`sec_lm_energy_cost` converts the seconds into joules and into
+money.
+
 ## Summary
 
-<!-- Placeholder (prose): 3-6 sentences: a collective's time is steps times
-a protocol's latency plus bytes over the slowest link; the tree trades the
-ring's G - 1 latency steps for log G, the hierarchical all-reduce keeps
-the slow network's bytes at S / g, in-network reduction halves the
-bandwidth term; NCCL picks the pair from a table and on this box (quote
-the verdict of C3); forward to Chapter 23 (which collective each parallel
-axis pays) by :numref: if its label resolves. -->
+The time of a collective is the number of its sequential steps times the
+latency of a step, plus the bytes on its busiest link divided by the rate of
+that link. A ring sends the fewest bytes, $2(G-1)S/G$ per rank, in
+$2(G-1)$ steps; a double binary tree sends $2S$ in $2d$ steps, with $d$
+about $\log_2 G$, and is the faster of the two below
+$S^* = G\alpha\beta(G-1-d)$, which is 28 to 44 MB for 16 ranks in our
+example. Between nodes a hierarchical all-reduce adds up inside each node
+first and sends $S/g$ per NIC, up to $(G-1)/(n-1)$ times faster than a ring
+through one NIC per node, and a switch that adds brings the bandwidth term
+down to $S/\beta$. A protocol sets the latency of a step and the share of
+the rate that carries data, and a collective is a kernel whose channels
+occupy SMs. NCCL picks algorithm and protocol from a table that models the
+machine: on the box the table is wrong by ten in bandwidth, and the choice
+is nevertheless within noise of the best forced pair at 24 of 26 sizes and
+about 15% slower in one window near 128 KiB. The crossover of ring and tree
+and the effect of rails are predictions that a run on two nodes will settle.
 
 ## Exercises
 
-<!-- Placeholder (prose): 7-9 exercises per S/spec/22.7.md part 8: each
-rank sends 2 S over the two trees (derive); S* for 2, 4 and 16 nodes with
-the fitted alpha and beta (derive); the in-network bound and its busbw
-(derive); busbw against NCCL_MIN_NCHANNELS on this box (measure, 3 min, 4
-GPUs); a matmul running concurrently with an all-reduce and the slowdown of
-each (measure, 3 min, 2 GPUs); the INFO header against the fitted bandwidth
-(check); open: a two-dimensional all-reduce that beats the default on a
-one-NIC node. -->
+1. **Two trees.** A pipelined binary tree carries a message of $S$ bytes
+   from the leaves to the root and back.
+    1. How many bytes does a rank with two children send, and how many does
+       it receive? Answer the same for a leaf, and for the root of NCCL's
+       tree, which has a single child.
+    1. Two trees carry $S/2$ each, and every leaf of one is an inner rank of
+       the other. Show that no rank sends more than $2S$ bytes. In the two
+       trees that `double_binary_tree(8)` returns, which ranks send less?
+    1. No algorithm in which the GPUs do the adding themselves can send
+       fewer than $2(G-1)S/G$ bytes per rank
+       :cite:`Patarasuk.Yuan.2009`. How much could a third refinement of
+       the tree still gain on 8 ranks, and on 1,024?
+   :exlabel:`ex_lm_hw_coll-two-trees`
+
+1. **The crossover on larger clusters.** Take nodes of eight GPUs with
+   $\alpha = 10$ µs and $\beta = 25$ GB/s, as in the text.
+    1. Compute $S^*$ of :eqref:`eq_lm_hw_ring_tree` for 2, 4 and 16 nodes,
+       with NCCL's $d = (g-1) + \lceil \log_2 n \rceil$.
+    1. The gradient of a model with $N$ parameters has $4N$ bytes in fp32.
+       On each of the three clusters, from which $N$ on is the ring the
+       faster algorithm for an all-reduce of the whole gradient?
+    1. The text used one $\alpha$ for all hops. Let a hop inside a node
+       cost $\alpha_\textrm{in}$ and a hop between nodes
+       $\alpha_\textrm{out} > \alpha_\textrm{in}$. Every step of a ring
+       waits for its slowest hop. Rederive $S^*$. Does a small
+       $\alpha_\textrm{in}$ favor the ring or the tree?
+   :exlabel:`ex_lm_hw_coll-crossover`
+
+1. **Reduction in the network.** Every GPU has one link of rate $\beta$ per
+   direction to a network of switches.
+    1. Argue that no all-reduce can take less than $S/\beta$, whatever the
+       switches do.
+    1. What bus bandwidth does a benchmark report for an all-reduce that
+       reaches this bound on $G$ ranks, and what is its limit for large $G$?
+    1. A cluster of 16 ranks with links of 25 GB/s reports a bus bandwidth
+       of 47 GB/s for the all-reduce and of 24 GB/s for the all-gather.
+       Which algorithm ran the all-reduce? Why can a switch that adds not
+       help an all-gather?
+   :exlabel:`ex_lm_hw_coll-in-network`
+
+1. **Rails.** Consider the hierarchical all-reduce on $n$ nodes of $g$ GPUs
+   with no latency and with links inside a node that are much faster than
+   the NICs.
+    1. Show that each NIC carries $2(n-1)S/(ng)$ bytes per direction, and
+       derive the ratio $(G-1)/(n-1)$ to a ring through one NIC per node.
+    1. Suppose that a node has a single NIC. Derive the ratio for this
+       case and evaluate it for two nodes of eight. The cell of the text
+       printed 1.6 for this configuration. What accounts for the
+       difference?
+    1. Now put the latency back. Count the sequential steps of the ring,
+       of NCCL's tree and of the hierarchical all-reduce with a ring as its
+       middle stage, on 2 nodes of 8 and on 16 nodes of 8. How would you
+       change the middle stage for the larger cluster?
+   :exlabel:`ex_lm_hw_coll-rails`
+
+1. **A crossover from two fits.** Use the table of fits of the text: for
+   Ring/LL, $\alpha = 33$ µs and $\beta = 2.31$ GB/s with the interval 2.21
+   to 2.42; for Ring/Simple, $\alpha = 38$ µs and $\beta = 2.34$ GB/s.
+    1. Reproduce the predicted crossover of about 600 KiB from the formula
+       for $S_\times$, with $\phi = 1.5$.
+    1. Evaluate the prediction with Ring/LL's $\beta$ at either end of its
+       interval. What can the fits say about the crossover?
+    1. Propose a way of locating the crossover that does not pass through
+       $\alpha$ and $\beta$, and say which noise limits it. How would you
+       arrange the runs so that slow drifts of the machine cancel?
+   :exlabel:`ex_lm_hw_coll-fits`
+
+1. [code] **Chunks.** Run `sim_collective` for the tree on 16 ranks at
+   $S = 100\,S_b$, with 10, 100 and 1,000 chunks per half.
+    1. How does the deviation from :eqref:`eq_lm_hw_tree_time` depend on the
+       number of chunks?
+    1. A chunk can be forwarded only after it has arrived completely.
+       Estimate the time this adds on a path of $d$ hops with $C$ chunks per
+       half, and compare the estimate with your three runs.
+    1. In a real library a chunk is not free: each needs its own flag or its
+       own update of a counter. Which of NCCL's protocols has the smallest
+       unit, and what does your estimate suggest about why that protocol
+       suits small messages?
+   :exlabel:`ex_lm_hw_coll-chunks`
+
+1. [code] **Channels.** The variables `NCCL_MIN_NCHANNELS` and
+   `NCCL_MAX_NCHANNELS` bound the number of channels, and they are read
+   when a process group is created.
+    1. On a machine whose bandwidth is limited by the copies of NCCL's
+       kernels, as on the box, should more channels speed up an all-reduce
+       of 256 MiB? Should they speed up one of 4 KiB? Write down your
+       predictions and your reasons.
+    1. Time both all-reduces on all of your GPUs with the number of
+       channels fixed at 1, 2, 4 and 8, and compare with your predictions.
+    1. Run `d2l.nccl_info` and compute from its table the size at which the
+       tuner changes from its pair for small messages to its pair for large
+       ones. Does the choice that the log reports change there?
+   :exlabel:`ex_lm_hw_coll-channels`
+
+1. [code] **A collective beside a computation.** On two GPUs, let one
+   process group run all-reduces of 64 MiB in a loop, started with
+   `async_op=True`, while the same processes multiply two matrices of
+   $4{,}096 \times 4{,}096$ numbers in bf16 in a second loop.
+    1. Measure the rate of each loop alone and of both together. Which of
+       the two slows down more?
+    1. Repeat with the number of channels fixed at 1 and at 4 (see the
+       previous exercise). What does a channel take from the matrix
+       product?
+    1. What does the result imply for a training step that hides its
+       all-reduces behind the backward pass?
+   :exlabel:`ex_lm_hw_coll-overlap`
+
+1. **An all-reduce for a single NIC.** This exercise is open. A cluster has
+   nodes of eight GPUs with fast links inside a node and one NIC per node.
+    1. With `hier_allreduce` the eight slices of a node queue for the NIC.
+       Design an all-reduce in which the node first reduces to as few bytes
+       as possible, count its steps and the bytes through the NIC, and
+       compare both with a flat ring and with `hier_allreduce` on one
+       rail.
+    1. Write your design with `torch.distributed` and check it against a
+       sum on the CPU, as the text did. On a single machine you can test
+       its correctness with gloo groups. What can such a test say about
+       its speed, and what can it not say?
+    1. This part needs such a cluster. Compare your design with NCCL's
+       default there, and read in NCCL's log which algorithm the default
+       ran.
+   :exlabel:`ex_lm_hw_coll-one-nic`
+
+<!-- slides -->
+
+::: {.slide}
+::: {.cover}
+[Dive into Deep Learning · §22.7]{.kicker}
+
+Collective Communication at Scale<br>**ring and double binary tree · hierarchical and in-network reduction · protocols · channels · NCCL's tuner**
+:::
+:::
+
+::: {.slide title="One Call, Several Ways to Run It"}
+[The question]{.kicker}
+
+`all_reduce` is one call. Behind it NCCL picks an algorithm and a protocol
+anew for every message, by its size and by the wiring of the machine. Two
+observations on four RTX 4090 cards in one PCIe server:
+
+@!collectives-opening
+
+::: {.d2l-note}
+The library chooses, its choice is not always the fastest, and it decides
+from a description of the machine that is wrong by a factor of ten. Which
+alternatives does it have, and does it choose well?
+:::
+:::
+
+::: {.slide title="Counting Steps and Bytes"}
+[The method]{.kicker}
+
+Time of a collective = sequential steps $\times$ latency $\alpha$ of a step
+$+$ bytes on the busiest link $/$ rate $\beta$ of that link. $G$ ranks are
+$n$ nodes of $g$ GPUs, and every rank contributes $S$ bytes.
+
+| algorithm | sequential steps | bytes on the busiest link | suits |
+|---|---|---|---|
+| ring | $2(G-1)$ | $2(G-1)S/G$ | few ranks, large messages |
+| double binary tree | $2d$, with $d \approx \log_2 G$ | $2S$ | many ranks, small messages |
+| hierarchical | $2(g-1) + 2(n-1)$ | $S/g$ per NIC | nodes with fast links inside |
+| in the network | 1 | $S$ | switches that can add |
+:::
+
+::: {.slide title="The Ring: Fewest Bytes, Most Steps"}
+[Algorithm 1]{.kicker}
+
+Reduce-scatter and all-gather, $G-1$ steps each, and $S/G$ bytes per rank
+in every step:
+
+$$T_\textrm{ring} = 2(G-1)\,\alpha + \frac{2(G-1)}{G}\,\frac{S}{\beta}$$
+
+- **Bytes:** no rank sends more than $2S$, however many ranks there are.
+  When the GPUs do the adding themselves, no algorithm sends fewer.
+- **Steps:** 6 on four GPUs and 2,046 on 1,024 GPUs. At 10 µs per step the
+  first 20 ms pass whatever the size of the message.
+
+::: {.d2l-note .rule}
+The ring's bandwidth term is optimal and its latency term grows with the
+number of ranks.
+:::
+:::
+
+::: {.slide title="From One Tree to Two"}
+[Algorithm 2]{.kicker}
+
+- **A plain tree** reduces up and broadcasts down in $2d$ steps, but every
+  hop carries the whole message: $2d\,S/\beta$.
+- **Pipelining** forwards the message in chunks. The busiest rank, one with
+  two children, moves $3S$ bytes per direction, and a leaf only $S$.
+- **A second tree** exchanges the roles, and each tree carries one half:
+  $\tfrac{3}{2}S + \tfrac{1}{2}S = 2S$ per rank.
+
+$$T_\textrm{tree} = 2d\,\alpha + \frac{2S}{\beta}$$
+
+::: {.d2l-note .rule}
+NCCL's tree is a chain inside a node and binary across nodes:
+$d = (g-1) + \lceil \log_2 n \rceil$.
+:::
+:::
+
+::: {.slide title="NCCL's Two Trees on Eight Ranks"}
+[A concrete case]{.kicker}
+
+The second tree is the mirror image of the first, with rank $7 - r$ in the
+place of rank $r$. Every leaf of one tree is an inner rank of the other, so
+no link idles.
+
+| rank | in the first tree | in the second tree |
+|---|---|---|
+| 0 | root | leaf below 1 |
+| 4 | only child of 0 | leaf below 5 |
+| 2 and 6 | children of 4 | leaves below 1 and 5 |
+| 1 and 5 | leaves below 2 and 6 | children of 3 |
+| 3 | leaf below 2 | only child of 7 |
+| 7 | leaf below 6 | root |
+:::
+
+::: {.slide title="Ring or Tree: the Crossover"}
+[Derivation]{.kicker}
+
+$T_\textrm{ring} - T_\textrm{tree} = 2\alpha\,(G-1-d) - 2S/(G\beta)$: the
+tree saves steps, the ring saves one part in $G$ of the bytes. The tree is
+faster below
+
+$$S^* = G\,\alpha\beta\,(G-1-d)$$
+
+- $\alpha\beta$ is the message whose bytes take as long as its latency, and
+  $G-1-d$ counts the steps saved in each direction.
+- $S^*$ grows about as $G^2$. For 16 ranks, 10 µs and 25 GB/s:
+
+@!collectives-closed-forms
+:::
+
+::: {.slide title="A Ring Is a Convoy"}
+[Two kinds of link]{.kicker}
+
+Every step of a ring waits for its slowest edge. On two nodes of eight
+GPUs, 14 edges run inside a node and 2 through NICs, and the two set the
+pace. The hierarchical all-reduce has three stages:
+
+1. reduce-scatter inside each node, over the fast links;
+2. an all-reduce of slice $i$, $S/g$ bytes, among the GPUs with number $i$
+   of all nodes, each on its own NIC and rail;
+3. all-gather inside each node.
+
+$$T_\textrm{hier} = 2(g-1)\Bigl(\alpha_\textrm{in} + \frac{S}{g\,\beta_\textrm{in}}\Bigr) + 2(n-1)\Bigl(\alpha_\textrm{out} + \frac{S}{g\,n\,\beta_\textrm{out}}\Bigr)$$
+:::
+
+::: {.slide title="Rails, and Adding before Sending"}
+[The hierarchical all-reduce in numbers]{.kicker}
+
+One all-reduce of 1 GB on two nodes of eight GPUs: NICs of 25 GB/s, 10 µs
+per step, and inside a node the quoted 300 GB/s of NVLink 3. Computed, not
+measured.
+
+@!collectives-hier-forms
+
+::: {.d2l-note}
+Without latency and with instant links in the node the gain is
+$(G-1)/(n-1)$: the $g$ NICs work in parallel, and a node sends its sum
+once, $S$ over eight NICs against $\tfrac{15}{8}S$ through the ring's one.
+:::
+:::
+
+::: {.slide title="Reduction in the Network"}
+[Algorithm 4]{.kicker}
+
+- The ring is optimal only as long as GPUs alone can add. A switch that
+  adds does better: every GPU sends its $S$ bytes once and receives the
+  sum once.
+- InfiniBand switches offer this as SHARP, and NVSwitch as the algorithm
+  that NCCL calls NVLS.
+
+$$T_\textrm{net} = \alpha + \frac{S}{\beta}$$
+
+::: {.d2l-note .warn}
+Bus bandwidth multiplies $S/t$ by $2(G-1)/G$ so that a ring reads as the
+rate of its links. For a reduction in the network it reports 47 GB/s on
+links of 25: correct, and not a measurement of a link.
+:::
+:::
+
+::: {.slide title="The All-to-All Meets the Rails"}
+[A detour that is shorter]{.kicker}
+
+- In an all-to-all across nodes, the share $g/G$ of a GPU's bytes stays in
+  its node and the rest leaves through its NIC.
+- GPU $i$ of one node and GPU $j$ of another sit on different rails, so
+  their message has to change rails somewhere.
+- **In the network:** in the upper level of switches, where the rails
+  meet.
+- **In the node (PXN):** the sender hands the bytes over NVLink to GPU $j$
+  of its own node, whose NIC is on the right rail. The message then stays
+  on one rail.
+:::
+
+::: {.slide title="Checking the Formulas by Simulation" layout="tall-output"}
+[Message by message]{.kicker}
+
+One ideal switch, a sending and a receiving port of rate $\beta$ per rank,
+$\alpha$ per message, 1,000 chunks per half. Sizes around the tree's
+balance size $S_b = d\,\alpha\beta$; deviation from the formula in percent.
+
+@!collectives-simulator
+
+::: {.d2l-note}
+The formulas hold where one term dominates. At the balance size the tree
+is up to a quarter faster than its formula, for a reason not yet isolated.
+:::
+:::
+
+::: {.slide title="Protocols: How a Receiver Knows"}
+[Three conventions]{.kicker}
+
+A receiver polls a buffer that the sender writes, and nothing tells it when
+the bytes are complete. A protocol does. It sets the latency of a step, so
+$\alpha$ belongs to a pair such as Ring/LL.
+
+::: {.d2l-note .warn}
+`NCCL_PROTO` can force LL128 where NCCL disables it. That can corrupt data.
+:::
+
+| protocol | unit on the link | data in a unit | latency | enabled |
+|---|---|---|---|---|
+| Simple | a block, then a counter after a fence | all of it | highest | everywhere |
+| LL | a line of 8 bytes, one store | 4 bytes, one half | lowest | everywhere |
+| LL128 | a line of 128 bytes, one store | 120 bytes, 15/16 | low | only over NVLink |
+:::
+
+::: {.slide title="A Collective Is a Kernel"}
+[Channels, buffers and SMs]{.kicker}
+
+- NCCL launches a kernel on every GPU. Its threads run on the SMs: they
+  load from the tensor and the incoming buffer, add, and store into the
+  outgoing buffer.
+- A **channel** is one copy of the algorithm, with its own ring order or
+  trees, its own slice of the message, its own buffers and its own block of
+  threads.
+- More channels move more bytes per second and leave fewer SMs and less
+  memory bandwidth for the backward pass. Small messages get few channels.
+
+::: {.d2l-note .warn}
+Communication that overlaps with computation is therefore not free.
+:::
+:::
+
+::: {.slide title="NCCL's Own Account of the Box" layout="tall-output"}
+[NCCL_DEBUG=INFO, condensed]{.kicker}
+
+@!collectives-debug-header
+
+::: {.d2l-note}
+Shared host memory as transport; a tree that is a chain inside one node, so
+$d = G-1$ and $S^* = 0$ there; LL128 disabled without NVLink; Ring/LL
+credited with half the bandwidth of Ring/Simple.
+:::
+:::
+
+::: {.slide title="The Tuner Is a Table"}
+[How NCCL chooses]{.kicker}
+
+- When a process group is created, NCCL explores the PCIe tree, the
+  NVLinks and the NICs, and fills in a latency and a bandwidth for every
+  pair of algorithm and protocol. It times nothing: the entries come from
+  constants per class of link and per protocol.
+- At every call it takes the pair with the smallest
+  latency $+$ size $/$ bandwidth.
+- **By hand:** Ring/LL at 13 µs and 8 GB/s, Ring/Simple at 43 µs and 16
+  GB/s, in bytes of message per second. They cross at
+  $30\ \mu\textrm{s} \times 16\ \textrm{GB/s} = 480$ kB.
+
+::: {.d2l-note .warn}
+The table is a model: 24 GB/s of bus bandwidth assumed for Ring/Simple, 2.4
+delivered.
+:::
+:::
+
+::: {.slide title="Forcing Every Pair"}
+[Testing the tuner]{.kicker}
+
+::: {.cols .vc}
+::: {.col}
+- `NCCL_ALGO` and `NCCL_PROTO` force a pair. Four cards, 8 bytes to 256
+  MiB, time relative to the default.
+- **Left:** every forced pair takes 1.3 to 1.6 times as long, even the
+  pair the default uses. Forcing changes more than the pair.
+- **Right:** all pairs within a tenth of the default.
+- **Middle:** the pairs differ. Dashed curves are LL128, which NCCL
+  disables here.
+:::
+
+::: {.col .fig .big}
+@!collectives-forced-pairs[out=2]
+:::
+:::
+:::
+
+::: {.slide title="One Latency and One Rate per Pair" layout="tall-output"}
+[Fits]{.kicker}
+
+@!collectives-fit-pairs
+
+::: {.d2l-note}
+Every pair settles at 2.1 to 2.5 GB/s: the path limits, not the protocol.
+The crossover is at 87 KiB, and the fits predict 600. The difference of two
+nearly equal lines predicts nothing.
+:::
+:::
+
+::: {.slide title="Is the Default Right?"}
+[The verdict]{.kicker}
+
+Forced against forced: the copy of NCCL's own choice against the best other
+enabled pair, in units of noise (deviation between runs, cost of forcing,
+at least 2%).
+
+@!collectives-tuner-verdict
+
+::: {.d2l-note}
+The tuner was wrong about nearly every number in its table and right about
+24 of 26 decisions. A decision needs only the ranking, and the ranking is
+wrong only between the true crossover and the assumed one.
+:::
+:::
+
+::: {.slide title="The Hierarchical All-Reduce in Three Calls"}
+[torch.distributed]{.kicker}
+
+Two kinds of process group: the ranks of one node, and the ranks that share
+a rail.
+
+@-collectives-hier-code[9-20]
+
+::: {.d2l-note}
+The groups may use different libraries. A CUDA tensor crosses a gloo group
+through a copy in pinned host memory.
+:::
+:::
+
+::: {.slide title="Two Emulated Nodes on the Box" layout="tall-output"}
+[What one machine can show]{.kicker}
+
+Pairs of cards as nodes with NCCL inside, gloo over loopback between them.
+Not a data-center network.
+
+@!collectives-hier-run
+
+::: {.d2l-note .warn}
+Correct sums, 1.4 times faster than all-gloo, slower than plain NCCL. Gloo
+is slow by latency, not by bandwidth: this is not the effect of rails.
+:::
+:::
+
+::: {.slide title="Pending: Two Nodes with RDMA"}
+[Predictions to check]{.kicker}
+
+Not run yet: two nodes of eight A100 GPUs with one RDMA NIC per GPU. No
+number of the box stands in for theirs.
+
+| quantity | prediction | what would contradict it |
+|---|---|---|
+| crossover of forced Ring and forced Tree on 16 ranks | within a factor of two of $S^*$ with the fitted $\alpha$ and $\beta$; 28 MB for the example values | no crossover, or one at a few hundred kB |
+| three calls against the default, all NICs | about equal at large sizes | a clear gap either way |
+| hierarchical against a flat ring, one NIC per node | the gain falls from about 7 to under 2 | no drop: read in the log what the default ran |
+:::
+
+::: {.slide title="Check: Steps, Tables and Bus Bandwidth"}
+[Check]{.kicker}
+
+1. 64 ranks in 8 nodes of 8, with $\alpha = 10$ µs and $\beta = 25$ GB/s.
+   What is $d$ for NCCL's tree, and what is $S^*$?
+2. A tuner's table credits pair A with 10 µs and 5 GB/s and pair B with 40
+   µs and 20 GB/s. At which message size does it change from A to B?
+3. On 16 ranks with links of 25 GB/s a benchmark reports a bus bandwidth
+   of 47 GB/s for the all-reduce. Is the benchmark broken?
+
+::: {.fragment .fade-up}
+::: {.d2l-note}
+**Answers.** (1) $d = 7 + 3 = 10$ and
+$S^* = 64 \times 250\ \textrm{kB} \times 53 = 848$ MB.
+(2) $30\ \mu\textrm{s} / (1/5 - 1/20)\ \textrm{s/GB} = 200$ kB.
+(3) No: a reduction in the network reports $\tfrac{15}{8} \times 25$ GB/s.
+:::
+:::
+:::
+
+::: {.slide title="Summary: Algorithm, Protocol and Tuner"}
+[Takeaways]{.kicker}
+
+| question | answer | numbers |
+|---|---|---|
+| What sets the time of a collective? | steps times latency, plus bytes on the busiest link over its rate | ring: $2(G-1)$ steps; tree: $2d$ |
+| Ring or tree? | the tree below $S^* = G\alpha\beta(G-1-d)$ | 28 to 44 MB for 16 ranks (example) |
+| Two kinds of link? | add inside the node, send $S/g$ per NIC | up to $(G-1)/(n-1)$ over a ring through one NIC |
+| What does a protocol set? | the latency of a step and the share of data | LL one half, LL128 15/16, Simple all |
+| How does NCCL choose? | the minimum over a table that models the machine | the table changes at 470 KiB, the pairs at 87 |
+| Is its choice right on the box? | within noise at 24 of 26 sizes | 15% slower near 128 KiB |
+:::

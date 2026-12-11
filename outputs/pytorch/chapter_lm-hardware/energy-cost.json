@@ -1,0 +1,219 @@
+{
+  "schema": 1,
+  "source": "chapter_lm-hardware/energy-cost.md",
+  "framework": "pytorch",
+  "provenance": {
+    "framework_version": "torch==2.11.0",
+    "d2l_lib_fingerprint": "sha256:e6f98b41f13058fe031f0ded5bc672c4117257b84fcc47894e86ff94649c9b06",
+    "venv": "lm",
+    "packages": {
+      "transformers": "transformers==5.22.2"
+    },
+    "max_inline_bytes": 0
+  },
+  "cells": {
+    "energy-cost-imports": {
+      "code_fingerprint": "sha256:8a0aa9231c4f1dc0ea6f972c462d387fea4e5f75503e6a4f67819f9291e2aa89",
+      "kind": "text",
+      "outputs": []
+    },
+    "energy-cost-extras": {
+      "code_fingerprint": "sha256:b8f98b6fa13e955dc8792edf09d10d036dba4b89f2a389b08697e4fe5121b065",
+      "kind": "text",
+      "outputs": []
+    },
+    "energy-cost-idle-and-peak": {
+      "code_fingerprint": "sha256:7c0d69ff3a8728e0a867434ec48f6a1071c126a466f0f0ba71b18436727b75d6",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "           workload   W SM MHz clock-event reasons\nidle (context open)  64  2,580                none\n      decode, b = 1 193  2,760                none\n      matmul 8192^3 448  2,505        SW power cap\npower.draw (NVML, 1 s average) at 10 Hz; power limit 450 W\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (matrix product, 3 s) on another RTX 4090: 2 points, largest\n  difference 2%\n"
+        }
+      ]
+    },
+    "energy-cost-dvfs-fit-def": {
+      "code_fingerprint": "sha256:9c2ea86c75f6d166df5c0034071a0a4293f297cfa75432bbd4036b547961512f",
+      "kind": "text",
+      "outputs": []
+    },
+    "energy-cost-dvfs": {
+      "code_fingerprint": "sha256:35e594944b0f07d1ff20b4348cdc5df09d169f34a21208ffd57578ee4d0e3c5a",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "fit to the clock as run: P_s = 168 W, k = 16.2 W/GHz^3; power within 1.0% across processes\nf* = 1.73 GHz, 1.2 steps below the least energy per FLOP at the 2.10 GHz lock (step 0.30 GHz)\npower steepens above 2.10 GHz (1.8x the slope below): the least energy sits at it\nleft out of the fit: the 0.60 GHz lock, which ran at about 0.74 GHz (its rate per GHz)\nbelow its lock (power cap), GHz: 2.70 -> 2.56, 3.00 -> 2.56\ncommitted sweep on the RTX 4090 (3 processes); a notebook never locks clocks\nA100 PCIe 40 GB: campaign C-T2 not run yet\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "energy-cost/energy-cost-dvfs-1.svg",
+          "bytes": 51750,
+          "sha256": "sha256:5980ef94db14ff9e98e110ec6131182832259d3813f84f3e808569f60613684b"
+        }
+      ]
+    },
+    "energy-cost-clock-sweep-def": {
+      "code_fingerprint": "sha256:9ecd5f82bf089ec7cbfa0dd487040bfd25f30ad1efba0ecda286d3caa28766a1",
+      "kind": "text",
+      "outputs": []
+    },
+    "energy-cost-clock-effect": {
+      "code_fingerprint": "sha256:e478deabb2baa5815b933ef8b0d9f36de4581d6bac62d34148621561b2c066ba",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "clock MHz train MHz train W train ms train x train noise decode ms decode x decode noise\n    3,000     2,805     357    159.8   1.004       0.008      3.42    1.002        0.002\n    2,700     2,700     323    162.4   1.020       0.008      3.51    1.028        0.001\n    2,400     2,400     255    173.0   1.087       0.008      3.76    1.101        0.001\n    2,100     2,100     227    186.3   1.170       0.008      4.07    1.193        0.002\n    1,800     1,800     209    205.3   1.290       0.009      4.51    1.320        0.001\n    1,500     1,500     187    237.5   1.492       0.008      5.25    1.537        0.001\n    1,200     1,200     167    274.2   1.722       0.013      5.92    1.734        0.002\n      900       900     145    335.8   2.109       0.015      6.99    2.047        0.001\n      600       600     130    393.0   2.469       0.013      7.96    2.332        0.002\nx: step time over the default clocks' (training 159 ms at 2,805 MHz, decode 3.41 ms)\nnoise: the larger of 5 x the larger median absolute deviation and the spread across processes\nthe 600 MHz lock ran the SM at about 736 MHz (the product's rate), not as reported\ndecode at b = 1 slows beyond its noise at every lowered clock\n"
+        }
+      ]
+    },
+    "energy-cost-cap-effect": {
+      "code_fingerprint": "sha256:c18bbb55669cbd12dd7e913222fb4b0cd85ec8ce9d80dd13d7d063740b91da54",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "cap W train MHz train W train ms train x train noise decode ms decode x decode noise\n  450     2,805     357    159.9   1.000       0.011      3.42    1.000        0.001\n  375     2,790     351    160.3   1.003       0.011      3.42    0.998        0.002\n  300     2,625     297    166.1   1.039       0.020      3.42    0.999        0.002\n  225     1,935     223    194.2   1.214       0.060      3.42    1.000        0.002\n  150       915     151    321.2   2.009       0.032      3.64    1.063        0.022\ncaps at the default clocks; x against the 450 W default limit, run with the caps\ndrift: the 450 W cap against the default run: training 1.004x, decode 1.003x (beyond noise)\ndecode at b = 1 within its noise down to a 225 W cap; the training step there takes 1.21x as long\n"
+        }
+      ]
+    },
+    "energy-cost-energy-per-token-def": {
+      "code_fingerprint": "sha256:e7dfd302eadf0f3321b94edaeda648b1d7671e690e728a68a4513a93fb60b6b6",
+      "kind": "text",
+      "outputs": []
+    },
+    "energy-cost-decode-energy": {
+      "code_fingerprint": "sha256:be482bd526c2e3f6dc925f4e360966e2afebd8a42cdba69acdae6dd31713858c",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "L = 512: 0.67 J/token at b = 1, 0.036 at b = 64\npower 190 W at b = 1, 270 W at b = 64 (x1.4); tokens/s x27\ncut by capacity, (b, L): (128, 2,048)\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (J/token at b = 1, 64) on another RTX 4090: 2 points, largest\n  difference 8%\nL = 512: knee at b = 20; d log(J/token) / d log b -0.84 below, -0.32 above\nL = 2,048: knee at b = 5; d log(J/token) / d log b -0.82 below, -0.22 above\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "energy-cost/energy-cost-decode-energy-1.svg",
+          "bytes": 42477,
+          "sha256": "sha256:dc258a56bf7c3c0e653433a6b453dc0d840af00a95d25eb8d692745d18fad6b0"
+        }
+      ]
+    },
+    "energy-cost-train-energy": {
+      "code_fingerprint": "sha256:291a6d355f4a05179b39fa74d3bface2efddd293be8d8abf550336df19ae797f",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "tokens/step accum tokens/s   W J/token  MFU\n      8,192     1   50,606 364  0.0072 0.36\n     32,768     4   51,678 365  0.0071 0.37\nMFU: of the 165 TFLOP/s bf16 datasheet peak, causal attention counted at half\nenergy counter's J/token: within 0.1% of the trace's W / (tokens/s)\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (training steps, 3 s) on another RTX 4090: 2 points, largest\n  difference 9%\n"
+        }
+      ]
+    },
+    "energy-cost-prices": {
+      "code_fingerprint": "sha256:8bd803d3590330bd8d632d92b06b3250864c532ed898f311198ff4910f900899",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                       item  value      unit       kind age (d)\n   rent A100 PCIe 40 GB (2)   1.86 USD/GPU-h      quote      15\n    rent A100 SXM 80 GB (3)   2.48 USD/GPU-h      quote      15\n          rent H100 SXM (3)   4.89 USD/GPU-h      quote      15\n              rent B200 (3)   7.99 USD/GPU-h      quote      15\n          rent RTX 4090 (1)  0.340 USD/GPU-h      quote      15\nbuy 4-card server, RTX 4090 12,000       USD assumption      15\n          buy GPU, H100 SXM 25,000       USD      quote      15\n                electricity  0.143   USD/kWh      quote      15\n                        PUE   1.54     ratio assumption      15\n    ops owned box, RTX 4090 0.0500 USD/GPU-h assumption      15\n   ops datacenter, H100 SXM  0.300 USD/GPU-h assumption      15\n                       life 35,040         h assumption      15\n"
+        }
+      ]
+    },
+    "energy-cost-cost-defs": {
+      "code_fingerprint": "sha256:cb28b662a81cc27aa6522bd16a1b27a213e9757c59d8bb513e039ba3ceea46cd",
+      "kind": "text",
+      "outputs": []
+    },
+    "energy-cost-six-nd": {
+      "code_fingerprint": "sha256:3243844a6be470e179d2da5d27ee810c2e042de0ecda21134e053475372068ca",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "6 N D at N = 1e9, D = 1e12, MFU 0.4, H100: 4,211 GPU-hours\n"
+        }
+      ]
+    },
+    "energy-cost-train-cost": {
+      "code_fingerprint": "sha256:d84761ca4fbcae6e49f1e6ce0fa008b47c88772a26992b9f34b67037b5a93c54",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "    model           chip  mfu                         source $/M tok\nreference       RTX 4090 0.43       4 x RTX 4090, chapter 21 0.00174\n Qwen3-8B       RTX 4090 0.71      1 x RTX 4090, upper bound  0.0458\n Qwen3-8B A100 SXM 80 GB 0.40 stated; chapter 23 measures it   0.313\n Qwen3-8B       H100 SXM 0.40 stated; chapter 23 measures it   0.194\n Qwen3-8B           B200 0.40 stated; chapter 23 measures it   0.140\ngoodput g = 0.90 (stated; chapter 23 measures it)\n"
+        }
+      ]
+    },
+    "energy-cost-serve-cost": {
+      "code_fingerprint": "sha256:6f663f57c3f8e3d48758a491a83639b2f23f2954071303b4273c2f3c0852cc7e",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": " b tok/s per user tok/s per GPU $/M tok\n 1             52            52    3.64\n 4             46           185    1.02\n16             38           613    0.31\nprefill of 2,048-token prompts: $0.020 per M tokens, $0.010 at 50% cache hits\n"
+        }
+      ]
+    },
+    "energy-cost-owned-def": {
+      "code_fingerprint": "sha256:44e9339da9293d4c25d8fb288627a806b2b971fed85acb6ec4ed19779dc602aa",
+      "kind": "text",
+      "outputs": []
+    },
+    "energy-cost-owned-rented": {
+      "code_fingerprint": "sha256:858aca91d462ec03d898956e79c1f73a9a26724623893ea13c3e01ea0482a09a",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "RTX 4090 (box): u* = 0.69, 90% of draws in 0.48-1.05\nH100 SXM: u* = 0.24, 90% of draws in 0.17-0.37\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "energy-cost/energy-cost-owned-rented-1.svg",
+          "bytes": 46460,
+          "sha256": "sha256:0319469ee50e6f8f11e845d017cc8f62b1ede5aa8078a339a4d96b3d584e1709"
+        }
+      ]
+    },
+    "energy-cost-units": {
+      "code_fingerprint": "sha256:bdb4f187de833493ed33dbe00495036b059fed97628e03b7ce3e846af8d1f887",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "units: USD per token (x 1e6) and per hour; u* a pure number\n"
+        }
+      ]
+    }
+  }
+}

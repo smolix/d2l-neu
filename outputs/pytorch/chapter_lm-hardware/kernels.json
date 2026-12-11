@@ -1,0 +1,217 @@
+{
+  "schema": 1,
+  "source": "chapter_lm-hardware/kernels.md",
+  "framework": "pytorch",
+  "provenance": {
+    "framework_version": "torch==2.11.0",
+    "d2l_lib_fingerprint": "sha256:f4838eaa9f37dec2d5d3f1a1d8ae5be37dabc622b751b9ac86106410531950ac",
+    "venv": "lm",
+    "packages": {
+      "transformers": "transformers==5.22.2"
+    },
+    "max_inline_bytes": 0
+  },
+  "cells": {
+    "kernels-imports": {
+      "code_fingerprint": "sha256:8a0aa9231c4f1dc0ea6f972c462d387fea4e5f75503e6a4f67819f9291e2aa89",
+      "kind": "text",
+      "outputs": []
+    },
+    "kernels-extras": {
+      "code_fingerprint": "sha256:73fd0b3ebe6b331f19fe9bcab91b0525d214c54d2d256dde48862aee5f39f7e6",
+      "kind": "text",
+      "outputs": []
+    },
+    "kernels-shapes": {
+      "code_fingerprint": "sha256:dee78800a54a25b5b037fe84962496cf2da019e98d949852b3520ef8abbe4750",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "L2 of this GPU: 72 MiB\n           B   H H_kv  d_h K+V per head (MiB) of L2\nreference  8  12    4   64                  1  1.4%\nQwen3-8B   1  32    8  128                  2  2.8%\n"
+        }
+      ]
+    },
+    "kernels-chunked-attention": {
+      "code_fingerprint": "sha256:bd0b1ba894f91d9626edf8490a4c950191a96ccd870232eaa07d67d99c084b7d",
+      "kind": "text",
+      "outputs": []
+    },
+    "kernels-three-ways": {
+      "code_fingerprint": "sha256:415da4353f568c114a723659d4c3848f94da77e5bce082ff8fee9063a27a97f2",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "            ms TFLOP/s* kernels per call\nchunked    105     1.96              167\ncompiled  18.4     11.2               19\nSDPA      1.41      146                1\n* useful causal FLOPs per call: 2 B H N^2 d_h\nSDPA ran flash_fwd_kernel (the FLASH_ATTENTION backend)\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (attention) on RTX 4090: 2 points, largest difference 1%\n"
+        }
+      ]
+    },
+    "kernels-tile-roof-def": {
+      "code_fingerprint": "sha256:d0564b126d17a9d5e3312795c6673e4958ce10ed180bb022260f05f6570d82f1",
+      "kind": "text",
+      "outputs": []
+    },
+    "kernels-tile-roof": {
+      "code_fingerprint": "sha256:ac6aeb127bc5fe83c9cdac5ac4430d201629269b8ab4ee9b7da0713b7caeb38c",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "64 x 64 tile: 32 FLOP per byte\n128 x 128 tile: 64 FLOP per byte\n256 x 256 tile: 128 FLOP per byte\n512 x 512 tile: 256 FLOP per byte\n                ridge FLOP/B T >= bR accumulator KiB register KiB/SM\nRTX 4090                 164     328             420             256\nA100 PCIe 40 GB          201     402             631             256\n"
+        }
+      ]
+    },
+    "kernels-gemm-shapes-def": {
+      "code_fingerprint": "sha256:05a7846a46aefe6f6ab5ee577b25c825a70090fb29f8885704edeeb991aa5bab",
+      "kind": "text",
+      "outputs": []
+    },
+    "kernels-gemm-shapes": {
+      "code_fingerprint": "sha256:5f692aca6b351763ae68ce7583c6170f77e89476d9bc6f84cb51bec0f939536d",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                         N       K  GFLOP* FLOP/B, M=1 FLOP/B, M=4,096\nreference QKV        1,280     768     145         1.0             430\n          out          768     768    87.0         1.0             351\n          gate-up    4,096     768     464         1.0             559\n          down         768   2,048     232         1.0             492\n          head      32,768     768     206         1.0             634\nQwen3-8B  QKV        6,144   4,096   7,420         1.0           1,536\n          out        4,096   4,096   4,950         1.0           1,365\n          gate-up   24,576   4,096  29,700         1.0           1,890\n          down       4,096  12,288  14,800         1.0           1,755\n          head     151,936   4,096   5,100         1.0           2,021\n* all layers (the head once), M = 4,096 tokens\n"
+        }
+      ]
+    },
+    "kernels-shape-sweep": {
+      "code_fingerprint": "sha256:6d34f47af293227a3ea7b0cac3e8b727cd8ed23d09272ca91623f5e4dcbdad58",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (matmul shapes) on RTX 4090: 4 points, largest difference 8%\nslowest point: head at M = 4,096, 109 TFLOP/s (median of the sweep 166)\ncuBLAS kernels of the head product on this GPU:\n  M = 4,096: ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_tn\n  M = 2,048: ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_tn\ndatasheet line: 2.52 GHz boost clock; SM clock in the sweep 2.49-2.79 GHz\nA100 PCIe 40 GB: campaign C-T2 not run yet\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "kernels/kernels-shape-sweep-1.svg",
+          "bytes": 41665,
+          "sha256": "sha256:05d63facc5530a9f409ce9038db0c388fb5dc6a9d6b854ff17fa6a6912653965"
+        }
+      ]
+    },
+    "kernels-sawtooth": {
+      "code_fingerprint": "sha256:741e4cab05eecc479a4f099602544cbcadf94def5dd47a9b58263d9724bb4093",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "cuBLAS: 159-178 TFLOP/s\nTriton 128 x 128: 115-163 TFLOP/s, saw-tooth period 512 columns (measured)\none wave: n_SM T_m T_n / M = 128 x 128 x 128 / 4,096 = 512 columns\ncuBLAS tiles by kernel name: 128 x 128, 128 x 64, 64 x 128\nlive check (saw-tooth) on RTX 4090: 3 points, largest difference 1%\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "kernels/kernels-sawtooth-1.svg",
+          "bytes": 34721,
+          "sha256": "sha256:ec1f00188aa869aba4184bb6f8a097e594751fa15eff307740622aa5098a54b7"
+        }
+      ]
+    },
+    "kernels-rmsnorm-kernel": {
+      "code_fingerprint": "sha256:6dffa63defe8da70a2695ee6f607a19e0cc5514a5a8571faad469738399a1d2c",
+      "kind": "text",
+      "outputs": []
+    },
+    "kernels-rmsnorm-formula": {
+      "code_fingerprint": "sha256:ab76a2c52b71c88df1fb493173f57f949b2200f45ca1d102b6c54165007df625",
+      "kind": "text",
+      "outputs": []
+    },
+    "kernels-rmsnorm-check": {
+      "code_fingerprint": "sha256:b9f9f2cff6614ddc27ea26b6d4b2717b103fee60d2fdf183fa33a001f80b9362",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "max abs error 1.9e-06 (tolerance 1e-05)\n                  us per call GB/s of DRAM read (950 GB/s) kernels\nTriton                  1,185  906                     95%       1\nformula                 4,076  263                     28%       6\nformula, compiled       1,190  902                     95%       1\nF.rms_norm              1,626  660                     69%       1\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (RMSNorm) on RTX 4090: 4 points, largest difference 1%\n"
+        }
+      ]
+    },
+    "kernels-flash-kernel": {
+      "code_fingerprint": "sha256:d840c7dd8d4d9b430d13f642a70a1c432748592d0d09b563bdc2d47ecf058da8",
+      "kind": "text",
+      "outputs": []
+    },
+    "kernels-flash-check": {
+      "code_fingerprint": "sha256:02afba5b87a0ae6f8f19299a339202509034cb4245954612e20e6185c1dd3910",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "reference: max |error| / max |output| = 2.1e-03 (band 0.02)\nQwen3-8B: max |error| / max |output| = 2.3e-03 (band 0.02)\n"
+        }
+      ]
+    },
+    "kernels-flash-sweep": {
+      "code_fingerprint": "sha256:7846622472f8eb82f10ece6d84e48214783428221b48402fe3446d88c56ab735",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                             TFLOP/s of SDPA\nreference 128 x 64, 4 warps      148    102%\n          64 x 128, 4 warps      147    101%\n          64 x 32, 4 warps       146    100%\n          64 x 64, 8 warps      67.6     46%\n          SDPA                   146    100%\n          compiled              11.2      8%\nQwen3-8B  128 x 128, 8 warps     133     92%\n          128 x 32, 4 warps      132     91%\n          128 x 64, 8 warps      131     91%\n          64 x 32, 8 warps      63.8     44%\n          SDPA                   144    100%\n          compiled              20.9     14%\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (attention kernels) on RTX 4090: 4 points, largest difference 1%\n"
+        }
+      ]
+    },
+    "kernels-spill": {
+      "code_fingerprint": "sha256:df58768ee85be3224caf19f8707949d3933360fbc7eb476a32cc98af751fdb79",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "           TF/s ref regs ref spills ref TF/s 8B regs 8B spills 8B\n64x32 w4        146      148          0     116     203         0\n64x32 w8       76.3      128          0    63.8     174         0\n64x64 w4        144      192          0    93.0     244         0\n64x64 w8       67.6      176          0    87.2     167         0\n64x128 w4       147      255          8     102     255         4\n64x128 w8      70.3      246          0    98.3     180         0\n128x32 w4       146      254          0     132     255        44\n128x32 w8       124      144          0     129     255         0\n128x64 w4       148      255         10     107     255       108\n128x64 w8       129      185          0     131     255        20\n128x128 w4      125      255        140    75.4     255       248\n128x128 w8      145      255          8     133     255        22\nregs: registers, spills: spilled 32-bit words per thread; %: of the shape's best\nref, block_q 128: fastest spill-free 128x32 w4 98%; spilling 1-99 words 98-100%, 100+ words 84%\n8B, block_q 128: fastest spill-free 128x32 w8 97%; spilling 1-99 words 99-100%, 100+ words 57-80%\n"
+        }
+      ]
+    },
+    "kernels-inductor-kernels": {
+      "code_fingerprint": "sha256:b7ea299ef7f1d102ac4cb8a06dbcdfd813b2032334718a2998c015f5c1f85b8a",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "19 launches per call, 5 distinct kernels:\n  8 x library GEMM, tile 256 x 128\n  8 x library GEMM, tile 64 x 64\n  2 x Inductor pointwise: maximum, sub, exp, div, mul\n  1 x Inductor reduction: masked_fill, amax, maximum, sub, exp, sum, div, mul\n"
+        }
+      ]
+    },
+    "kernels-a100-twin": {
+      "code_fingerprint": "sha256:07c460f6e931616c7900940d36f2630ccd1752a24dc84a112f53133c70bafec6",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "A100 PCIe 40 GB: campaign C-T2 not run yet\n"
+        }
+      ]
+    }
+  }
+}

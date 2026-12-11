@@ -1,0 +1,242 @@
+{
+  "schema": 1,
+  "source": "chapter_lm-hardware/memory-tiers.md",
+  "framework": "pytorch",
+  "provenance": {
+    "framework_version": "torch==2.11.0",
+    "d2l_lib_fingerprint": "sha256:5882b44395ecdff97bb920add38c1a8aa9eb271ee4fe55b6659fc3a4d6c9e91a",
+    "venv": "lm",
+    "packages": {
+      "transformers": "transformers==5.22.2"
+    },
+    "max_inline_bytes": 0
+  },
+  "cells": {
+    "memory-tiers-imports": {
+      "code_fingerprint": "sha256:8a0aa9231c4f1dc0ea6f972c462d387fea4e5f75503e6a4f67819f9291e2aa89",
+      "kind": "text",
+      "outputs": []
+    },
+    "memory-tiers-extras": {
+      "code_fingerprint": "sha256:e14870bcf7afc0317dc8c1d8599d4ba94fe71152dadebae34a17279bbfc91811",
+      "kind": "text",
+      "outputs": []
+    },
+    "memory-tiers-opening": {
+      "code_fingerprint": "sha256:d410813a9342f3fdccf80f66634e3adc87d34012939f016c7d4fe0eeb3857883",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "Qwen3-8B training state, mixed precision: 131 GB\nGPU memory: 24 GB per card, 96 GB on this machine's 4 cards\nhost memory: 252 GiB, 2.1 times the state\n"
+        }
+      ]
+    },
+    "memory-tiers-tier-table": {
+      "code_fingerprint": "sha256:3727d24875ee7b860f9bd4c5df34cee27690d961111f9c91a0b64989b8ab38b0",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                              GB/s latency per node cost\nregisters and shared memory      -  1.0 ns   170 MB    9\nGPU L2 cache                     -   75 ns   320 MB    9\nHBM                          1,560  300 ns   320 GB    8\nGDDR                         1,010       -  96.0 GB    7\nLPDDR5X (coherent)           1,000       -        -    6\nhost DRAM                      205   90 ns   256 GB    5\nCXL-attached memory           63.0       -        -    5\nhost link (PCIe)              31.5       -        -    5\nlocal NVMe                    4.12   50 us  2.00 TB    4\nparallel file system          14.5       -  44.0 PB    3\nobject store                     -   60 ms        -    2\nhard disk                    0.285  4.2 ms  24.0 TB    1\n"
+        }
+      ]
+    },
+    "memory-tiers-h2d-bench": {
+      "code_fingerprint": "sha256:2661e2ebaa713010048c292bc8604d498c876e8520867d0b47a5832ab3d3c574",
+      "kind": "text",
+      "outputs": []
+    },
+    "memory-tiers-fit-alpha-beta": {
+      "code_fingerprint": "sha256:ab6bbba901952fb220ca52530745b8288b5ac9320225d71d218108e9e4de972b",
+      "kind": "text",
+      "outputs": []
+    },
+    "memory-tiers-host-link": {
+      "code_fingerprint": "sha256:ad0c7b0a8d6183d34b18ebff42665870bd4de7522fb2a1cce0b1f4dc15a0a140",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (host link) on RTX 4090: 2 points, largest difference 4%\nplateau beta: the median of the copies of 256 MiB and more, and their range\npinned h2d: alpha 5 us, beta 25 GB/s (range 24-26), 79% of 31.5\npinned d2h: alpha 5 us, beta 20 GB/s (range 20-23), 65% of 31.5\npinned, 2 MiB pages: h2d 26 GB/s (84%), d2h 26 GB/s (84%)\npageable h2d: alpha 9 us, beta 15 GB/s (range 15.0-15.1), 48% of 31.5\nlink: Gen 4 x16 during the sweep, Gen 1 x16 at rest\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "memory-tiers/memory-tiers-host-link-1.svg",
+          "bytes": 46086,
+          "sha256": "sha256:ea490cb9d914fe435b76862ef0a3e4067dffcff1452a07bef1452511ce905551"
+        }
+      ]
+    },
+    "memory-tiers-four-cards": {
+      "code_fingerprint": "sha256:e67159c897916fc0c0669c49c30fcb750ea0e9b9dfe25d6cf6512377d416a060",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "one card: h2d 26, d2h 25 GB/s\ntwo cards, one host bridge: h2d 36, d2h 27 GB/s (69% of 2 x one card)\ntwo cards, two host bridges: h2d 50, d2h 45 GB/s (96% of 2 x one card)\nall 4 cards: h2d 71, d2h 52 GB/s (68% of 4 x one card)\nper host bridge: about 36 GB/s h2d (two cards behind it); all 4: 98% of 2 x 36\nnvbandwidth, each card alone (copy engines, 512 MiB): h2d 25, d2h 21 GB/s\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (one card) on RTX 4090: 1 point, largest difference 2%\nhost DRAM, torch bench: read 124, copy 82, triad 90 GB/s (triad at 8 threads)\n8 x DDR4-3200, read: 204.8 GB/s; triad 44%, with write-allocate 120 (58%)\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (host DRAM) on RTX 4090: 1 point, largest difference 0%\n"
+        }
+      ]
+    },
+    "memory-tiers-nvme": {
+      "code_fingerprint": "sha256:fc06620a14cc318c82b00d3c9bc6a99213fc4f6242d66047fad6c0a0b2e4dc6c",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "sequential read, 256 KiB at QD 64 x 4: 7.3 GB/s, 88% of 2 x 4.12 (RAID 1)\nRAID 1: the less busy drive read 47% of the bytes\nknee: beta / IOPS = 7.3 GB/s / 333K reads/s = 22 KB\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (fio) on RTX 4090: 2 points, largest difference 9%\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "memory-tiers/memory-tiers-nvme-1.svg",
+          "bytes": 60036,
+          "sha256": "sha256:7d7b1546a9349ea7e5c1f61958c6c20e5b582030ab7e524f67c5aae680650bc1"
+        }
+      ]
+    },
+    "memory-tiers-object-store": {
+      "code_fingerprint": "sha256:d81e243c6712c281c638f9d5d43c8548fc98d466cb958d9b290ba774ed7c410c",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "first byte: 81 ms measured, alpha 97 ms fitted\nbandwidth: 83 MB/s one stream, 95 MB/s over 8 streams\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (object store) on RTX 4090: 2 points, largest difference 46%\n"
+        }
+      ]
+    },
+    "memory-tiers-tiers-measured": {
+      "code_fingerprint": "sha256:07091d1666c62a8dc5758926843fb44c6c3e313bfd68cea683f7d7cdebb928e9",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                              datasheet measured fraction             note\nGDDR                            1,008.0    952.4     0.94                 \nhost DRAM, read (torch bench)     204.8    123.5     0.60  DDR4-3200, read\nhost link (PCIe)                   31.5     24.8     0.79                 \nlocal NVMe, 2 in RAID 1             8.2      7.3     0.88                 \n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "memory-tiers/memory-tiers-tiers-measured-1.svg",
+          "bytes": 60312,
+          "sha256": "sha256:620175a8a3b593cf66eb353bef1e8a95fee1921bbe9dd11976e4961d4e8f7e4c"
+        }
+      ]
+    },
+    "memory-tiers-shard-rule": {
+      "code_fingerprint": "sha256:cb53fc76e24908c9ab81a4787a0cdb2a50995cbe6177f0050d19669653178038",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                           alpha beta (GB/s)    s_90\nhost link, pinned         5.5 us          25  1.2 MB\nNVMe, one reader           41 us         2.5  940 KB\nobject store, one stream   97 ms       0.083   73 MB\n"
+        }
+      ]
+    },
+    "memory-tiers-offload-breakeven": {
+      "code_fingerprint": "sha256:6b1b9ec69af80c3402ee42cc48ee3bbbfd47d8dbe882c4e7fb1d9edef89637ab",
+      "kind": "text",
+      "outputs": []
+    },
+    "memory-tiers-offload-threshold": {
+      "code_fingerprint": "sha256:6aecf429467a2bb89dc1ca22b2e6f83082ce26f2b4519789edfb174f3ae0080e",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (CPU AdamW) on RTX 4090: 1 point, largest difference 1%\nCPU update: 0.34 ns per parameter; q / B_triad = 40 B / 90 GB/s = 0.45 ns\nat P_eff = 172 TFLOP/s: T_link = P_eff / (3 beta_l) = 2,300 tokens per GPU\nT_cpu = P_eff s_adam / 6 = 9,700 tokens per GPU: the CPU binds\n"
+        }
+      ]
+    },
+    "memory-tiers-offload-run": {
+      "code_fingerprint": "sha256:600a3ccfce8770154ea07606f60bad562b88ee20a43d52a5eae0ba10b452a56c",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (offloaded run) on RTX 4090: 2 points, largest difference 3%\nthe run trains at 88 TFLOP/s; the link alone takes 0.09 s per step\nCPU update: 0.31 s alone, 0.38 s during the offloaded steps\ncrossover: predicted 6,700, measured 6,600 tokens (1.0x)\nabove 2x the crossover the offloaded step exceeds compute only by 0.02 s\nGPU busy at 8,192 tokens: 0.45 s alone, 0.46 s (8 CPU threads), 0.65 s (32)\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "memory-tiers/memory-tiers-offload-run-1.svg",
+          "bytes": 47092,
+          "sha256": "sha256:18857a56ad46c4b03eb34aa82ec4dc2387c777bdc16224f66fe599964b6a3c5d"
+        }
+      ]
+    },
+    "memory-tiers-kv-def": {
+      "code_fingerprint": "sha256:7b68308d7873d63d51a6020014290f2a9c5bcc0a7794a0f81a80313a39c434a2",
+      "kind": "text",
+      "outputs": []
+    },
+    "memory-tiers-kv-recompute": {
+      "code_fingerprint": "sha256:e1ada49ff0907e68eefe1e7056b6f0b66ec7dd5b0fb3d0ca98271562552ba2e5",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                         load 8K (ms) recompute 8K (ms)       load wins from\nhost link, pinned                48.8               775                  any\nNVMe, one reader                  481               775                  any\nobject store, one stream       14,600               775  never within 40,960\n"
+        }
+      ]
+    },
+    "memory-tiers-data-rate": {
+      "code_fingerprint": "sha256:946928fe1f30ba7892cb8474a1c1c121565c7841dc254cb8a4a5775aca0791d4",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "O_DIRECT read of the shard (134 MB, 8 MiB requests): 2.7 GB/s\nPackedStream on one core: 54M tokens/s (windows of 2,048 tokens, 2 bytes each)\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (shards) on RTX 4090: 2 points, largest difference 19%\nneeded at 1M tokens/s: 2 MB/s, 1,300x below the drive\n"
+        }
+      ]
+    },
+    "memory-tiers-node-twin": {
+      "code_fingerprint": "sha256:09d49edb1d5f545b7b5b45798dcb23776dff2da44432b83e5b9f05af974d8064",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "one 8 x A100 40 GB node: campaign C-T3 not run yet\n"
+        }
+      ]
+    }
+  }
+}

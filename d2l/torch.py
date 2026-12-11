@@ -55,6 +55,966 @@ def _jsonable(x):
         return x.item()
     return x
 
+class _TritonMissing:
+    """A kernel defined without Triton: launching it raises.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    def __getitem__(self, grid):
+        return self
+
+    def __call__(self, *args, **kwargs):
+        raise RuntimeError('Triton is not installed')
+
+class _NoTriton:
+    """Stands in for triton and triton.language without Triton: decorators
+    (jit, autotune, heuristics) give kernels that raise when launched, and
+    every other attribute (tl.constexpr, tl.float32, triton.Config) is
+    inert.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    def __getattr__(self, name):
+        return _NoTriton()
+
+    def __call__(self, *args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return _TritonMissing()  # used as a decorator
+        return _NoTriton()
+
+    def jit(self, fn=None, **kwargs):
+        return _TritonMissing() if fn is not None else self
+
+def _triton_modules():
+    """(triton, triton.language), or two stand-ins without Triton.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    try:
+        import triton
+        import triton.language as tl
+    except ImportError:
+        return _NoTriton(), _NoTriton()
+    return triton, tl
+
+triton = _triton_modules()[0]
+tl = _triton_modules()[1]
+
+def arch_dims(cfg):
+    """(L, d, H, H_kv, d_h, f, V, tied) of a decoder: layers, width,
+    query and key-value heads, head width, MLP width, vocabulary and
+    whether the head shares the embedding. `cfg` is a Transformers config
+    (object or dict) or chapter 21's Arch; the public name of chapter 21's
+    reader, which the pages call.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    return d2l._arch_fields(cfg)
+
+def _attn_dims(cfg):
+    """(H, H_kv, d_h) of an Arch or a Transformers config.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    L, d, H, H_kv, d_h, f, V, tie = arch_dims(cfg)
+    return H, H_kv, d_h
+
+def attention_inputs(cfg, batch, seq, dtype=torch.bfloat16, seed=0,
+                     device='cuda'):
+    """Random q (batch, H, seq, d_h) and k, v (batch, H_kv, seq, d_h) of a
+    configuration, seeded.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    H, H_kv, d_h = _attn_dims(cfg)
+    g = torch.Generator(device=device).manual_seed(seed)
+    make = lambda h: torch.randn(batch, h, seq, d_h, dtype=dtype,
+                                 device=device, generator=g)
+    return make(H), make(H_kv), make(H_kv)
+
+def sdpa_causal(q, k, v):
+    """Causal attention through SDPA's FLASH_ATTENTION backend only (GQA
+    when k and v have fewer heads than q); a shape that backend refuses
+    raises, never a silent fallback to the math kernel.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        return F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, enable_gqa=q.shape[1] != k.shape[1])
+
+def attention_shapes(shapes, seq, l2_bytes, b=2):
+    """Print each attention shape at seq tokens: batch, query and key-value
+    heads, head dimension, and the K and V bytes of one key-value head (the
+    bytes every query tile of a fused kernel re-reads) against an L2 of
+    l2_bytes.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    rows = {}
+    for name, (cfg, batch) in shapes.items():
+        H, H_kv, d_h = _attn_dims(cfg)
+        kv = 2 * seq * d_h * b  # K and V of one head
+        rows[name] = dict(B=batch, H=H, H_kv=H_kv, d_h=d_h,
+                          kv_mib=kv / 2**20, l2=f'{kv / l2_bytes:.1%}')
+    print(f'L2 of this GPU: {l2_bytes / 2**20:g} MiB')
+    show_table(pd.DataFrame.from_dict(rows, orient='index'),
+               digits={'kv_mib': 0}, headers={
+                   'kv_mib': 'K+V per head (MiB)', 'l2': 'of L2'})
+
+def check_close(actual, expected, atol):
+    """Print the largest absolute difference and raise beyond atol.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    err = float((actual.float() - expected.float()).abs().max())
+    print(f'max abs error {err:.1e} (tolerance {atol:g})')
+    if not err <= atol:
+        raise AssertionError(f'max abs error {err:.3g} > {atol:g}')
+
+def _attention_fp32(q, k, v, start, chunk):
+    """FP32 causal attention of the queries start:start + chunk of one
+    batch element (q (H, N, d), k and v (H, N, d) with GQA already
+    expanded).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    Q = q[:, start:start + chunk].float()
+    a = Q @ k.float().transpose(-2, -1) / math.sqrt(q.shape[-1])
+    rows = torch.arange(start, start + Q.shape[1], device=q.device)[:, None]
+    cols = torch.arange(k.shape[1], device=q.device)
+    a.masked_fill_(cols > rows, float('-inf'))
+    return torch.softmax(a, dim=-1) @ v.float()
+
+def attention_error(fn, shape, seq, name='', band=2e-2, chunk=1024,
+                    seed=0):
+    """Largest |fn(q, k, v) - FP32 reference| over the largest |reference|
+    for one attention shape (config, batch) at seq tokens; the reference
+    runs in query chunks (an FP32 score matrix of 32 heads x 4,096^2 is
+    2.1 GB). Prints one line and raises beyond band.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    cfg, batch = shape
+    q, k, v = attention_inputs(cfg, batch, seq, seed=seed)
+    with d2l._quiet():  # a first Triton launch compiles
+        out = fn(q, k, v)
+    G = q.shape[1] // k.shape[1]
+    err = peak = 0.0
+    for i in range(batch):
+        K, V = k[i].repeat_interleave(G, 0), v[i].repeat_interleave(G, 0)
+        for start in range(0, seq, chunk):
+            ref = _attention_fp32(q[i], K, V, start, chunk)
+            got = out[i, :, start:start + chunk].float()
+            err = max(err, float((got - ref).abs().max()))
+            peak = max(peak, float(ref.abs().max()))
+    print(f'{name}: max |error| / max |output| = {err / peak:.1e} '
+          f'(band {band:g})')
+    if not err / peak <= band:
+        raise AssertionError(f'{name}: relative error {err / peak:.3g}')
+
+def _short_kernel(name, width=60):
+    """A CUDA kernel's name without return type, namespaces, template and
+    arguments (a CUTLASS kernel by its template argument), at most width
+    characters.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    m = re.match(r'(?:void )?cutlass::Kernel\d*<(\w+)', name)
+    s = m.group(1) if m else re.split(r'[<(]', re.sub(r'^void ', '', name))[0]
+    s = s.split('::')[-1]
+    return s if len(s) <= width else s[:width - 3] + '...'
+
+class _NoKernelsRecorded(RuntimeError):
+    """The profiler did not record a whole call (torch 2.11's profiler can
+    miss the first kernels of every trace after a cold Triton compile).
+
+    Defined in :numref:`sec_lm_kernels`"""
+
+def _kernel_launches(fn, leads=(2, 8, 32)):
+    """{CUDA kernel name: (launches, device ms)} of one call of fn, after a
+    warm-up call. The call is profiled between marker kernels: torch 2.11's
+    profiler can miss the first kernels of every trace (seen after a cold
+    Triton compile of Inductor's attention kernels), so a trace counts only
+    when it kept at least one of the leading markers and the trailing one;
+    each retry leads with more markers. _NoKernelsRecorded when no trace
+    did.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    fn()
+    torch.cuda.synchronize()
+    cuda = torch.profiler.ProfilerActivity.CUDA
+    for lead in leads:
+        with d2l._quiet(), torch.profiler.profile(activities=[cuda],
+                                                 acc_events=True) as prof:
+            for _ in range(lead):
+                torch.cuda._sleep(1000)  # leading markers (spin_kernel)
+            fn()
+            torch.cuda._sleep(1000)  # the trailing marker
+            torch.cuda.synchronize()
+        ev = sorted((e for e in prof.events()
+                     if e.device_type == torch.autograd.DeviceType.CUDA),
+                    key=lambda e: e.time_range.start)
+        mark = ['spin_kernel' in e.name for e in ev]
+        i = mark.index(False) if False in mark else len(ev)
+        if 0 < i < len(ev) - 1 and mark[-1] and not any(mark[i:-1]):
+            launches = {}
+            for e in ev[i:-1]:
+                c, ms = launches.get(e.name, (0, 0.0))
+                launches[e.name] = (c + 1,
+                                    ms + e.time_range.elapsed_us() / 1e3)
+            return launches
+    raise _NoKernelsRecorded('the profiler did not record a whole call; '
+                             'restart the kernel and run the cell again')
+
+def _arm_bench(fn, args, repeats):
+    """ms per call of fn(*args) (median of repeats, CUDA events, no graph)
+    and its MAD.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    ms, mad = _hw_stats(_hw_time(lambda: fn(*args), repeats, graph=False))
+    return dict(ms=ms, mad=mad)
+
+def _time_arms(arms, args, flops=None, nbytes=None, repeats=10, warm_s=0.5):
+    """One row per arm ({name: fn}) called on args: ms, MAD, TFLOP/s for
+    flops and GB/s for nbytes per call, the SM clock and power while it ran
+    (_hw_steady).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    rows = []
+    for name, fn in arms.items():
+        with d2l._quiet():
+            fn(*args)  # compile (torch.compile, Triton) outside the timing
+        r = _hw_steady(lambda: _arm_bench(fn, args, repeats), warm_s)
+        row = dict(arm=name, **r)
+        if flops:
+            row['tflops'] = flops / r['ms'] / 1e9
+        if nbytes:
+            row['gbs'] = nbytes / r['ms'] / 1e6
+        rows.append(row)
+        torch.cuda.empty_cache()
+    return _hw_frame(rows)
+
+def _arm_launches(arms, args):
+    """{arm: (kernel launches per call, its longest kernel's name)}, read
+    with the profiler on this GPU (deterministic for the pinned software,
+    so never committed); None, which drops the column, without a GPU,
+    while box-microbench is regenerated, or when the profiler records no
+    kernel (_NoKernelsRecorded).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if not torch.cuda.is_available() or 'box-microbench' in _hw_regenerating():
+        return None
+    out = {}
+    for name, fn in arms.items():
+        try:
+            with d2l._quiet():
+                launches = _kernel_launches(lambda: fn(*args))
+        except _NoKernelsRecorded:
+            return None
+        top = max(launches, key=lambda n: launches[n][1])
+        out[name] = (sum(c for c, _ in launches.values()), _short_kernel(top))
+    return out
+
+def _arms_live(r, same, arms, args, names, col, unit):
+    """Live line of a timed-arms table: the arms in names re-timed once,
+    their col scaled by committed ms / live ms.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    pts = []
+    for i, name in enumerate(r.arm):
+        if name in names and name in arms:
+            live = _time_arms({name: arms[name]}, args, warm_s=0.25)
+            pts.append((name, r[col].iloc[i],
+                        r[col].iloc[i] * r.ms.iloc[i] / live.ms.iloc[0],
+                        _hw_noise(r, i, 'ms')))
+    return _hw_agreement(pts, same, unit)
+
+def _attn_flops(q):
+    """Useful FLOPs of causal attention of q (B, H, N, d): half of the two
+    products' 4 B H N^2 d.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    B, H, N, d = q.shape
+    return 2 * B * H * N * N * d
+
+def _show_attention(r, launches=None):
+    """The timed arms; with launches ({arm: (count, kernel)}, read live),
+    the kernel launches per call and the kernel SDPA ran.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if r.empty:
+        return
+    t = r.set_index('arm')[['ms', 'tflops']]
+    if launches:
+        t['kernels'] = [launches[a][0] for a in t.index]
+    show_table(t, headers={'tflops': 'TFLOP/s*',
+                           'kernels': 'kernels per call'})
+    print('* useful causal FLOPs per call: 2 B H N^2 d_h')
+    if launches and 'SDPA' in launches:
+        print(f"SDPA ran {launches['SDPA'][1]} (the FLASH_ATTENTION backend)")
+
+def time_attention(arms, q, k, v, repeats=10, live=('compiled', 'SDPA')):
+    """Milliseconds, TFLOP/s (useful causal FLOPs) and kernel launches per
+    call of each causal attention arm ({name: fn(q, k, v)}), each after a
+    warm-up, with the SM clock and power while it ran; the live check
+    re-times the arms named in live.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    config = dict(arms=list(arms), q=list(q.shape), kv=list(k.shape),
+                  dtype=str(q.dtype), repeats=repeats)
+    compute = lambda: _time_arms(arms, (q, k, v), flops=_attn_flops(q),
+                                 repeats=repeats)
+    return _hw_result(
+        'box-microbench', compute, config, entry='three-ways',
+        live_check=lambda r, same: _arms_live(r, same, arms, (q, k, v), live,
+                                              'tflops', 'TFLOP/s'),
+        show=lambda r: _show_attention(r, _arm_launches(arms, (q, k, v))),
+        live_label='attention')
+
+def _dram_read_gbs():
+    """The DRAM read plateau of the committed bandwidth ladder (GB/s), or
+    None while it is absent.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    try:
+        ladder = hw_box_log('box-microbench', 'ladder')
+    except (KeyError, OSError):
+        return None
+    return None if ladder.empty else _ladder_plateaus(ladder)[1]
+
+def _show_fns(r, launches=None):
+    """Microseconds and GB/s per arm against the committed DRAM read rate;
+    with launches (read live), the kernels per call.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if r.empty:
+        return
+    t = r.set_index('arm')
+    t['us'] = t.ms * 1e3
+    cols, headers = ['us', 'gbs'], {'us': 'us per call', 'gbs': 'GB/s'}
+    dram = _dram_read_gbs()
+    if dram:
+        t['of_dram'] = [f'{x / dram:.0%}' for x in t.gbs]
+        cols.append('of_dram')
+        headers['of_dram'] = f'of DRAM read ({_hw_sig(dram)} GB/s)'
+    if launches:
+        t['kernels'] = [launches[a][0] for a in t.index]
+        cols.append('kernels')
+    show_table(t[cols], digits={'us': 0, 'gbs': 0}, headers=headers)
+
+def time_fns(fns, *args, nbytes, repeats=20, entry='rmsnorm'):
+    """Microseconds and GB/s (nbytes moved per call) of each function
+    ({name: fn(*args)}) on args, each after a warm-up, against the DRAM
+    read rate of the committed bandwidth ladder; the committed result is
+    the entry named entry (the RMSNorm kernels of the page).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    config = dict(arms=list(fns), shapes=[list(a.shape) for a in args],
+                  dtypes=[str(a.dtype) for a in args], nbytes=int(nbytes),
+                  repeats=repeats)
+    compute = lambda: _time_arms(fns, args, nbytes=nbytes, repeats=repeats)
+    return _hw_result(
+        'box-microbench', compute, config, entry=entry,
+        live_check=lambda r, same: _arms_live(r, same, fns, args, tuple(fns),
+                                              'gbs', 'GB/s'),
+        show=lambda r: _show_fns(r, _arm_launches(fns, args)),
+        live_label='RMSNorm')
+
+def _shape_sweep_compute(products, M, repeats):
+    rows = []
+    for name, n, k in products:
+        for m in sorted(M, reverse=True):  # largest first: a warm card
+            if _hw_fits(4 * (m * k + n * k) + 2 * m * n):
+                rows.append(dict(name=name, M=m, N=n, K=k, **_hw_steady(
+                    lambda: d2l.hw_matmul_bench(m, n, k, 'bf16', repeats),
+                    warm_s=0.25)))
+                torch.cuda.empty_cache()
+    order = [p[0] for p in products]
+    rows.sort(key=lambda r: (order.index(r['name']), r['M']))
+    return _hw_frame(rows)
+
+def _shape_live(r, same):
+    """The first product at three M, and the sweep's slowest point.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    rows = r[r.name == r.name.iloc[0]]
+    picks = [rows.index[j] for j in (0, len(rows) // 2, len(rows) - 1)]
+    slowest = r.index[int(np.argmin(r.tflops.to_numpy()))]
+    pts = []
+    for i in picks + ([slowest] if slowest not in picks else []):
+        m, n, k = int(r.M[i]), int(r.N[i]), int(r.K[i])
+        live = d2l.hw_matmul_bench(m, n, k, 'bf16', repeats=5)['tflops']
+        pts.append((f'{r.name[i]} M={m:,}', r.tflops[i], live,
+                    _hw_noise(r, i, 'tflops')))
+    return _hw_agreement(pts, same, 'TFLOP/s')
+
+def hw_shape_sweep(cfg, M, repeats=20):
+    """Achieved BF16 TFLOP/s of each weight product of a configuration
+    (gemm_shapes) at every token count M (hw_matmul_bench, each point after
+    a short warm-up, with the SM clock and power while it ran).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    table = gemm_shapes(cfg, 1)[['name', 'N', 'K']]
+    products = [(n, int(N), int(K))
+                for n, N, K in table.itertuples(index=False)]
+    M = [int(m) for m in M]
+    config = dict(products=products, M=M, dtype='bf16', repeats=repeats)
+    return _hw_result(
+        'box-microbench', lambda: _shape_sweep_compute(products, M, repeats),
+        config, entry='shape-sweep', live_check=_shape_live,
+        live_label='matmul shapes')
+
+def _show_slowest(sweep, dip=0.85):
+    """The sweep's slowest point against its median; when it lies below
+    dip times the median and this is the GPU the sweep ran on, the cuBLAS
+    kernel there and at the same product's faster neighbour in M (read
+    live: cuBLAS picks a kernel per shape).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    i = int(np.argmin(sweep.tflops.to_numpy()))
+    slow, median = sweep.iloc[i], float(sweep.tflops.median())
+    print(f"slowest point: {slow['name']} at M = {int(slow.M):,}, "
+          f'{slow.tflops:.0f} TFLOP/s (median of the sweep {median:.0f})')
+    if (slow.tflops >= dip * median or not torch.cuda.is_available()
+            or 'box-microbench' in _hw_regenerating()
+            or _gpu_short(torch.cuda.get_device_name(0))
+            != sweep.attrs.get('gpu')):
+        return
+    part = sweep[sweep.name == slow['name']].sort_values('M')
+    j = list(part.index).index(sweep.index[i])
+    near = [part.iloc[x] for x in (j - 1, j + 1) if 0 <= x < len(part)]
+    rows = [slow, max(near, key=lambda r: r.tflops)] if near else [slow]
+    try:
+        names = [_gemm_tile(int(r.M), int(r.N), int(r.K))[0] for r in rows]
+    except _NoKernelsRecorded:
+        return
+    print(f"cuBLAS kernels of the {slow['name']} product on this GPU:")
+    for r, name in zip(rows, names):
+        print(f'  M = {int(r.M):,}: {_short_kernel(name, 62)}')
+
+def plot_shape_sweep(sweep, specs, reference=None):
+    """TFLOP/s against M (log2 x) for each weight product, with the
+    datasheet BF16 peak of each measured GPU's chip-table row and the boost
+    clock it assumes; the A100 campaign's series dotted when its log is
+    committed (else one status line); the slowest point (_show_slowest).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if sweep.empty:
+        return
+    logs, status = [sweep], ''
+    if isinstance(reference, CampaignPending):
+        status = hw_status_line(reference)
+    elif reference and 'shape-sweep' in reference:
+        logs.append(reference['shape-sweep'])
+    X, Y, fmts, legend = [], [], [], []
+    for j, df in enumerate(logs):
+        for i, name in enumerate(dict.fromkeys(sweep.name)):
+            part = df[df.name == name]
+            X.append(part.M.to_numpy())
+            Y.append(part.tflops.to_numpy())
+            fmts.append(f'C{i}' + ('-o' if j == 0 else ':'))
+            legend.append(name if j == 0 else f'{name} ({df.attrs["gpu"]})')
+    d2l.plot(X, Y, 'tokens M', 'TFLOP/s (BF16)', fmts=fmts, xscale='log',
+             figsize=(4.5, 3))
+    ax = d2l.plt.gca()
+    ax.set_xscale('log', base=2)
+    handles = ax.get_lines()[:len(Y)]
+    for j, df in enumerate(logs):
+        chip = _hw_chip_row(df.attrs.get('gpu'), df.attrs.get('mem_bytes'),
+                            specs)
+        if chip:
+            peak = specs.loc[chip, 'p16_tflops']
+            handles.append(ax.axhline(peak, color='k', ls='--' if j == 0
+                                      else ':', lw=1))
+            legend.append(f'datasheet {peak:,.0f} TFLOP/s'
+                          + (f' ({chip})' if len(logs) > 1 else ''))
+    ax.set_ylim(0, None)
+    ax.legend(handles, legend, fontsize=8, loc='center left',
+              bbox_to_anchor=(1.01, 0.5), frameon=False)
+    _show_slowest(sweep)
+    chip = _hw_chip_row(sweep.attrs.get('gpu'), sweep.attrs.get('mem_bytes'),
+                        specs)
+    clock = sweep.sm_mhz.dropna() if 'sm_mhz' in sweep else []
+    if chip in _HW_BOOST_MHZ and len(clock):
+        print(f'datasheet line: {_HW_BOOST_MHZ[chip] / 1000:.2f} GHz boost '
+              f'clock; SM clock in the sweep {clock.min() / 1000:.2f}-'
+              f'{clock.max() / 1000:.2f} GHz')
+    if status:
+        print(status)
+
+def _gemm_tile(m, n, k):
+    """The cuBLAS kernel a bf16 (m x k) @ (k x n) product runs and the tile
+    its name encodes (the first 'AxB' in it), e.g. ('..._128x128_...',
+    '128 x 128'); _NoKernelsRecorded when the profiler saw none.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    fn = d2l.hw_matmul_op(m, n, k, 'bf16')
+    launches = _kernel_launches(fn)
+    name = _short_kernel(max(launches, key=lambda s: launches[s][1]), 200)
+    tile = re.search(r'(\d+)x(\d+)', name)
+    return name, (f'{tile[1]} x {tile[2]}' if tile else '')
+
+def _wave_tiles(M, K, N, tile_every=16):
+    """{N: the tile of the cuBLAS kernel} at every tile_every-th N, read
+    live (None as for _arm_launches).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if not torch.cuda.is_available() or 'box-microbench' in _hw_regenerating():
+        return None
+    try:
+        return {n: _gemm_tile(M, n, K)[1] for n in list(N)[::tile_every]}
+    except _NoKernelsRecorded:
+        return None
+
+@triton.jit
+def _tile_matmul_kernel(A, B, C, M, N, K, BLOCK_M: tl.constexpr,
+                        BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    """One BLOCK_M x BLOCK_N tile of C = A B per program (row-major).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    i, j = tl.program_id(0), tl.program_id(1)
+    a = tl.make_block_ptr(A, (M, K), (K, 1), (i * BLOCK_M, 0),
+                          (BLOCK_M, BLOCK_K), (1, 0))
+    b = tl.make_block_ptr(B, (K, N), (N, 1), (0, j * BLOCK_N),
+                          (BLOCK_K, BLOCK_N), (1, 0))
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for _ in range(0, K, BLOCK_K):
+        acc += tl.dot(tl.load(a, boundary_check=(0, 1)),
+                      tl.load(b, boundary_check=(0, 1)))
+        a, b = tl.advance(a, (0, BLOCK_K)), tl.advance(b, (BLOCK_K, 0))
+    c = tl.make_block_ptr(C, (M, N), (N, 1), (i * BLOCK_M, j * BLOCK_N),
+                          (BLOCK_M, BLOCK_N), (1, 0))
+    tl.store(c, acc.to(C.dtype.element_ty), boundary_check=(0, 1))
+
+def tile_matmul(a, b, tile=(128, 128), block_k=64, num_warps=8,
+                num_stages=3):
+    """a @ b for contiguous 2-D a and b with one fixed tile of the output
+    per program, whatever the shape (cuBLAS picks a kernel per shape).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    M, K = a.shape
+    N = b.shape[1]
+    c = torch.empty(M, N, device=a.device, dtype=a.dtype)
+    grid = (triton.cdiv(M, tile[0]), triton.cdiv(N, tile[1]))
+    _tile_matmul_kernel[grid](a, b, c, M, N, K, *tile, block_k,
+                              num_warps=num_warps, num_stages=num_stages)
+    return c
+
+_WAVE_TILE = (128, 128)  # the fixed tile of the Triton arm
+
+def _wave_bench(arm, m, n, k, repeats):
+    """TFLOP/s, ms and MAD of a BF16 m x n x k product: cuBLAS
+    (hw_matmul_bench) or tile_matmul with _WAVE_TILE.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if arm == 'cuBLAS':
+        return d2l.hw_matmul_bench(m, n, k, 'bf16', repeats)
+    g = torch.Generator(device='cuda').manual_seed(0)
+    a = torch.randn(m, k, device='cuda', dtype=torch.bfloat16, generator=g)
+    b = torch.randn(k, n, device='cuda', dtype=torch.bfloat16, generator=g)
+    ms, mad = d2l._hw_stats(d2l._hw_time(
+        lambda: tile_matmul(a, b, _WAVE_TILE), repeats))
+    return dict(tflops=2 * m * n * k / ms / 1e9, ms=ms, mad=mad)
+
+def _wave_arm_name():
+    return 'Triton {} x {}'.format(*_WAVE_TILE)
+
+def _wave_compute(M, K, N, repeats):
+    _hw_steady(lambda: d2l.hw_matmul_bench(M, max(N), K, 'bf16', 5),
+               warm_s=2.0)  # the card at its loaded clock before the sweep
+    rows = [dict(arm=arm, N=n, **_hw_steady(
+        lambda: _wave_bench(arm, M, n, K, repeats), warm_s=0.1))
+        for arm in ('cuBLAS', _wave_arm_name()) for n in N]
+    df = _hw_frame(rows)
+    df.attrs.update(M=M, K=K)
+    return df
+
+def _sawtooth_period(N, y, min_ratio=4.0):
+    """The period (in N) of the strongest periodic component of y over the
+    evenly spaced N, after removing a linear trend: the periodogram's peak
+    over periods from two steps to half the range, refined to a quarter
+    step within one step of it (a period that is not a multiple of the
+    step is not aliased to one); None when the peak is below min_ratio
+    times the median power (no clear saw-tooth).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    N, y = np.asarray(N, float), np.asarray(y, float)
+    r = y - np.polyval(np.polyfit(N, y, 1), N)
+    step = N[1] - N[0]
+    power = lambda ps: np.array([
+        np.abs(np.sum(r * np.exp(-2j * np.pi * N / p)))**2 for p in ps])
+    periods = np.arange(2 * step, (N[-1] - N[0]) / 2 + step, step)
+    coarse = power(periods)
+    best = int(np.argmax(coarse))
+    if coarse[best] < min_ratio * np.median(coarse):
+        return None
+    fine = periods[best] + np.arange(-4, 5) * step / 4
+    fine = fine[fine >= 2 * step]
+    return float(fine[int(np.argmax(power(fine)))])
+
+def _show_wave(wave, tiles=None):
+    """The fixed-tile arm's measured saw-tooth period against one wave of
+    tiles, n_SM T_m T_n / M columns, and the TFLOP/s range of each arm;
+    with tiles ({N: tile}, read live) the tiles cuBLAS's kernels encode.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if wave.empty:
+        return
+    M, n_sm, (tm, tn) = wave.attrs['M'], wave.attrs['n_sm'], _WAVE_TILE
+    for arm, r in wave.groupby('arm', sort=False):
+        line = f'{arm}: {r.tflops.min():.0f}-{r.tflops.max():.0f} TFLOP/s'
+        if arm != 'cuBLAS':
+            p = _sawtooth_period(r.N, r.tflops)
+            line += (', no clear saw-tooth' if p is None else
+                     f', saw-tooth period {p:,.0f} columns (measured)')
+        print(line)
+    print(f'one wave: n_SM T_m T_n / M = {n_sm} x {tm} x {tn} / {M:,} = '
+          f'{n_sm * tm * tn / M:,.0f} columns')
+    if tiles:
+        print('cuBLAS tiles by kernel name: ' + ', '.join(
+            dict.fromkeys(t for t in tiles.values() if t)))
+
+def _wave_live(r, same):
+    """The fixed-tile arm's points from one before its largest drop to
+    two after it (fewer at the ends of the sweep).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    r = r[r.arm != 'cuBLAS'].reset_index(drop=True)
+    i = int(np.argmax(-np.diff(r.tflops.to_numpy())))  # the largest drop
+    picks = [j for j in range(i - 1, i + 3) if 0 <= j < len(r)]
+    M, K = r.attrs['M'], r.attrs['K']
+    pts = [(f'N={int(r.N[j]):,}', r.tflops[j], _wave_bench(
+        r.arm[j], M, int(r.N[j]), K, repeats=10)['tflops'],
+        _hw_noise(r, j, 'tflops')) for j in picks]
+    return _hw_agreement(pts, same, 'TFLOP/s')
+
+def hw_wave_sweep(M, K, N, repeats=10):
+    """BF16 TFLOP/s of an M x N x K product for every N (after one warm-up
+    of the card), with cuBLAS and with tile_matmul's one fixed tile.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    N = [int(n) for n in N]
+    config = dict(M=M, K=K, N=N, dtype='bf16', repeats=repeats,
+                  tile=list(_WAVE_TILE))
+    return _hw_result(
+        'box-microbench', lambda: _wave_compute(M, K, N, repeats), config,
+        entry='wave', live_check=_wave_live,
+        show=lambda w: _show_wave(w, _wave_tiles(M, K, N)),
+        live_label='saw-tooth')
+
+def plot_wave(wave):
+    """TFLOP/s against N of the wave sweep, one line per arm.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if wave.empty:
+        return
+    arms = list(dict.fromkeys(wave.arm))
+    parts = [wave[wave.arm == a] for a in arms]
+    d2l.plot(parts[0].N.to_numpy(), [p.tflops.to_numpy() for p in parts],
+             'N (columns)', 'TFLOP/s (BF16)', legend=arms, figsize=(4.5, 2.5))
+
+def _flash_arms(block_q, block_k, num_warps, num_stages):
+    """{label: flash_attention_triton with that configuration}.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    import functools
+    return {f'{bq} x {bk}, {nw} warps': functools.partial(
+                d2l.flash_attention_triton, block_q=bq, block_k=bk,
+                num_warps=nw, num_stages=num_stages)
+            for bq in block_q for bk in block_k for nw in num_warps}
+
+def _resource_error(e):
+    """'shared memory 128 KiB > 99 KiB' from Triton's OutOfResources.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    return (f'{e.name} {e.required / 2**10:g} KiB > {e.limit / 2**10:g} KiB'
+            if hasattr(e, 'required') else type(e).__name__)
+
+def _flash_compute(shapes, seq, block_q, block_k, num_warps, num_stages,
+                   repeats):
+    rows = []
+    for shape, (cfg, batch) in shapes.items():
+        q, k, v = attention_inputs(cfg, batch, seq)
+        H, H_kv, d_h = _attn_dims(cfg)
+        base = dict(shape=shape, H=H, H_kv=H_kv, d_h=d_h)
+        arms = dict(_flash_arms(block_q, block_k, num_warps, num_stages),
+                    SDPA=sdpa_causal, compiled=torch.compile(
+                        d2l.chunked_causal_attention, dynamic=False))
+        for label, fn in arms.items():
+            kw = getattr(fn, 'keywords', {})  # 0: not a Triton configuration
+            tiles = {key: kw.get(key, 0)
+                     for key in ('block_q', 'block_k', 'num_warps')}
+            try:
+                r = _time_arms({label: fn}, (q, k, v), flops=_attn_flops(q),
+                               repeats=repeats, warm_s=0.25)
+                row = dict(r.iloc[0].to_dict(), error='')
+            except Exception as e:  # a tile that does not fit on chip
+                if type(e).__name__ != 'OutOfResources':
+                    raise
+                row = dict(arm=label, ms=math.nan, mad=math.nan,
+                           sm_mhz=math.nan, power_w=math.nan,
+                           tflops=math.nan, error=_resource_error(e))
+            rows.append(dict(base, **tiles, **row))
+        del q, k, v
+        torch.cuda.empty_cache()
+    df = _hw_frame(rows)
+    df.attrs.update(seq=seq, num_stages=num_stages)
+    return df
+
+def _flash_summary(r, best=3, worst=1):
+    """Per shape: the best and worst Triton configurations, SDPA and the
+    compiled chunked attention, with TFLOP/s and the fraction of SDPA.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    out = []
+    for shape, part in r.groupby('shape', sort=False):
+        ok = part[(part.error == '') & (part.block_q > 0)].sort_values(
+            'tflops', ascending=False)
+        sdpa = float(part[part.arm == 'SDPA'].tflops.iloc[0])
+        keep = pd.concat([ok.head(best), ok.tail(worst),
+                          part[part.block_q == 0]]).drop_duplicates('arm')
+        for _, row in keep.iterrows():
+            out.append(dict(shape=shape, arm=row.arm, tflops=row.tflops,
+                            of_sdpa=f'{row.tflops / sdpa:.0%}'))
+    return pd.DataFrame(out)
+
+def _show_flash(r):
+    if r.empty:
+        return
+    show_table(_flash_summary(r).set_index(['shape', 'arm']), headers={
+        'tflops': 'TFLOP/s', 'of_sdpa': 'of SDPA'})
+    import textwrap
+    failed = r[r.error != '']
+    for err, part in failed.groupby('error', sort=False):
+        print(textwrap.fill('did not compile: ' + ', '.join(
+            f'{s} {a}' for s, a in zip(part['shape'], part.arm))
+            + f' ({err})', 79, subsequent_indent='  '))
+
+def _flash_live(r, same, shapes, seq):
+    pts = []
+    for shape, (cfg, batch) in shapes.items():
+        part = r[(r['shape'] == shape) & (r.error == '')]
+        tri = part[part.block_q > 0]
+        best = tri.index[int(np.argmax(tri.tflops.to_numpy()))]
+        sdpa = part.index[list(part.arm).index('SDPA')]
+        q, k, v = attention_inputs(cfg, batch, seq)
+        arms = dict(_flash_arms(
+            (int(r.block_q[best]),), (int(r.block_k[best]),),
+            (int(r.num_warps[best]),), r.attrs.get('num_stages', 2)),
+            SDPA=sdpa_causal)
+        for i, (label, fn) in zip((best, sdpa), arms.items()):
+            live = _time_arms({label: fn}, (q, k, v), warm_s=0.25)
+            pts.append((f'{shape} {label}', r.tflops[i],
+                        r.tflops[i] * r.ms[i] / live.ms.iloc[0],
+                        _hw_noise(r, i, 'ms')))
+    return _hw_agreement(pts, same, 'TFLOP/s')
+
+def flash_sweep(shapes, seq, block_q, block_k, num_warps, num_stages=2,
+                repeats=10):
+    """TFLOP/s (useful causal FLOPs) of flash_attention_triton for every
+    (block_q, block_k, num_warps) at each attention shape, against SDPA's
+    flash kernel and the compiled chunked attention; a configuration that
+    does not fit the GPU's on-chip memory is recorded with the reason.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    dims = {name: [*_attn_dims(cfg), batch]
+            for name, (cfg, batch) in shapes.items()}
+    config = dict(shapes=dims, seq=seq, block_q=list(block_q),
+                  block_k=list(block_k), num_warps=list(num_warps),
+                  num_stages=num_stages, repeats=repeats)
+    compute = lambda: _flash_compute(shapes, seq, block_q, block_k,
+                                     num_warps, num_stages, repeats)
+    return _hw_result(
+        'box-microbench', compute, config, entry='flash-sweep',
+        live_check=lambda r, same: _flash_live(r, same, shapes, seq),
+        show=_show_flash, live_label='attention kernels')
+
+def flash_sweep_table(log):
+    """The flash sweep of a campaign log, or its one status line while the
+    log is not committed.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    if isinstance(log, CampaignPending):
+        print(hw_status_line(log))
+    elif log and 'flash-sweep' in log:
+        _show_flash(log['flash-sweep'])
+
+def _compiled_metadata(kernel):
+    """(constexpr values by name, num_warps, num_stages, registers per
+    thread, spilled 32-bit words per thread) of every compiled
+    specialization of a Triton kernel on the current GPU.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    dev = torch.cuda.current_device()
+    out = []
+    for ck in kernel.device_caches[dev][0].values():
+        ck._init_handles()
+        consts = {kernel.arg_names[key[0]]: val
+                  for key, val in ck.src.constants.items()}
+        out.append((consts, ck.metadata.num_warps, ck.metadata.num_stages,
+                    ck.n_regs, ck.n_spills))
+    return out
+
+def triton_spills(launcher, flash):
+    """Registers per thread and spilled registers (32-bit words of local
+    memory per thread) of every Triton configuration of a flash sweep,
+    read from the compiled kernels' metadata (deterministic for the pinned
+    Triton), next to each configuration's committed TFLOP/s when this GPU
+    is the one the sweep ran on.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    stages = flash.attrs.get('num_stages', 2)
+    kernels = [launcher.__globals__[n] for n in launcher.__code__.co_names
+               if isinstance(launcher.__globals__.get(n),
+                             triton.runtime.JITFunction)]
+    tri = flash[flash.block_q > 0]
+    rows = {}
+    for (shape, arm), row in tri.set_index(['shape', 'arm']).iterrows():
+        H, H_kv, d = int(row.H), int(row.H_kv), int(row.d_h)
+        n = 2 * max(int(row.block_q), int(row.block_k))
+        q = torch.zeros(1, H, n, d, dtype=torch.bfloat16, device='cuda')
+        kv = torch.zeros(1, H_kv, n, d, dtype=torch.bfloat16, device='cuda')
+        try:
+            with d2l._quiet():
+                launcher(q, kv, kv, causal=True, block_q=int(row.block_q),
+                         block_k=int(row.block_k),
+                         num_warps=int(row.num_warps), num_stages=stages)
+        except Exception as e:
+            if type(e).__name__ != 'OutOfResources':
+                raise
+        regs = spills = math.nan
+        for consts, nw, ns, n_regs, n_spills in (
+                m for k in kernels for m in _compiled_metadata(k)):
+            if (consts.get('BLOCK_Q') == row.block_q
+                    and consts.get('BLOCK_K') == row.block_k
+                    and consts.get('D') == d
+                    and consts.get('GROUP') == H // H_kv
+                    and consts.get('CAUSAL') is True
+                    and nw == row.num_warps and ns == stages):
+                regs, spills = n_regs, n_spills
+        tag = shape.split('-')[-1] if '-' in shape else shape[:3]
+        label = f'{int(row.block_q)}x{int(row.block_k)} w{int(row.num_warps)}'
+        rows.setdefault(label, {}).update({
+            f'TF/s {tag}': row.tflops, f'regs {tag}': regs,
+            f'spills {tag}': spills})
+    t = pd.DataFrame.from_dict(rows, orient='index')
+    committed = flash.attrs.get('gpu')
+    here = _gpu_short(torch.cuda.get_device_name(0))
+    if committed != here:  # never committed timings next to this GPU's
+        t = t[[c for c in t.columns if not c.startswith('TF')]]
+    show_table(t, digits={c: 0 for c in t.columns if not c.startswith('TF')})
+    if committed != here:
+        print('regs: registers per thread; spills: 32-bit words per thread '
+              'in local memory')
+        print(f'(TF/s omitted: the sweep ran on {committed}, not on {here})')
+        return
+    print("regs: registers, spills: spilled 32-bit words per thread; %: of "
+          "the shape's best")
+    print(_spill_summary(t))
+
+_SPILL_HEAVY = 100  # spilled words per thread from which a spill is heavy
+
+def _spill_summary(t):
+    """One line per shape from triton_spills' table (TF/s, spills per
+    shape tag), all at block_q 128, the tile height of the spill-free
+    reference: the fastest spill-free configuration, and the TF/s of the
+    configurations spilling 1 to _SPILL_HEAVY - 1 words and of those
+    spilling _SPILL_HEAVY or more, each as a percentage of the shape's
+    best configuration (from the unrounded medians; a range over the
+    configurations, 'none' without one).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    tags = [c[len('TF/s '):] for c in t.columns if c.startswith('TF/s ')]
+    tall = np.array([int(label.split('x')[0]) == 128 for label in t.index])
+
+    def span(x):
+        if len(x) == 0:
+            return 'none'
+        lo, hi = (int(round(v)) for v in (np.min(x), np.max(x)))
+        return f'{lo}%' if lo == hi else f'{lo}-{hi}%'
+    lines = []
+    for tag in tags:
+        tf = t[f'TF/s {tag}'].to_numpy(float)
+        sp = t[f'spills {tag}'].to_numpy(float)
+        rel = 100 * tf / np.nanmax(tf)
+        ok = tall & np.isfinite(tf)
+        free = ok & (sp == 0)
+        if free.any():
+            i = np.flatnonzero(free)[np.argmax(tf[free])]
+            best = f'{t.index[i]} {rel[i]:.0f}%'
+        else:
+            best = 'none'
+        some = span(rel[ok & (sp > 0) & (sp < _SPILL_HEAVY)])
+        heavy = span(rel[ok & (sp >= _SPILL_HEAVY)])
+        lines.append(f'{tag}, block_q 128: fastest spill-free {best}; '
+                     f'spilling 1-{_SPILL_HEAVY - 1} words {some}, '
+                     f'{_SPILL_HEAVY}+ words {heavy}')
+    return '\n'.join(lines)
+
+_SOFTMAX_OPS = ('masked_fill', 'amax', 'maximum', 'sub', 'exp', 'sum', 'div',
+                'mul')  # the operations of the online softmax, in its order
+
+def _kernel_kind(name):
+    """A CUDA kernel's kind in a few words: a library GEMM by the tile its
+    name encodes; an Inductor kernel (named after the operations it fuses)
+    by kind and the softmax operations among them; else its short name.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    m = re.match(r'triton_(\w{3})_fused_(.*?)(_\d+)?$', name)
+    if m:
+        kind = {'poi': 'pointwise', 'per': 'reduction',
+                'red': 'reduction'}.get(m[1], m[1])
+        ops = [op for op in _SOFTMAX_OPS if f'_{op}_' in f'_{m[2]}_']
+        return f'Inductor {kind}: ' + ', '.join(ops)
+    tile = re.search(r'_(\d+)x(\d+)_', name)
+    if 'gemm' in name and tile:
+        return f'library GEMM, tile {tile[1]} x {tile[2]}'
+    return 'library ' + _short_kernel(name, 50)
+
+def inductor_kernels(fn, *args):
+    """The CUDA kernels one call of a compiled function launches, most
+    launched first: library GEMMs by tile, and the Triton kernels Inductor
+    generated by kind (pointwise, reduction) and the softmax operations
+    each one fuses (read from its name); kernels of the same kind on one
+    line.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    with d2l._quiet():
+        fn(*args)  # compile
+    launches = _kernel_launches(lambda: fn(*args))
+    total = sum(c for c, _ in launches.values())
+    print(f'{total} launches per call, {len(launches)} distinct kernels:')
+    kinds = collections.Counter()
+    for name, (c, _) in launches.items():
+        kinds[_kernel_kind(name)] += c
+    for text, c in kinds.most_common():
+        print(f'{c:3d} x {text}')
+
+def _regen_kernels():
+    """The kernels section's measurements (the page's calls): entries
+    three-ways, shape-sweep, wave, rmsnorm and flash-sweep; returns
+    (command, table) pairs for the benchmark log.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    R = d2l.r2_config('r2').arch
+    cfg_8b = d2l.hw_config('Qwen/Qwen3-8B')
+    shapes = {'reference': (R, 8), 'Qwen3-8B': (cfg_8b, 1)}
+    seq = 4096
+    q, k, v = attention_inputs(R, batch=8, seq=seq)
+    ways = time_attention({
+        'chunked': d2l.chunked_causal_attention,
+        'compiled': torch.compile(d2l.chunked_causal_attention),
+        'SDPA': sdpa_causal}, q, k, v)
+    del q, k, v
+    torch.cuda.empty_cache()
+    wave = hw_wave_sweep(M=4096, K=4096, N=range(1024, 8193, 64))
+    d = 4096
+    x = torch.randn(8 * 4096, d, device='cuda')
+    w = torch.randn(d, device='cuda')
+    norms = time_fns({
+        'Triton': d2l.triton_rmsnorm, 'formula': d2l.rms_norm_formula,
+        'formula, compiled': torch.compile(d2l.rms_norm_formula),
+        'F.rms_norm': lambda x, w: F.rms_norm(x, (d,), w, eps=1e-6)},
+        x, w, nbytes=2 * x.nbytes)
+    del x, w
+    torch.cuda.empty_cache()
+    flash = flash_sweep(shapes, seq, block_q=(64, 128), block_k=(32, 64, 128),
+                        num_warps=(4, 8))
+    sweep = hw_shape_sweep(cfg_8b, M=2**np.arange(9, 15))
+    return [('time_attention', ways), ('hw_shape_sweep', sweep),
+            ('hw_wave_sweep', wave), ('time_fns', norms),
+            ('flash_sweep', flash)]
+
 import inspect
 import collections
 from collections import defaultdict
@@ -12962,6 +13922,1123 @@ def reach(bins, lo=0.5, strict=False):
     ok = (b['lo'] > lo if strict else b['lo'] >= lo).to_numpy()
     k = len(ok) if ok.all() else int(ok.argmin())  # bins that pass
     return int(b['gap_hi'].iloc[k - 1]) if k else 0
+
+def chip_specs():
+    """The accelerator table, one row per chip (indexed by name): memory
+    (GB, TB/s), on-chip SRAM (MB), dense peaks (TFLOP/s) in 16, 8 and 4
+    bits, power (W), scale-up and scale-out bandwidth (GB/s), each row with
+    its source and retrieval date. NaN where the vendor states nothing.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    df = d2l._hw_static('hw-chip-specs').set_index('chip')
+    d2l._check_specs(df)  # sources, dates, and the book's four rows
+    return df
+
+def derive_ratios(df):
+    """Add the design ratios to a chip table: the ridge point (FLOP/byte,
+    dense 16-bit), the sweep time C / beta (ms), the scale-out and
+    scale-up bytes per FLOP, and on-chip SRAM as a fraction of memory.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    out = df.copy()
+    out['ridge16'] = df.p16_tflops / df.mem_bw_tbs  # TFLOP/s over TB/s
+    out['sweep_ms'] = df.mem_gb / df.mem_bw_tbs
+    flops = df.p16_tflops * 1e12
+    out['net_bytes_per_flop'] = df.scaleout_gbs * 1e9 / flops
+    out['scaleup_bytes_per_flop'] = df.scaleup_gbs * 1e9 / flops
+    out['hbm_fraction_sram'] = df.sram_mb / (1000 * df.mem_gb)
+    return out
+
+def sweep_floor(specs, cfg, L, mem_util=0.9):
+    """The decode floor of a model that fills each chip: the largest batch
+    b_max of sequences of L tokens whose weights W and KV cache fit
+    mem_util of memory, the step time (W + b_max L k_KV) / beta that every
+    step at that batch needs (ms), and the per-user token rate it allows.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    mem = d2l.config_memory(cfg, L, 1)
+    W, kv = mem['weights'], mem['kv_cache']  # bytes; KV of one sequence
+    C, beta = specs.mem_gb * 1e9, specs.mem_bw_tbs * 1e12
+    b_max = np.floor((mem_util * C - W) / kv)
+    b_max = b_max.where(b_max >= 1)  # NaN: the weights alone do not fit
+    floor_ms = (W + b_max * kv) / beta * 1e3
+    return pd.DataFrame({'sweep_ms': C / beta * 1e3, 'b_max': b_max,
+                         'floor_ms': floor_ms, 'user_tps_max': 1e3 / floor_ms})
+
+def sram_chips_needed(model_bytes, sram_bytes, eta=0.8):
+    """Chips of sram_bytes each that hold model_bytes when a fraction eta
+    of every chip is usable (the rest holds activations and buffers).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    return math.ceil(model_bytes / (eta * sram_bytes))
+
+def hw_copy_bench(nbytes, kind='copy', repeats=20, graph=True):
+    """Bandwidth (GB/s) of streaming nbytes of fp32 on the GPU: 'read'
+    reads them `passes` times in one kernel (passes x nbytes moved), 'copy'
+    copies them once (2 nbytes: read + write). Returns gbs, ms per call
+    (median of repeats) and its MAD.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    x = torch.empty(nbytes // 4, device='cuda').uniform_()
+    if kind == 'read':
+        passes = max(1, 2**28 // nbytes)  # at least 256 MiB per kernel
+        fn, moved = (lambda: d2l.read_passes(x, passes)), passes * nbytes
+    else:
+        y = torch.empty_like(x)
+        fn, moved = (lambda: y.copy_(x)), 2 * nbytes
+    ms, mad = d2l._hw_stats(d2l._hw_time(fn, repeats, graph))
+    return dict(gbs=moved / ms / 1e6, ms=ms, mad=mad)
+
+def hw_matmul_op(m, n, k, dtype, device='cuda'):
+    """A zero-argument (m x k) @ (k x n) product in a format: 'fp32',
+    'tf32' (both FP32 storage), 'bf16', 'fp16', or 'fp8' (E4M3 with
+    per-tensor scales through torch._scaled_mm, bf16 output; only on a GPU
+    with fp8 tensor cores).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if dtype == 'fp8' and not d2l.has_fp8_cores(device):
+        raise ValueError(f'fp8 needs fp8 tensor cores (sm_89 or newer); '
+                         f'{d2l.device_name(device)} has none')
+    A = torch.randn(m, k, device=device)
+    B = torch.randn(n, k, device=device)  # B.T is (k, n), column-major
+    if dtype == 'fp8':
+        (A8, s_A), (B8, s_B) = (d2l.fp8_quant(X, granularity='tensor')
+                                for X in (A, B))
+        return lambda: torch._scaled_mm(A8, B8.T, scale_a=s_A, scale_b=s_B,
+                                        out_dtype=torch.bfloat16)
+    store = {'fp32': torch.float32, 'tf32': torch.float32,
+             'bf16': torch.bfloat16, 'fp16': torch.float16}[dtype]
+    A, Bt = A.to(store), B.to(store).T
+    return lambda: A @ Bt
+
+def hw_matmul_bench(m, n, k, dtype, repeats=20, graph=True):
+    """TFLOP/s of hw_matmul_op (2 m n k FLOPs per product): tflops, ms per
+    product (median of repeats) and its MAD.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    fn = hw_matmul_op(m, n, k, dtype)
+    with d2l._hw_tf32(dtype == 'tf32'):
+        ms, mad = d2l._hw_stats(d2l._hw_time(fn, repeats, graph))
+    return dict(tflops=2 * m * n * k / ms / 1e9, ms=ms, mad=mad)
+
+def chunked_causal_attention(q, k, v, chunk=512):
+    """Exact causal attention of q (B, H, N, d) against k and v
+    (B, H_kv, N, d), one chunk of keys at a time with the online softmax;
+    the H // H_kv query heads sharing a key-value head are stacked as rows
+    against it (GQA without copying k and v).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    B, H, N, d = q.shape
+    H_kv = k.shape[1]
+    Q = q.reshape(B, H_kv, H // H_kv * N, d)  # a group's queries as rows
+    pos_q = torch.arange(N, device=q.device).repeat(H // H_kv)[:, None]
+    lowest = torch.finfo(torch.float32).min
+    m = torch.full((B, H_kv, Q.shape[2], 1), lowest, device=q.device)
+    s = torch.zeros_like(m)
+    O = torch.zeros(Q.shape, device=q.device)
+    for start in range(0, N, chunk):
+        Kc, Vc = k[:, :, start:start + chunk], v[:, :, start:start + chunk]
+        pos_k = torch.arange(start, start + Kc.shape[2], device=q.device)
+        a = (Q @ Kc.transpose(-2, -1)).float() / math.sqrt(d)
+        a.masked_fill_(pos_k > pos_q, lowest)
+        m_new = torch.maximum(m, a.amax(-1, keepdim=True))
+        scale = torch.exp(m - m_new)  # rescale the past
+        P = torch.exp(a - m_new)
+        s = s * scale + P.sum(-1, keepdim=True)
+        O = O * scale + (P.to(Vc.dtype) @ Vc).float()
+        m = m_new
+    return (O / s).to(q.dtype).view(B, H, N, d)
+
+def tile_intensity(Tm, Tn, b=2):
+    """FLOPs per byte loaded of a Tm x Tn output tile: each K-slab of depth
+    T_k brings b T_k (Tm + Tn) bytes for 2 Tm Tn T_k FLOPs.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    return 2 * Tm * Tn / (b * (Tm + Tn))
+
+def tile_roof(rows, b=2, rf_kib=256):
+    """For each chip (a chip_specs row): the ridge R = P / beta (FLOP per
+    byte, dense 16-bit), the smallest square tile T = ceil(b R) that
+    reaches it from DRAM, its FP32 accumulators 4 T^2 (KiB), and the
+    register file of one SM (KiB).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    R = rows.p16_tflops / rows.mem_bw_tbs  # TFLOP/s over TB/s
+    T = np.ceil(b * R).astype(int)
+    return pd.DataFrame({'ridge': R, 'T': T, 'acc_kib': 4 * T**2 / 2**10,
+                         'rf_kib': rf_kib})
+
+def gemm_shapes(cfg, tokens):
+    """The weight products of one forward pass over `tokens` tokens of a
+    decoder (an Arch or a Transformers config): per product, the shape
+    M x N x K of one layer's matmul and the GFLOP over all layers (the head
+    once). The attention scores are not weight products.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    L, d, H, H_kv, d_h, f, V, _ = d2l.arch_dims(cfg)  # _: tied or not
+    products = [('QKV', (H + 2 * H_kv) * d_h, d, L), ('out', d, H * d_h, L),
+                ('gate-up', 2 * f, d, L), ('down', d, f, L), ('head', V, d, 1)]
+    return pd.DataFrame([
+        dict(name=name, M=tokens, N=n, K=k, gflop=2 * tokens * n * k * c / 1e9)
+        for name, n, k, c in products])
+
+@triton.jit
+def _rmsnorm_kernel(X, W, Y, d, eps, BLOCK: tl.constexpr):
+    row = tl.program_id(0)  # one program per row
+    cols = tl.arange(0, BLOCK)
+    mask = cols < d
+    x = tl.load(X + row * d + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
+    r = tl.rsqrt(tl.sum(x * x, axis=0) / d + eps)
+    tl.store(Y + row * d + cols, (x * r * w).to(Y.dtype.element_ty),
+             mask=mask)
+
+def triton_rmsnorm(x, weight, eps=1e-6):
+    """RMSNorm over the last dimension of x in one Triton kernel (one
+    program per row, FP32 accumulation).
+
+    Defined in :numref:`sec_lm_kernels`"""
+    X = x.reshape(-1, x.shape[-1]).contiguous()
+    Y = torch.empty_like(X)
+    _rmsnorm_kernel[(X.shape[0],)](X, weight, Y, X.shape[1], eps,
+                                   BLOCK=triton.next_power_of_2(X.shape[1]))
+    return Y.view_as(x)
+
+def rms_norm_formula(x, weight, eps=1e-6):
+    """RMSNorm as written: x / sqrt(mean(x^2) + eps) * weight.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight
+
+@triton.jit
+def _attend(q, K_tile, V_tile, m, s, acc, start, rows, N, scale,
+            MASK: tl.constexpr, CAUSAL: tl.constexpr, BLOCK_K: tl.constexpr):
+    """One key-value tile of the online softmax of a query tile.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    k = tl.load(K_tile, boundary_check=(0,))
+    a = tl.dot(q, tl.trans(k)) * scale  # scores in log2 units
+    if MASK:  # a tile on the diagonal, or past the last key
+        cols = start + tl.arange(0, BLOCK_K)
+        keep = cols[None, :] < N
+        if CAUSAL:
+            keep = keep & (rows[:, None] >= cols[None, :])
+        a = tl.where(keep, a, float('-inf'))
+    m_new = tl.maximum(m, tl.max(a, axis=1))
+    alpha = tl.exp2(m - m_new)  # rescale the past
+    p = tl.exp2(a - m_new[:, None])
+    v = tl.load(V_tile, boundary_check=(0,))
+    acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+    return m_new, s * alpha + tl.sum(p, axis=1), acc
+
+@triton.jit
+def _flash_fwd_kernel(Q, K, V, O, sm_scale, N, H, GROUP: tl.constexpr,
+                      D: tl.constexpr, BLOCK_Q: tl.constexpr,
+                      BLOCK_K: tl.constexpr, CAUSAL: tl.constexpr):
+    i, bh = tl.program_id(0), tl.program_id(1)  # query tile, (batch, head)
+    b, h = bh // H, bh % H
+    q_base = bh * N * D
+    kv_base = (b * (H // GROUP) + h // GROUP) * N * D  # the shared KV head
+    Q_tile = tl.make_block_ptr(Q + q_base, (N, D), (D, 1), (i * BLOCK_Q, 0),
+                               (BLOCK_Q, D), (1, 0))
+    K_tile = tl.make_block_ptr(K + kv_base, (N, D), (D, 1), (0, 0),
+                               (BLOCK_K, D), (1, 0))
+    V_tile = tl.make_block_ptr(V + kv_base, (N, D), (D, 1), (0, 0),
+                               (BLOCK_K, D), (1, 0))
+    q = tl.load(Q_tile, boundary_check=(0,))
+    m = tl.full([BLOCK_Q], float('-inf'), tl.float32)
+    s = tl.zeros([BLOCK_Q], tl.float32)
+    acc = tl.zeros([BLOCK_Q, D], tl.float32)
+    scale = sm_scale * 1.4426950408889634  # e^x = 2^(x log2 e)
+    rows = i * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    if CAUSAL:  # full tiles below the diagonal, then the diagonal tiles
+        lo = i * BLOCK_Q // BLOCK_K * BLOCK_K
+        hi = tl.minimum((i + 1) * BLOCK_Q, N)  # later keys: skipped
+    else:
+        lo, hi = N // BLOCK_K * BLOCK_K, N
+    for start in range(0, lo, BLOCK_K):
+        m, s, acc = _attend(q, K_tile, V_tile, m, s, acc, start, rows, N,
+                            scale, False, CAUSAL, BLOCK_K)
+        K_tile = tl.advance(K_tile, (BLOCK_K, 0))
+        V_tile = tl.advance(V_tile, (BLOCK_K, 0))
+    for start in range(lo, hi, BLOCK_K):
+        m, s, acc = _attend(q, K_tile, V_tile, m, s, acc, start, rows, N,
+                            scale, True, CAUSAL, BLOCK_K)
+        K_tile = tl.advance(K_tile, (BLOCK_K, 0))
+        V_tile = tl.advance(V_tile, (BLOCK_K, 0))
+    O_tile = tl.make_block_ptr(O + q_base, (N, D), (D, 1), (i * BLOCK_Q, 0),
+                               (BLOCK_Q, D), (1, 0))
+    tl.store(O_tile, (acc / s[:, None]).to(O.dtype.element_ty),
+             boundary_check=(0,))
+
+def flash_attention_triton(q, k, v, causal=True, block_q=128,
+                           block_k=64, num_warps=4, num_stages=2):
+    """Attention forward of q (B, H, N, d) against k and v (B, H_kv, N, d)
+    in one Triton kernel: one program per query tile and head, the online
+    softmax over key-value tiles; no dropout, no backward. Offsets are
+    32-bit: each tensor holds fewer than 2^31 elements.
+
+    Defined in :numref:`sec_lm_kernels`"""
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    B, H, N, D = q.shape
+    o = torch.empty_like(q)
+    grid = (triton.cdiv(N, block_q), B * H)
+    _flash_fwd_kernel[grid](q, k, v, o, 1 / math.sqrt(D), N, H,
+                            GROUP=H // k.shape[1], D=D, BLOCK_Q=block_q,
+                            BLOCK_K=block_k, CAUSAL=causal,
+                            num_warps=num_warps, num_stages=num_stages)
+    return o
+
+class ServingModel:
+    """Time and memory of serving a dense Qwen3 or Qwen3-MoE configuration
+    (or DeepSeek-V3's, with MLA and a shared expert) on n_chips identical
+    chips (a chip_specs row): weights of dtype_bytes, KV entries of
+    kv_bytes (or kv_bytes_override bytes per token), held kv_copies times
+    (MLA's latent split over heads by tensor parallelism: on every chip),
+    the fraction mem_util of memory usable. A calibration (hw_calibrate)
+    replaces the datasheet's FLOP/s and bandwidth by measured ones.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    def __init__(self, cfg, chip, calib=None, dtype_bytes=2, kv_bytes=2,
+                 mem_util=0.9, kv_bytes_override=None, n_chips=1,
+                 kv_copies=1):
+        self.cfg, self.calib = d2l._hw_cfg(cfg), dict(calib or {})
+        self.n_chips, self.kv_copies = n_chips, kv_copies
+        self.dtype_bytes, self.kv_bytes = dtype_bytes, kv_bytes
+        self.kv_override = kv_bytes_override
+        P, beta = d2l.hw_rates(chip, calib, dtype_bytes)  # FLOP/s, byte/s
+        self.P, self.beta = n_chips * P, n_chips * beta
+        self.C = n_chips * chip.mem_gb * 1e9 * mem_util  # usable bytes
+
+    def experts(self):
+        """(E, K, d_ff of an expert, MoE layers); (1, 1, d_ff, 0) when dense.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        c = self.cfg
+        E = getattr(c, 'num_experts', 0) or 0
+        if E <= 1:
+            return 1, 1, c.intermediate_size, 0
+        dense = set(getattr(c, 'mlp_only_layers', None) or [])
+        n_moe = sum(1 for i in range(c.num_hidden_layers)
+                    if i not in dense and (i + 1) % c.decoder_sparse_step == 0)
+        return E, c.num_experts_per_tok, c.moe_intermediate_size, n_moe
+
+    def n_params(self):
+        """(total, active): every expert, or the K experts a token uses (and
+        the shared experts every token uses).
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        c, (E, K, f, n_moe) = self.cfg, self.experts()
+        d, n_layers, d_h = c.hidden_size, c.num_hidden_layers, c.head_dim
+        attn = 2 * d * d_h * (c.num_attention_heads + c.num_key_value_heads)
+        norms = 2 * d_h + 2 * d  # query and key norms, two layer norms
+        if d2l._hw_mla(c):  # MLA: queries, keys and values from latents
+            attn, norms = d2l._hw_mla_params(c)
+        S = getattr(c, 'n_shared_experts', 0) or 0  # used by every token
+        embed = c.vocab_size * d * (1 if c.tie_word_embeddings else 2) + d
+        base = (embed + n_layers * (attn + norms)
+                + (n_layers - n_moe) * 3 * d * c.intermediate_size)
+        return (base + n_moe * ((E + S) * 3 * d * f + d * E),
+                base + n_moe * ((K + S) * 3 * d * f + d * E))
+
+    def weight_bytes(self):
+        return self.n_params()[0] * self.dtype_bytes
+
+    def kv_bytes_per_token(self):
+        c, k = self.cfg, self.kv_override
+        if k is None and d2l._hw_mla(c):  # a latent and a rotary key per layer
+            k = (c.num_hidden_layers * (c.kv_lora_rank + c.qk_rope_head_dim)
+                 * self.kv_bytes)
+        elif k is None:
+            k = (2 * c.num_hidden_layers * c.num_key_value_heads * c.head_dim
+                 * self.kv_bytes)
+        return k * self.kv_copies
+
+    def n_matmul(self):
+        """N_act: active parameters less a separate input embedding table.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        c = self.cfg
+        lookup = 0 if c.tie_word_embeddings else c.vocab_size * c.hidden_size
+        return self.n_params()[1] - lookup
+
+    def n_body(self):
+        """N_act less the LM head: the matrix parameters of the layers.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        return self.n_matmul() - self.cfg.vocab_size * self.cfg.hidden_size
+
+    def read_bytes(self, b, coverage=None):
+        """Weight bytes one step of b tokens reads; coverage: the fraction of
+        experts they touch (a number, a function of b, or None for uniform
+        routing).
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        c, (E, K, f, n_moe) = self.cfg, self.experts()
+        lookup = 0 if c.tie_word_embeddings else c.vocab_size * c.hidden_size
+        W = self.weight_bytes() - lookup * self.dtype_bytes
+        if n_moe == 0:
+            return W
+        frac = coverage(b) if callable(coverage) else coverage
+        if frac is None:
+            frac = d2l.moe_expert_coverage(E, K, b) / E
+        expert_bytes = 3 * c.hidden_size * f * self.dtype_bytes
+        return W - n_moe * E * expert_bytes * (1 - frac)
+
+    def prefill_time(self, n, b=1):
+        """Seconds to prefill b prompts of n tokens up to the last position's
+        logits: the larger of the FLOP time and the time to read the weights
+        and write the cache.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        c = self.cfg
+        head = self.n_matmul() - self.n_body()  # V d, run on the last position
+        attn = 2 * c.num_hidden_layers * c.num_attention_heads * c.head_dim * n**2
+        flops = b * (2 * self.n_body() * n + 2 * head + attn)
+        nbytes = self.read_bytes(b * n) + b * n * self.kv_bytes_per_token()
+        return max(flops / self.P, nbytes / self.beta) + self.launch()
+
+    def prefill_crossover(self):
+        """Prompt length at which attention FLOPs equal the FLOPs of the
+        layers' matrix products.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        c = self.cfg
+        return self.n_body() / (c.num_hidden_layers * c.num_attention_heads
+                                * c.head_dim)
+
+    def decode_terms(self, b, L, coverage=None):
+        """Seconds of one decode step of b sequences at context L: matrix
+        products, memory reads (weights, then every sequence's cache), and the
+        launch term of a calibrated chip.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        t_compute = 2 * self.n_matmul() * b / self.P
+        eta_kv = self.calib.get('eta_kv', 1.0)  # fitted cache-read efficiency
+        t_memory = (self.read_bytes(b, coverage) / self.beta
+                    + b * L * self.kv_bytes_per_token() / (eta_kv * self.beta))
+        return t_compute, t_memory, self.launch()
+
+    def decode_step(self, b, L, coverage=None):
+        t_compute, t_memory, t_launch = self.decode_terms(b, L, coverage)
+        return float(np.maximum(t_compute, t_memory)) + t_launch  # NaN stays
+
+    def max_batch(self, L):
+        """Largest b whose weights and caches fit (derivation D2).
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        free = self.C - self.weight_bytes()
+        return max(0, int(free // (L * self.kv_bytes_per_token())))
+
+    def L_crit(self):
+        """Context beyond which no batch makes decode compute-bound.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        k = self.kv_bytes_per_token() / self.calib.get('eta_kv', 1.0)
+        return 2 * self.n_matmul() / (self.P / self.beta * k)
+
+    def b_star(self, L):
+        """Batch at which decode turns compute-bound (inf beyond L_crit).
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        k = self.kv_bytes_per_token() / self.calib.get('eta_kv', 1.0)
+        slack = 2 * self.n_matmul() / (self.P / self.beta) - L * k
+        return self.read_bytes(1) / slack if slack > 0 else math.inf
+
+    def launch(self, passes=1):
+        """Kernel cost of passes forward passes on a calibrated chip (M2):
+        kernels per forward times alpha_k (times a fitted kappa in M3).
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        k = self.calib
+        return (passes * k.get('kernels_per_step', 0) * k.get('alpha_k', 0.0)
+                * k.get('kappa', 1.0))
+
+    def frontier(self, L, batches):
+        """Per-user and per-GPU tokens/s at each context in L and batch in
+        batches and at the capacity limit max_batch(L); regime 'bw', 'compute'
+        or 'infeasible' (beyond max_batch).
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        rows = []
+        for L_i in np.atleast_1d(L):
+            b_max = self.max_batch(int(L_i))
+            for b in sorted(set(np.atleast_1d(batches)) | {max(b_max, 1)}):
+                t_c, t_m, t_l = self.decode_terms(int(b), int(L_i))
+                t = max(t_c, t_m) + t_l
+                regime = ('infeasible' if b > self.max_batch(L_i) else
+                          'compute' if t_c > t_m else 'bw')
+                rows.append(dict(b=int(b), L=int(L_i), user_tps=1 / t,
+                                 gpu_tps=b / t / self.n_chips, regime=regime))
+        return pd.DataFrame(rows)
+
+    def gpu_s_per_mtok(self, b, L):
+        """GPU-seconds per million generated tokens at batch b, context L.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        return 1e6 * self.decode_step(b, L) * self.n_chips / b
+
+class TrainStepModel:
+    """Seconds per training step on one chip: forward and backward at its
+    FLOP/s, then one AdamW pass over the state at its bandwidth. Recipe
+    'bf16_pure' keeps weights, gradients and both moments in bf16;
+    'mixed16' adds fp32 master weights and fp32 moments.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    state = {'bf16_pure': 8, 'mixed16': 16}  # bytes held per parameter
+    traffic = {'bf16_pure': 14, 'mixed16': 28}  # bytes AdamW moves per one
+    loss_bytes = 40  # per logit: about ten fp32 passes over the logits
+
+    def __init__(self, cfg, chip, calib=None, recipe='bf16_pure'):
+        self.cfg, self.chip, self.recipe = d2l._hw_cfg(cfg), chip, recipe
+        self.serving = d2l.ServingModel(cfg, chip, calib)  # counts, rates
+        self.N = self.serving.n_params()[0]
+
+    def flops_per_token(self, s):
+        """Chapter 21's count, less an untied input embedding (a lookup)
+        plus the head's forward again (chunked_lm_loss recomputes it)."""
+        c = self.cfg
+        head = c.vocab_size * c.hidden_size
+        lookup = 0 if c.tie_word_embeddings else head
+        return (d2l.flops_per_token(c, T=s, causal_half=True)
+                - 6 * lookup + 2 * head)
+
+    def step_time(self, b, s, ckpt=False):
+        """b sequences of s tokens; ckpt recomputes the forward pass.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        m = self.serving
+        flops = self.flops_per_token(s) * b * s * (4 / 3 if ckpt else 1)
+        logits = self.cfg.vocab_size * b * s  # each one moved in fp32 by the loss
+        return (flops / m.P + (self.traffic[self.recipe] * self.N
+                               + self.loss_bytes * logits) / m.beta
+                + m.launch(passes=3))  # forward, and backward twice its kernels
+
+    def mfu(self, tokens_per_s, s):
+        """Model FLOPs utilization against the datasheet's bf16 peak.
+
+        Defined in :numref:`sec_lm_workload_hardware`"""
+        return d2l.mfu(tokens_per_s, self.cfg, self.chip.p16_tflops * 1e12,
+                       T=s, causal_half=True)
+
+def moe_expert_coverage(E, K, b):
+    """Expected number of distinct experts that b tokens touch when each
+    picks K of E uniformly (and independently of the others).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    return E * (1 - (1 - K / E)**b)
+
+def hw_calibrate(device=None, log=None):
+    """The chip as measured: P_eff_bf16 (FLOP/s), beta_eff (byte/s),
+    alpha_k (seconds per kernel in a CUDA graph), the GPU, and the
+    all-reduce's alpha_ar and beta_ar (None until 22.5's fit is committed).
+    From log, the box-microbench tables, or measured now on device (about
+    half a minute); None without a GPU or a committed log.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    tables = d2l._calib_tables(log, device)  # copies by size, bf16 products
+    if tables is None:
+        return None
+    copy, bf16_tflops, gpu = tables
+    alpha_k, _, _ = d2l.fit_alpha_beta(2 * copy.bytes, copy.ms / 1e3)
+    return dict(P_eff_bf16=bf16_tflops.max() * 1e12,  # the best product
+                beta_eff=copy.gbs.iloc[-1] * 1e9,  # the largest copy
+                alpha_k=alpha_k,  # the intercept: one kernel's fixed cost
+                gpu=gpu, **d2l._calib_allreduce())  # None before 22.5
+
+def hw_decode_bench(model, b, L, steps=64):
+    """Milliseconds per decode step of b sequences at context L: median
+    and MAD over steps replays of one CUDA graph.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    token = torch.randint(model.config.vocab_size, (b, 1), device='cuda')
+    with torch.inference_mode():
+        cache, refill = d2l.hw_static_cache(model, b, L)
+        position = torch.tensor([L], device='cuda')
+
+        def step():  # the cache holds L tokens again: every replay is alike
+            refill()
+            model(token, past_key_values=cache, cache_position=position,
+                  logits_to_keep=1)
+        times = d2l._hw_time(step, steps, max_inner=1)  # events, graph
+    ms, mad = d2l._hw_stats(times)  # median and MAD
+    return dict(ms=ms, mad=mad)
+
+def hw_prefill_bench(model, n, b=1, repeats=5):
+    """Milliseconds to prefill b random prompts of n tokens: median and MAD
+    after one warm-up.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    ids = torch.randint(model.config.vocab_size, (b, n), device='cuda')
+    start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    times = []
+    for _ in range(1 + repeats):
+        start.record()
+        out = d2l.hf_prefill(model, ids, n, keep=1)[0]
+        stop.record()
+        stop.synchronize()
+        times.append(start.elapsed_time(stop))
+        del out
+    ms, mad = d2l._hw_stats(times[1:])  # median and MAD
+    return dict(ms=ms, mad=mad)
+
+def hw_train_bench(model, b, s, repeats=10, warmup=3, chunk=2048):
+    """Milliseconds per training step on b random sequences of s tokens:
+    median and MAD.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True)
+    ids = torch.randint(model.config.vocab_size, (b, s + 1), device='cuda')
+
+    def step():
+        hidden = model.model(input_ids=ids[:, :-1]).last_hidden_state
+        loss, n = d2l.chunked_lm_loss(hidden, model.lm_head.weight,
+                                      ids[:, 1:], chunk=chunk)
+        (loss / n).backward()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+    times = d2l._hw_time(step, repeats, graph=False, max_inner=1,
+                         warmup=warmup)  # CUDA events around eager steps
+    ms, mad = d2l._hw_stats(times)  # median and MAD
+    return dict(ms=ms, mad=mad)
+
+def hw_h2d_bench(nbytes, pinned=True, direction='h2d', numa=None,
+                 device=None, repeats=10, huge_pages=False):
+    """Milliseconds per copy (median and MAD over repeats) and GB/s of
+    nbytes between host memory, pinned or pageable, and GPU memory: host to
+    device ('h2d') or back ('d2h'). CUDA events bracket enough back-to-back
+    copies for a few milliseconds; a pageable copy blocks the host, a
+    pinned one is queued. The host buffer lives on NUMA node numa if given,
+    in 2 MiB pages if huge_pages.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    host, gpu = d2l._copy_buffers(nbytes, pinned, numa, device, huge_pages)
+    src, dst = (host, gpu) if direction == 'h2d' else (gpu, host)
+    copies = d2l._copies_per_timing(nbytes)
+    start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    ms = []
+    with torch.cuda.device(gpu.device):
+        for _ in range(repeats + 1):  # the first round warms up
+            start.record()
+            for _ in range(copies):
+                dst.copy_(src, non_blocking=pinned)
+            stop.record()
+            stop.synchronize()
+            ms.append(start.elapsed_time(stop) / copies)
+    med, mad = d2l._hw_stats(ms[1:])
+    return dict(ms=med, mad=mad, gbs=nbytes / med / 1e6)
+
+def fit_alpha_beta(sizes, times, weights=None):
+    """Fit t = alpha + s / beta to transfer times (seconds) at sizes
+    (bytes) by weighted least squares, weights 1 / t^2 by default (each
+    point's relative error counts alike). Returns (alpha, beta, cov) with
+    alpha in seconds, beta in bytes per second and cov the 2 x 2
+    covariance of (alpha, beta).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    s = np.asarray(sizes, dtype=float)
+    t = np.asarray(times, dtype=float)
+    w = 1 / t**2 if weights is None else np.asarray(weights, dtype=float)
+    X = np.stack([np.ones_like(s), s], axis=1)  # columns: alpha, 1 / beta
+    XtW = X.T * w
+    A = np.linalg.inv(XtW @ X)
+    alpha, g = A @ (XtW @ t)
+    r = t - X @ np.array([alpha, g])
+    dof = max(len(t) - 2, 1)
+    cov_ag = A * (w @ r**2) / dof
+    J = np.array([[1.0, 0.0], [0.0, -1 / g**2]])  # d(alpha, beta)/d(alpha, g)
+    return float(alpha), float(1 / g), J @ cov_ag @ J.T
+
+def offload_breakeven(p_eff, link_bw, bytes_per_param_per_dir=2):
+    """T_link, the tokens per GPU and step above which the transfers of an
+    offloaded optimizer (bytes_per_param_per_dir down and as many up per
+    parameter, full duplex) hide behind the step's 6 N T FLOPs:
+    6 N T / p_eff >= b N / link_bw, so T >= p_eff b / (6 link_bw).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    return p_eff * bytes_per_param_per_dir / (6 * link_bw)
+
+def kv_load_vs_recompute(cfg, n, link_bw, p_eff, chip=None,
+                         alpha=0.0, n_max=None, beta_eff=None):
+    """Seconds to load the KV cache of prefixes of n tokens over a link
+    (alpha + n k_KV / link_bw) and to recompute them (ServingModel's
+    prefill_time at p_eff and the memory rate beta_eff, by default the
+    chip's datasheet; chip None: FLOPs alone), and the crossover: the
+    shortest prefix up to n_max (the model's context) from which loading
+    is at least as fast (inf if none).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    chip = d2l._flops_only_chip(p_eff) if chip is None else chip
+    m = d2l.ServingModel(cfg, chip, calib=dict(
+        P_eff_bf16=p_eff, beta_eff=beta_eff or chip.mem_bw_tbs * 1e12))
+    k = m.kv_bytes_per_token()  # bytes of K and V per token, all layers
+    n_max = n_max or cfg.max_position_embeddings
+
+    def times(x):
+        return alpha + x * k / link_bw, np.array([m.prefill_time(int(v))
+                                                  for v in x])
+    grid = np.unique(np.geomspace(1, n_max, 400).astype(int))
+    load, recompute = times(grid)
+    loses = np.flatnonzero(load > recompute)  # the last prefix it loses at
+    first = 0 if len(loses) == 0 else loses[-1] + 1
+    load_n, recompute_n = times(np.asarray(n))
+    return dict(n=np.asarray(n), load_s=load_n, recompute_s=recompute_n,
+                k_kv=k, n_max=n_max,
+                crossover=grid[first] if first < len(grid) else np.inf)
+
+def nccl_busbw_factor(op, k):
+    """Bus bandwidth over algorithm bandwidth (nccl-tests' convention): the
+    bytes each GPU's link carries per byte of the message.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    op = op.replace('_', '')
+    if op == 'allreduce':
+        return 2 * (k - 1) / k  # reduce-scatter, then all-gather
+    if op in ('allgather', 'reducescatter', 'alltoall'):
+        return (k - 1) / k
+    if op in ('broadcast', 'reduce'):
+        return 1.0
+    raise ValueError(f'unknown collective {op!r}')
+
+def coll_time(op, S, k, alpha, beta, algo='ring'):
+    """Seconds for a collective of S bytes per GPU on k GPUs, alpha (s)
+    per step, beta (bytes/s) per link and direction: a ring (direct for
+    all-to-all on a crossbar), or algo='tree' for the binary-tree
+    all-reduce (reduce up, broadcast down, the whole message per hop).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    op = op.replace('_', '')
+    if op not in ('allreduce', 'allgather', 'reducescatter', 'alltoall'):
+        raise ValueError(f'coll_time does not model {op!r}')
+    if algo == 'tree' and op == 'allreduce':
+        return 2 * math.ceil(math.log2(k)) * (alpha + S / beta)
+    if algo != 'ring':
+        raise ValueError(f'no {algo} {op} in this model')
+    steps = 2 * (k - 1) if op == 'allreduce' else k - 1
+    return steps * (alpha + S / (k * beta))  # S / k bytes per step
+
+def tree_link_loads(k, groups, pattern, S=1.0, staged=False):
+    """Bytes on each link of a two-level tree, its busier direction, when
+    k GPUs (groups: the GPUs below each uplink) run pattern on S bytes per
+    GPU: 'alltoall' (S / k to every other GPU) or 'allreduce' (a ring in
+    the groups' order, 2 (k - 1) / k S over each ring edge). Keys 'GPU i'
+    and 'uplink g'. staged: every byte passes through host memory above
+    the uplinks, even between two GPUs of one group.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    group = {i: gi for gi, grp in enumerate(groups) for i in grp}
+    assert len(group) == k, 'groups must hold the k GPUs once each'
+    if pattern == 'alltoall':
+        flows = [(i, j, S / k) for i in group for j in group if i != j]
+    elif pattern == 'allreduce':
+        ring = [i for grp in groups for i in grp]
+        flows = [(i, j, 2 * (k - 1) / k * S)
+                 for i, j in zip(ring, ring[1:] + ring[:1])]
+    else:
+        raise ValueError(f'unknown pattern {pattern!r}')
+    load = {}  # (link, direction): bytes
+    for i, j, b in flows:
+        hops = [(f'GPU {i}', 'up'), (f'GPU {j}', 'down')]
+        if staged or group[i] != group[j]:
+            hops += [(f'uplink {group[i]}', 'up'),
+                     (f'uplink {group[j]}', 'down')]
+        for hop in hops:
+            load[hop] = load.get(hop, 0) + b
+    out = {}
+    for (link, _), b in load.items():
+        out[link] = max(out.get(link, 0), b)
+    return out
+
+def pattern_time(k, groups, p, beta, beta_u, S=1.0, staged=False):
+    """Seconds of pattern p on the two-level tree: the busiest link's
+    bytes over that link's rate (bytes/s: beta for a GPU's link, beta_u
+    for an uplink).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    loads = tree_link_loads(k, groups, p, S, staged)
+    return max(b / (beta_u if link.startswith('uplink') else beta)
+               for link, b in loads.items())
+
+def a2a_busbw_ratio(k, groups, beta, beta_u, staged=False):
+    """Predicted bus bandwidth of the all-to-all over the ring
+    all-reduce's on a two-level tree (busbw = factor x S / time).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    busbw = {p: nccl_busbw_factor(p, k)
+             / pattern_time(k, groups, p, beta, beta_u, staged=staged)
+             for p in ('alltoall', 'allreduce')}
+    return busbw['alltoall'] / busbw['allreduce']
+
+def fat_tree(radix, tiers, oversub=1.0, rails=1):
+    """A two-tier (leaf-spine) or three-tier fat tree of radix-port
+    switches whose edge switches have `down` endpoint ports and
+    up = down / oversub uplinks; rails > 1 wires NIC i of each host to
+    rail i's edge switch of its group. Counts and the graph (networkx).
+
+    Defined in :numref:`sec_lm_networks`"""
+    import networkx as nx
+    r, G = radix, nx.Graph()
+    up = int(r // (1 + oversub))
+    down = int(round(oversub * up))
+    if tiers == 2:  # every leaf has one link to each spine
+        edge = [f'leaf{i}' for i in range(r)]
+        G.add_edges_from((l, f'spine{j}') for l in edge for j in range(up))
+    else:  # r pods: r/2 edge and `up` aggregation switches, r/2 cores each
+        edge = [f'edge{p}.{i}' for p in range(r) for i in range(r // 2)]
+        G.add_edges_from((e, f'agg{e[4:].split(".")[0]}.{j}')
+                         for e in edge for j in range(up))
+        G.add_edges_from((f'agg{p}.{j}', f'core{j}.{c}') for p in range(r)
+                         for j in range(up) for c in range(r // 2))
+    attach = {}  # endpoint -> its edge switch
+    for g in range(len(edge) // rails):
+        for h in range(down):
+            for nic in range(rails):
+                attach[f'host{g}.{h}/{nic}'] = edge[g * rails + nic]
+    G.add_edges_from(attach.items())
+    return dict(endpoints=len(attach), hosts=len(attach) // rails,
+                switches=G.number_of_nodes() - len(attach),
+                links=G.number_of_edges(), down=down, up=up, graph=G,
+                edge_switches=edge, attach=attach)
+
+def layer_params(cfg):
+    """Matmul parameters of one transformer layer that a token uses: the
+    attention projections plus the MLP (K experts of width d_ff for a
+    mixture of experts).
+
+    Defined in :numref:`sec_lm_networks`"""
+    d, d_h = cfg.hidden_size, cfg.head_dim
+    attn = 2 * d * d_h * (cfg.num_attention_heads + cfg.num_key_value_heads)
+    K = getattr(cfg, 'num_experts_per_tok', 0) or 1
+    d_ff = (cfg.moe_intermediate_size if K > 1 else cfg.intermediate_size)
+    return attn + K * 3 * d * d_ff
+
+def axis_ratio(axis, cfg, link_ridge, b, t, e, n_stage, b_g, T, k):
+    """D1: communication over compute time of one parallel axis ('tp',
+    'ep', 'pp', 'dp') on a link of ridge R = P_eff / beta (FLOP per byte),
+    with no overlap and attention FLOPs ignored; NaN for 'ep' of a dense
+    model.
+
+    Defined in :numref:`sec_lm_networks`"""
+    d, R, N_layer = cfg.hidden_size, link_ridge, layer_params(cfg)
+    d_ff = getattr(cfg, 'moe_intermediate_size', None) or math.nan
+    N_stage = cfg.num_hidden_layers * N_layer / n_stage
+    rho = {'tp': lambda: 4 / 3 * (t - 1) * d * b / N_layer * R,
+           'ep': lambda: 2 * b * (1 - 1 / e) / (9 * d_ff) * R,
+           'pp': lambda: d * b / (3 * N_stage) * R,
+           'dp': lambda: b_g / (3 * T) * R * (k - 1) / k}
+    return rho[axis]()
+
+AXIS_OVERLAP = {'tp': 0.0, 'ep': 0.5, 'pp': 0.9, 'dp': 0.9}
+
+def layout_fit(cfg, system, layout, tokens_per_step, p_eff=None, eps=0.15,
+               overlap=AXIS_OVERLAP, b=2, b_g=2, mfu=1.0):  #@save
+    """Per axis of a layout (degrees t, e, p, k) on a systems-table row:
+    the link it lands on (scale-up when the ranks it spans fit in one
+    domain), that link's ridge, GB per chip and step, the ratio after
+    overlap and whether it fits; attrs: the training state per chip.
+    P_eff is p_eff, else mfu times the chip's dense bf16 peak.
+
+    Defined in :numref:`sec_lm_networks`"""
+    P = p_eff or mfu * system.p16_tflops * 1e12
+    t, e, p, k = (layout[a] for a in 'tepk')
+    degree = {'tp': t, 'ep': e, 'pp': p, 'dp': k}
+    span = {'tp': t, 'ep': t * e, 'pp': t * e * p, 'dp': t * p * k}
+    par = dict(b=b, b_g=b_g, t=t, e=e, n_stage=p, T=tokens_per_step / k, k=k)
+    mem = d2l.state_per_chip(cfg, system, layout)
+    t_c = (6 * cfg.num_hidden_layers * layer_params(cfg) * tokens_per_step
+           / (t * p * k * P))  # compute seconds per chip and step
+    t_axis = {'ep': t_c * d2l.expert_flop_share(cfg)}  # ep: expert FLOPs
+    held = mem['n_held'] * t * p / (cfg.num_hidden_layers * layer_params(cfg))
+    rows = {}
+    for axis in (a for a in degree if degree[a] > 1):
+        up = span[axis] <= system.domain_chips
+        beta = 1e9 * (system.up_gbs_dir if up
+                      else system.scaleout_gbs_per_chip)
+        rho = axis_ratio(axis, cfg, P / beta, **par) * (
+            held if axis == 'dp' else 1)
+        rows[axis] = dict(degree=degree[axis], ridge=P / beta,
+                          link='scale-up' if up else 'scale-out',
+                          gb_per_step=rho * t_axis.get(axis, t_c) * beta / 1e9,
+                          ratio=rho * (1 - overlap[axis]))
+    fit = pd.DataFrame.from_dict(rows, orient='index')
+    fit['fit'] = fit.ratio <= eps
+    fit.attrs.update(mem, eps=eps)
+    return fit
+
+def layout_for(cfg, system, degrees, job_chips, tokens_per_step, **kw):
+    """The usual placement of a job of job_chips chips (all the system's
+    chips when it has no scale-out network): the largest power-of-two t,
+    then e, up to degrees and one domain, whose ratio fits (layout_fit
+    with the keywords kw); p pipeline stages; data parallelism over the
+    rest.
+
+    Defined in :numref:`sec_lm_networks`"""
+    n = job_chips if system.has_scaleout else int(system.chips)
+    D = int(min(system.domain_chips, n))
+
+    def place(t, e):
+        p = min(degrees['p'], n // (t * e))
+        return dict(t=t, e=e, p=p, k=n // (t * p))
+
+    def fits(axis, t, e):
+        return layout_fit(cfg, system, place(t, e), tokens_per_step,
+                          **kw).fit[axis]
+
+    powers = lambda cap: [2**i for i in range(int(math.log2(cap)), 0, -1)]
+    t = next((t for t in powers(min(degrees['t'], D)) if fits('tp', t, 1)), 1)
+    e = next((e for e in powers(min(degrees['e'], D // t))
+              if fits('ep', t, e)), 1)
+    return place(t, e)
+
+def diloco_wan_bandwidth(n_params, bytes_per_param, h_steps, t_step_s):
+    """Bytes/s a WAN must carry to hide one synchronization of the
+    parameters every h_steps steps of t_step_s seconds.
+
+    Defined in :numref:`sec_lm_networks`"""
+    return n_params * bytes_per_param / (h_steps * t_step_s)
+
+def ring_allreduce_time(S, G, alpha, beta):
+    """Seconds of a ring all-reduce of S bytes on G ranks: 2 (G - 1)
+    steps, each sending S / G bytes over a link of beta bytes/s and paying
+    alpha seconds of latency.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    return 2 * (G - 1) * (alpha + S / (G * beta))
+
+def tree_allreduce_time(S, n, g, a_in, a_out, beta, pipelined=True):
+    """Seconds of a double-binary-tree all-reduce of S bytes across n
+    nodes whose g GPUs form a chain: a leaf is g - 1 hops (latency a_in)
+    plus ceil(log2 n) hops (a_out) from its root, paid up and down.
+    Pipelined in small chunks, every rank sends 2 S bytes in all;
+    unpipelined (one tree), every hop carries the whole message.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    up = math.ceil(math.log2(n))
+    latency = (g - 1) * a_in + up * a_out
+    if pipelined:
+        return 2 * latency + 2 * S / beta
+    return 2 * (latency + (g - 1 + up) * S / beta)
+
+def hier_allreduce_time(S, n, g, a_in, b_in, a_out, b_out, rails=1):
+    """Seconds of a hierarchical all-reduce on n nodes of g GPUs:
+    reduce-scatter in the node, a ring all-reduce of each GPU's shard of
+    S / g across the nodes, all-gather in the node. The g shards leave a
+    node on its `rails` NICs (rails = g: one per GPU), each at b_out
+    min(rails, g) / g.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    intra = 2 * (g - 1) * (a_in + S / (g * b_in))  # both intra stages
+    b_shard = b_out * min(rails, g) / g
+    return intra + ring_allreduce_time(S / g, n, a_out, b_shard)
+
+def sharp_allreduce_time(S, alpha, beta):
+    """Seconds of an in-network all-reduce (SHARP, NVLS): each GPU sends S
+    once to the switches and receives the reduced S once.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    return alpha + S / beta
+
+def double_binary_tree(G):
+    """NCCL's two trees over G ranks as {rank: parent} dicts (None at the
+    root). In the first, the odd ranks are leaves; the second mirrors it
+    (even G) or shifts it by one (odd G), so that every leaf of one tree
+    is interior in the other.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    def tree(rank_at):  # rank_at(position) -> rank
+        parent = {}
+        for p in range(G):
+            bit = p & -p  # the lowest set bit: p's level in the tree
+            up = None if p == 0 else (p ^ bit) | (bit << 1)
+            if up is not None and up >= G:
+                up = p ^ bit
+            parent[rank_at(p)] = None if up is None else rank_at(up)
+        return parent
+    second = (lambda p: G - 1 - p) if G % 2 == 0 else (lambda p: (p + 1) % G)
+    return tree(lambda p: p), tree(second)
+
+def sim_collective(topo, algo, S, chunks):
+    """Seconds of an all-reduce of S bytes, simulated message by message.
+    Every rank has a sending and a receiving port of topo['beta'] bytes/s;
+    a port serves its waiting messages lowest chunk first, a message
+    passes both ports at once and arrives topo['alpha'] s later. 'ring':
+    2 (G - 1) steps of one S / G segment; 'tree': each half of S, cut into
+    chunks, is reduced up one of the two trees and broadcast down it.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    import heapq, itertools  # not in the d2l library preamble
+    G, alpha, beta = topo['G'], topo['alpha'], topo['beta']
+    Msg = collections.namedtuple('Msg', 'src dst nbytes chunk tag')
+    tick, events, free, waiting = itertools.count(), [], {}, {}
+    def at(t, *event):
+        heapq.heappush(events, (t, next(tick), event))
+    def serve(t, port):  # start the next waiting message if the port is idle
+        if waiting.get(port) and free.get(port, 0.0) <= t:
+            msg = heapq.heappop(waiting[port])[2]
+            free[port] = t + msg.nbytes / beta
+            at(free[port], 'port free', port, msg)
+            if port[0] == 'out':  # cut-through: the receiver starts too
+                offer(t, ('in', msg.dst), msg)
+    def offer(t, port, msg):  # queue msg at port, ordered by its chunk
+        heapq.heappush(waiting.setdefault(port, []),
+                       (msg.chunk, next(tick), msg))
+        serve(t, port)
+    def send(t, *fields):  # fields: src, dst, nbytes, chunk, tag
+        msg = Msg(*fields)
+        offer(t, ('out', msg.src), msg)
+    trees = double_binary_tree(G)
+    kids = [{r: [c for c in tr if tr[c] == r] for r in tr} for tr in trees]
+    def reduced(t, k, r, j):  # chunk j of tree k is summed at rank r
+        for dst in kids[k][r] if trees[k][r] is None else [trees[k][r]]:
+            send(t, r, dst, S / 2 / chunks, j,
+                 (k, 'down' if trees[k][r] is None else 'up'))
+    if algo == 'ring':
+        for r in range(G):
+            send(0.0, r, (r + 1) % G, S / G, 0, 0)  # tag: the step
+    else:
+        for j, k in itertools.product(range(chunks), range(2)):
+            for r in trees[k]:
+                if not kids[k][r]:  # a leaf starts chunk j up its tree
+                    reduced(0.0, k, r, j)
+    got, end = collections.Counter(), 0.0
+    while events:
+        t, _, (kind, port, msg) = heapq.heappop(events)
+        if kind == 'port free':
+            serve(t, port)
+            if port[0] == 'in':
+                end = max(end, t + alpha)
+                at(t + alpha, 'arrived', None, msg)
+            continue
+        if algo == 'ring':  # tag: the step
+            if msg.tag + 1 < 2 * (G - 1):
+                send(t, msg.dst, (msg.dst + 1) % G, msg.nbytes, msg.chunk,
+                     msg.tag + 1)
+            continue
+        k, way = msg.tag  # tree k, 'up' or 'down'
+        if way == 'down':
+            for c in kids[k][msg.dst]:
+                send(t, msg.dst, c, msg.nbytes, msg.chunk, msg.tag)
+        else:
+            got[k, msg.dst, msg.chunk] += 1
+            if got[k, msg.dst, msg.chunk] == len(kids[k][msg.dst]):
+                reduced(t, k, msg.dst, msg.chunk)
+    return end
+
+def hier_allreduce(tensor, intra_group, inter_group):
+    """All-reduce tensor in place over every rank in three stages:
+    reduce-scatter among the ranks of intra_group, all-reduce of each
+    rank's shard across inter_group, all-gather in intra_group. The groups
+    may use different backends: a CUDA tensor crosses a gloo group through
+    a pinned host copy. tensor.numel() must be a multiple of the size of
+    intra_group.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    from torch import distributed as dist  # not in the d2l preamble
+    flat = tensor.view(-1)
+    shard = flat.new_empty(flat.numel() // dist.get_world_size(intra_group))
+    dist.reduce_scatter_tensor(shard, flat, group=intra_group)
+    if shard.is_cuda and dist.get_backend(inter_group) == 'gloo':
+        host = torch.empty(shard.shape, dtype=shard.dtype, pin_memory=True)
+        host.copy_(shard)
+        dist.all_reduce(host, group=inter_group)
+        shard.copy_(host)
+    else:
+        dist.all_reduce(shard, group=inter_group)
+    dist.all_gather_into_tensor(flat, shard, group=intra_group)
+    return tensor
+
+DVFSFit = collections.namedtuple('DVFSFit', [
+    'P_s', 'k', 'f_star', 'f_min', 'f_knee', 'knee_x', 'step', 'edge',
+    'locks', 'clocks', 'power', 'rate', 'left_out', 'spread', 'source',
+    'a100'])
+
+def dvfs_fit(log):
+    """Fit P(f) = P_s + k f^3 (f in GHz: the clock each window ran at, one
+    point per clock) by least squares to the locked-clock windows of the
+    compute-bound workload; f* = (P_s / (2k))^(1/3) maximizes the work
+    per joule. Locks whose rate says they ran at another clock than the
+    one reported are left out (left_out: lock -> clock as run). f_min is
+    the lock of least energy per unit of work, f_knee where the power
+    curve steepens (knee_x: by how much), step the sweep's largest step,
+    edge whether f_min is the lowest lock, spread the largest relative
+    spread of a window's power across processes (NaN: one run).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    s = log[(log.kind == 'clock') & log.workload.str.startswith('matmul')]
+    s = s.sort_values('setting')
+    lock = s.setting.to_numpy() / 1e3
+    i = int(np.argmin(s.power_w.to_numpy() / s.rate.to_numpy()))  # J/FLOP
+    left_out = d2l._misreported_locks(s)  # {lock: clock its rate implies}
+    s = s[~np.isin(s.setting.to_numpy() / 1e3, list(left_out))]
+    f, P = d2l._clock_points(s)  # one point per clock as run: GHz, W
+    A = np.stack([np.ones_like(f), f**3], axis=1)  # P is linear in 1, f^3
+    (P_s, k), *_ = np.linalg.lstsq(A, P, rcond=None)
+    spread = (log.attrs.get('spread') or {}).get('power_w')
+    spread = (np.nanmax(np.asarray(spread, float)[s.index]) if spread
+              else 0.0 if log.attrs.get('n_proc', 1) > 1 else math.nan)
+    return DVFSFit(P_s, k, (P_s / (2 * k)) ** (1 / 3), lock[i],
+                   *d2l._power_knee(f, P),
+                   np.diff(lock).max() if len(lock) > 1 else math.nan,
+                   i == 0, s.setting.to_numpy() / 1e3,
+                   s.sm_mhz.to_numpy() / 1e3, s.power_w.to_numpy(),
+                   s.rate.to_numpy(), left_out, spread,
+                   log.attrs.get('source', ''), log.attrs.get('a100'))
+
+def hw_clock_sweep(clocks, workloads, device=0):
+    """Board power, clocks and work rate of each named workload with the SM
+    clock locked at each of clocks (MHz) on visible GPU `device`; needs
+    permission to lock clocks (sudo -n inside the regeneration).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    smi = d2l.hw_smi_card(device)  # nvidia-smi on that card, guarded
+    if smi('-lgc', f'{clocks[0]},{clocks[0]}').refused:
+        raise PermissionError('the driver refused to lock the SM clock')
+    rows = []
+    try:
+        for f in clocks:
+            smi('-lgc', f'{f},{f}')  # minimum = maximum: the clock is pinned
+            rows += d2l._sweep_rows('clock', f, workloads, smi)
+    finally:
+        smi.restore('-rgc')  # back to the default clocks, or say it failed
+    return pd.DataFrame(rows)
+
+def energy_per_token(power_trace, tokens):
+    """Joules per token of a traced window: the trapezoid integral of the
+    samples' power (W) over their times (s), divided by the tokens
+    produced over the trace's span.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    t = np.array([s['t'] for s in power_trace])
+    P = np.array([s['power_w'] for s in power_trace])
+    return float(np.sum((P[1:] + P[:-1]) / 2 * np.diff(t))) / tokens
+
+def cost_per_mtok_train(price_gpu_h, flops_per_token, p_peak, mfu,
+                        goodput=1.0):
+    """Dollars per million training tokens: a GPU-second costs
+    price_gpu_h / 3600 and trains mfu * goodput * p_peak / flops_per_token
+    tokens.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    return 1e6 * price_gpu_h / 3600 * flops_per_token / (
+        mfu * goodput * p_peak)
+
+def cost_per_mtok_serve(price_gpu_h, tps_per_gpu, utilization=1.0):  #@save
+    """Dollars per million served tokens at tps_per_gpu tokens/s while the
+    GPU serves a fraction utilization of the hours it is paid for."""
+    return 1e6 * price_gpu_h / 3600 / (tps_per_gpu * utilization)
+
+def owned_vs_rented(capex, life_h, power_kw, pue, elec_per_kwh, ops_per_h,
+                    rent_per_h):
+    """Owning costs h_own per hour, used or not (capex over its life, power
+    at the wall, operations); renting costs rent_per_h per used hour. Owning
+    is cheaper above the utilization u* = h_own / rent_per_h.
+    owned_per_used_h is h_own, the cost of an owned hour of work at full
+    use (h_own / u at utilization u).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    h_own = capex / life_h + power_kw * pue * elec_per_kwh + ops_per_h
+    return dict(owned_per_used_h=h_own, u_star=h_own / rent_per_h)
 
 def train_batch_ch13(net, X, y, loss, trainer, devices):
     """Train for a minibatch with multiple GPUs (defined in Chapter 13).
@@ -33266,6 +35343,10628 @@ def plot_ladder_fit(points, law, withheld, interval):
     ax.set_ylabel('validation loss (nats)')
     ax.legend(fontsize=8, loc='center left', bbox_to_anchor=(1, 0.5))
     ax.grid(True)
+
+HW_ARTIFACTS = {}  # box regeneration name: (DATA_HUB key, kind)
+
+HW_CAMPAIGNS = {}  # log name: (DATA_HUB key, kind, campaign, hardware)
+
+HW_STATIC = {}  # static table name (hw-...): (DATA_HUB key, kind)
+
+HW_JOBS = {}  # regeneration name: (driver name in d2l, zero-argument kwargs)
+
+HW_CONFIG_LOGS = {}  # (regeneration name, config): the campaign log it writes
+
+HW_PENDING = frozenset()  # box results the author declared pending
+
+HW_REVISIONS = {}  # Hub model id: pinned revision (chapter 22's new pins)
+
+HW_SHAPES = {}  # name: a model configuration built in code (no download)
+
+d2l.HW_REVISIONS['Qwen/Qwen3-30B-A3B'] = (
+    'ad44e777bcd18fa416d9da3bd8f70d33ebb85d39')
+d2l.HW_REVISIONS['Qwen/Qwen3-235B-A22B'] = (
+    '8efa61729e24bd65b1d152b5ab5409052aa80e65')
+
+class HWShape(dict):
+    """A model configuration as a dict with attribute access and to_dict,
+    so it reads like a Transformers configuration (config_memory,
+    flops_per_token) without a download.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def to_dict(self):
+        return dict(self)
+
+d2l.HW_SHAPES['dense-70b'] = d2l.HWShape(
+    model_type='qwen3', architectures=['Qwen3ForCausalLM'],
+    hidden_size=8192, num_hidden_layers=80, num_attention_heads=64,
+    num_key_value_heads=8, head_dim=128, intermediate_size=28672,
+    vocab_size=128256, tie_word_embeddings=False,
+    max_position_embeddings=131072, rope_theta=500000.0,
+    rms_norm_eps=1e-5, hidden_act='silu', attention_bias=False,
+    torch_dtype='bfloat16')
+
+d2l.HW_SHAPES['deepseek-r1-0528'] = d2l.HWShape(
+    model_type='deepseek_v3', architectures=['DeepseekV3ForCausalLM'],
+    hidden_size=7168, num_hidden_layers=61, num_attention_heads=128,
+    num_key_value_heads=128, q_lora_rank=1536, kv_lora_rank=512,
+    qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128,
+    intermediate_size=18432, moe_intermediate_size=2048,
+    n_routed_experts=256, n_shared_experts=1, num_experts_per_tok=8,
+    first_k_dense_replace=3, moe_layer_freq=1, num_nextn_predict_layers=1,
+    vocab_size=129280, tie_word_embeddings=False,
+    max_position_embeddings=163840, rope_theta=10000, rms_norm_eps=1e-6,
+    hidden_act='silu', attention_bias=False, torch_dtype='bfloat16')
+
+d2l.HW_ARTIFACTS['box-microbench'] = ('lm-hw-buildbox-microbench-v1', 'tar')
+d2l.HW_STATIC['hw-chip-specs'] = ('lm-hw-chip-specs-v1', 'csv')
+d2l.HW_CAMPAIGNS['a100-microbench'] = (
+    'lm-hw-a100-microbench-v1', 'tar', 'C-T2', 'A100 PCIe 40 GB')
+d2l.HW_CAMPAIGNS['a100-clocksweep'] = (
+    'lm-hw-a100-clocksweep-v1', 'tar', 'C-T2', 'A100 PCIe 40 GB')
+
+d2l.HW_JOBS['box-microbench'] = (
+    'regen_microbench', lambda: dict(config='box'))
+
+d2l.HW_CONFIG_LOGS[('box-microbench', 't2')] = 'a100-microbench'
+
+_HW_EXT = {'tar': '.tar', 'jsonl': '.jsonl.gz', 'csv': '.csv',
+           'json': '.json'}
+
+def _hw_rerun_root():
+    """Where regenerations write (relative to a chapter folder); D2L_HW_OUT
+    overrides it (the campaign launcher).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    return os.environ.get('D2L_HW_OUT') or os.path.join(
+        '..', 'data', 'lm', 'rerun', 'ch22')
+
+def _hw_encode(x):
+    """x as JSON values; DataFrames, arrays, tuples and namedtuples tagged
+    so that _hw_decode restores their type.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if isinstance(x, pd.DataFrame):
+        df, index = x, None
+        if not isinstance(df.index, pd.RangeIndex) or df.index.name:
+            index = [n if n is not None else f'level_{i}'
+                     for i, n in enumerate(df.index.names)]
+            df = df.copy()
+            df.index.names = index
+            df = df.reset_index()
+        doc = json.loads(df.to_json(orient='split', index=False,
+                                    double_precision=15, date_format='iso'))
+        return {'__frame__': dict(columns=doc['columns'], data=doc['data'],
+                                  index=index,
+                                  attrs=_hw_encode(dict(x.attrs)))}
+    if isinstance(x, pd.Series):
+        return _hw_encode(x.to_frame())
+    if hasattr(x, '_asdict') and hasattr(x, '_fields'):
+        return {'__namedtuple__': type(x).__name__,
+                'fields': {k: _hw_encode(v) for k, v in x._asdict().items()}}
+    if isinstance(x, np.ndarray):
+        return {'__array__': x.tolist(), 'dtype': str(x.dtype)}
+    if isinstance(x, dict):
+        return {str(k): _hw_encode(v) for k, v in x.items()}
+    if isinstance(x, tuple):
+        return {'__tuple__': [_hw_encode(v) for v in x]}
+    if isinstance(x, list):
+        return [_hw_encode(v) for v in x]
+    if isinstance(x, (np.integer, np.floating, np.bool_)):
+        return x.item()
+    if isinstance(x, torch.Tensor):
+        return {'__array__': x.detach().cpu().tolist(),
+                'dtype': str(x.dtype).replace('torch.', '')}
+    return x
+
+def _hw_decode(x):
+    """The inverse of _hw_encode.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if isinstance(x, list):
+        return [_hw_decode(v) for v in x]
+    if not isinstance(x, dict):
+        return x
+    if '__frame__' in x:
+        f = x['__frame__']
+        df = pd.DataFrame(f['data'], columns=f['columns'])
+        if f['index']:
+            df = df.set_index(f['index'])
+            df.index.names = [None if n.startswith('level_') else n
+                              for n in f['index']]
+        df.attrs.update(_hw_decode(f['attrs']))
+        return df
+    if '__namedtuple__' in x:
+        fields = {k: _hw_decode(v) for k, v in x['fields'].items()}
+        cls = getattr(d2l, x['__namedtuple__'], None)
+        if not (isinstance(cls, type) and getattr(cls, '_fields', None)
+                == tuple(fields)):
+            cls = collections.namedtuple(x['__namedtuple__'], list(fields))
+        return cls(**fields)
+    if '__array__' in x:
+        return np.array(x['__array__'], dtype=x['dtype'])
+    if '__tuple__' in x:
+        return tuple(_hw_decode(v) for v in x['__tuple__'])
+    return {k: _hw_decode(v) for k, v in x.items()}
+
+def _hw_write(path, result, meta):
+    """Write one entry (result with meta = {config, env, label, ...}) as
+    gzipped JSON, through a temporary file.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with gzip.open(tmp, 'wt', encoding='utf-8') as f:
+        json.dump(dict(meta=_hw_encode(meta), result=_hw_encode(result)), f)
+    os.replace(tmp, path)
+
+def _hw_read(path):
+    """(result, meta) of an entry written by _hw_write.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    with gzip.open(path, 'rt', encoding='utf-8') as f:
+        doc = json.load(f)
+    return _hw_decode(doc['result']), _hw_decode(doc['meta'])
+
+def _hw_entry_file(entry):
+    return f'{entry or "result"}.json.gz'
+
+def _hw_unpack(path, kind):
+    """The folder of a registered tar (extracted once, next to it), or the
+    one-table folder of a jsonl artifact (converted once).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    folder = os.path.join(os.path.dirname(path), 'extracted')
+    done = os.path.join(folder, '.complete')
+    if os.path.exists(done):
+        return folder
+    os.makedirs(folder, exist_ok=True)
+    if kind == 'tar':
+        with tarfile.open(path) as t:
+            t.extractall(folder, filter='data')
+    elif kind == 'jsonl':
+        with gzip.open(path, 'rt', encoding='utf-8') as f:
+            recs = [json.loads(line) for line in f]
+        meta = _hw_decode(recs.pop(0)['_meta'])
+        _hw_write(os.path.join(folder, _hw_entry_file(None)),
+                  pd.DataFrame(recs), meta)
+    else:
+        raise ValueError(f'kind {kind!r} has no entries')
+    open(done, 'w').close()
+    return folder
+
+def _hw_pack(folder, kind, out):
+    """Pack a regeneration folder into its artifact file out (tar: every
+    file under folder; jsonl: the one table, meta first).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    tmp = f'{out}.{os.getpid()}.tmp'
+    if kind == 'tar':
+        with tarfile.open(tmp, 'w') as t:
+            for root, _, files in sorted(os.walk(folder)):
+                for name in sorted(files):
+                    p = os.path.join(root, name)
+                    info = t.gettarinfo(p, os.path.relpath(p, folder))
+                    info.mtime, info.uid, info.gid = 0, 0, 0
+                    info.uname = info.gname = ''
+                    with open(p, 'rb') as f:
+                        t.addfile(info, f)
+    elif kind == 'jsonl':
+        result, meta = _hw_read(os.path.join(folder, _hw_entry_file(None)))
+        lines = [json.dumps({'_meta': _hw_encode(meta)})] + [
+            json.dumps(_hw_encode(rec)) for rec in result.to_dict('records')]
+        with open(tmp, 'wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb',
+                                                   mtime=0) as f:
+            f.write(('\n'.join(lines) + '\n').encode('utf-8'))
+    else:
+        raise ValueError(f'cannot pack kind {kind!r}')
+    os.replace(tmp, out)
+    return out
+
+def _hw_combine(results):
+    """One result from the same result of several processes: numbers that
+    differ become their median (elementwise in tables, arrays, lists and
+    the fields of dicts and namedtuples); everything else must agree. A
+    table records, per numeric column that differs, the relative spread
+    (max - min) / median of each row in attrs['spread'].
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    first = results[0]
+    if isinstance(first, pd.DataFrame):
+        for r in results[1:]:
+            if not (isinstance(r, pd.DataFrame) and r.shape == first.shape
+                    and list(r.columns) == list(first.columns)
+                    and r.index.equals(first.index)):
+                raise ValueError('tables differ in shape between processes')
+        out, spread = first.copy(), {}
+        for c in first.columns:
+            cols = [r[c].to_numpy() for r in results]
+            if all(pd.Series(x).equals(pd.Series(cols[0])) for x in cols):
+                continue
+            if (pd.api.types.is_numeric_dtype(first[c])
+                    and not pd.api.types.is_bool_dtype(first[c])):
+                x = np.stack(cols).astype(float)
+                out[c] = med = np.median(x, axis=0)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    spread[c] = ((x.max(0) - x.min(0)) / np.abs(med)).tolist()
+            else:
+                raise ValueError(f'column {c} differs between processes')
+        out.attrs = dict(first.attrs, n_proc=len(results), spread=spread)
+        return out
+    if hasattr(first, '_fields'):
+        return type(first)(*[_hw_combine([getattr(r, f) for r in results])
+                             for f in first._fields])
+    if isinstance(first, dict):
+        return {k: _hw_combine([r[k] for r in results]) for k in first}
+    if isinstance(first, (list, tuple)) and all(
+            len(r) == len(first) for r in results):
+        return type(first)(_hw_combine([r[i] for r in results])
+                           for i in range(len(first)))
+    if isinstance(first, np.ndarray) and first.dtype.kind in 'iuf':
+        return np.median(np.stack(results).astype(float), axis=0)
+    if isinstance(first, (int, float, np.integer, np.floating)) and not (
+            isinstance(first, (bool, np.bool_))):
+        same = all(r == first for r in results)
+        return first if same else float(np.median(results))
+    return first
+
+def _hw_smi(*query):
+    """Rows of `nvidia-smi --query-...` as lists of strings ([] if
+    nvidia-smi is absent or fails).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    try:
+        out = subprocess.run(['nvidia-smi', *query, '--format=csv,noheader'],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if out.returncode != 0:
+        return []
+    return [[c.strip() for c in line.split(',')]
+            for line in out.stdout.splitlines() if line.strip()]
+
+def _hw_visible_uuids():
+    """UUIDs of the GPUs this process sees (CUDA_VISIBLE_DEVICES applied).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if not torch.cuda.is_available():
+        return []
+    return ['GPU-' + str(torch.cuda.get_device_properties(i).uuid)
+            for i in range(torch.cuda.device_count())]
+
+def _hw_compute_procs():
+    """(gpu uuid, pid, foreign) for every compute process on the host; a
+    process is foreign when another user owns it (or its owner cannot be
+    read).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    procs = []
+    for row in _hw_smi('--query-compute-apps=gpu_uuid,pid'):
+        if len(row) < 2 or not row[1].isdigit():
+            continue
+        try:
+            with open(f'/proc/{row[1]}/status') as f:
+                uid = next(int(line.split()[1]) for line in f
+                           if line.startswith('Uid:'))
+            foreign = uid != os.getuid()
+        except (OSError, StopIteration, ValueError):
+            foreign = True
+        procs.append((row[0], int(row[1]), foreign))
+    return procs
+
+def _hw_contention():
+    """(foreign processes on this process's GPUs, compute processes of
+    anyone else on the other GPUs of the host).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    mine = set(_hw_visible_uuids())
+    procs = [p for p in _hw_compute_procs() if p[1] != os.getpid()]
+    foreign = sum(1 for u, _, f in procs if f and u in mine)
+    neighbours = sum(1 for u, _, _ in procs if u not in mine)
+    return foreign, neighbours
+
+def _hw_env():
+    """The software and hardware a measurement ran on: versions, the GPU
+    model and count, 8-character GPU UUID prefixes and a sha1 prefix of the
+    host name (never the name itself).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    import platform
+    env = dict(host=hashlib.sha1(platform.node().encode()).hexdigest()[:8],
+               python=platform.python_version(), torch=torch.__version__,
+               cuda=torch.version.cuda)
+    try:
+        import triton
+        env['triton'] = triton.__version__
+    except ImportError:
+        env['triton'] = None
+    if torch.cuda.is_available():
+        env['gpu'] = torch.cuda.get_device_name(0)
+        env['n_gpu'] = torch.cuda.device_count()
+        env['uuids'] = [u[4:12] for u in _hw_visible_uuids()]
+        env['nccl'] = '.'.join(map(str, torch.cuda.nccl.version()))
+        rows = _hw_smi('--query-gpu=driver_version')
+        env['driver'] = rows[0][0] if rows else None
+    else:
+        env['gpu'], env['n_gpu'] = None, 0
+    try:
+        git = subprocess.run(['git', 'rev-parse', '--short=12', 'HEAD'],
+                             capture_output=True, text=True, timeout=10)
+        env['git'] = git.stdout.strip() if git.returncode == 0 else None
+    except OSError:
+        env['git'] = None
+    return env
+
+def _gpu_short(name):
+    """'NVIDIA GeForce RTX 4090' -> 'RTX 4090'.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    for prefix in ('NVIDIA GeForce ', 'NVIDIA '):
+        if name and name.startswith(prefix):
+            return name[len(prefix):]
+    return name
+
+def _hw_regenerating():
+    """The chapter's regeneration names that D2L_RERUN lists. D2L_RERUN=1
+    (every regeneration of the chapter, four-card jobs and a 61 GB download
+    among them) is refused.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if os.environ.get('D2L_RERUN', '').strip() == '1':
+        raise ValueError('D2L_RERUN=1 would run every regeneration of this '
+                         'chapter; run tools/hw_regen.py with one of: '
+                         + ', '.join(d2l.HW_ARTIFACTS))
+    return d2l.lm_rerun(tuple(d2l.HW_ARTIFACTS))
+
+def _hw_regen_key(name):
+    """(key, kind) a regeneration of name writes: its box artifact, or with
+    D2L_HW_CONFIG (tools/hw_regen.py --config) the campaign log that
+    HW_CONFIG_LOGS names for that configuration.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    config = os.environ.get('D2L_HW_CONFIG')
+    if not config:
+        return d2l.HW_ARTIFACTS[name]
+    log = d2l.HW_CONFIG_LOGS.get((name, config))
+    if log is None:
+        raise KeyError(f'{name} has no campaign configuration {config!r}')
+    return d2l.HW_CAMPAIGNS[log][:2]
+
+def _hw_regen_dir(name):
+    """The folder a regeneration of name writes (the next version of its
+    key, _hw_regen_key); D2L_HW_PROC (set by tools/hw_regen.py) selects a
+    process's own subfolder.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    key, _ = _hw_regen_key(name)
+    folder = os.path.join(_hw_rerun_root(), d2l._next_key(key))
+    proc = os.environ.get('D2L_HW_PROC')
+    return os.path.join(folder, f'proc{proc}') if proc else folder
+
+def _hw_folder(name):
+    """The folder holding name's committed entries: the registered
+    artifact, else (in a regeneration run) the folder an earlier
+    regeneration wrote, else None. A tools/hw_regen.py process
+    (D2L_HW_PROC set) that reads another, unregistered result raises: an
+    unchecked or stale folder must not end up inside a new artifact.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    key, kind = d2l.HW_ARTIFACTS[name]
+    if key in d2l.DATA_HUB:
+        with d2l._quiet():
+            path = d2l.download_keyed(key)
+        return _hw_unpack(path, kind)
+    regen = _hw_regenerating()
+    if (os.environ.get('D2L_HW_PROC') is not None and name not in regen
+            and name not in d2l.HW_PENDING):
+        raise RuntimeError(f'{name} is not registered; register it before a '
+                           'regeneration that reads it')
+    if regen:
+        folder = os.path.join(_hw_rerun_root(), d2l._next_key(key))
+        if os.path.isdir(folder):
+            return folder
+    return None
+
+def _hw_pending(name, empty=None):
+    """The labelled stand-in for a result that is not there yet: empty()
+    if given, else an empty DataFrame, labelled '<name> pending'.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    result = empty() if empty is not None else pd.DataFrame()
+    if hasattr(result, 'attrs'):
+        result.attrs['label'] = f'{name} pending'
+    return result
+
+def _hw_load(name, entry=None):
+    """(result, meta) of a committed entry, or None while it is absent.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    folder = _hw_folder(name)
+    if folder is None:
+        return None
+    path = os.path.join(folder, _hw_entry_file(entry))
+    if not os.path.exists(path):
+        raise KeyError(f'{name} has no entry {entry!r}')
+    return _hw_read(path)
+
+def _hw_on_committed_card(env):
+    """True when this process's GPUs are the committed run's cards in the
+    same positions, False when they are other cards, None when either is
+    unknown. env['uuids'] (the short UUIDs _hw_env records) lists every
+    card the committed run saw, in bus order; a bench uses the first ones
+    (a single-card bench cuda:0), so the two lists are compared over their
+    common prefix: a single-card bench of a four-card regeneration ran on
+    its first card only. Two cards of one model differ by several percent
+    (the box's L2 latency: 98 ns on the card of box-microbench, 108 ns on
+    two others at the same clocks).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    committed = env.get('uuids')
+    try:
+        mine = [u[4:12] for u in _hw_visible_uuids()]
+    except Exception:  # no device properties (a test, a broken driver)
+        return None
+    if not committed or not mine:
+        return None
+    n = min(len(mine), len(committed))
+    return mine[:n] == list(committed[:n])
+
+def _hw_live(live_check, result, meta, label=''):
+    """Print the one agreement line of a live check, naming what it checks
+    (label): compared when this GPU is the committed run's GPU model, else
+    this GPU's values uncompared, after a line naming the committed run's
+    GPU (the tables above show its numbers, their live columns this
+    GPU's). A comparison on another card of the model than the committed
+    run's says 'another' (_hw_on_committed_card). A live check never fails
+    a run and never changes the committed numbers.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if live_check is None or not torch.cuda.is_available():
+        return
+    gpu = torch.cuda.get_device_name(0)
+    env = meta.get('env') or {}
+    committed = env.get('gpu')
+    same = gpu == committed
+    try:
+        with d2l._quiet():
+            text = live_check(result, same)
+    except Exception as e:  # report, never fail the page
+        text = f'not run ({type(e).__name__})'
+    what = f' ({label})' if label else ''
+    if not same:
+        print(f'committed run on {_gpu_short(committed) or "no GPU"}; '
+              f'live values on {_gpu_short(gpu)}')
+    card = _gpu_short(gpu)
+    if same and _hw_on_committed_card(env) is False:
+        card = f'another {card}'
+    print(textwrap.fill(  # a long "differs:" list wraps, within the page
+        f'live {"check" if same else "values"}{what} on {card}: '
+        f'{text}', width=80, subsequent_indent='  '))
+
+def _hw_result(name, compute, config, *, entry=None, live_check=None,
+               show=None, empty=None, live_label=''):
+    """The result of regeneration name (an HW_ARTIFACTS name; entry names
+    one part of a multi-part result) for the call's configuration (a
+    JSON-able dict of its arguments).
+
+    - D2L_RERUN names it: compute() runs and its result is written, with
+      config and the measurement environment, under the next version of the
+      key (tools/hw_regen.py runs this; never a notebook).
+    - Else the committed entry, whose stored configuration must equal
+      config (ValueError naming the first difference), then show(result)
+      and the one line of live_check(result, same_gpu), headed by
+      live_label.
+    - Else, in a regeneration run or when the author declared name pending
+      (HW_PENDING), the labelled pending result (_hw_pending); else
+      KeyError.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    assert name in d2l.HW_ARTIFACTS, name
+    config, rerun = d2l._jsonable(config), _hw_regenerating()
+    if name in rerun:
+        f0, n0 = _hw_contention()
+        t = time.time()
+        result = compute()
+        f1, n1 = _hw_contention()
+        env = dict(_hw_env(), contended=bool(f0 or f1),
+                   neighbours_busy=bool(n0 or n1),
+                   seconds=round(time.time() - t, 1))
+        meta = dict(name=name, entry=entry, config=config, env=env,
+                    run=os.environ.get('D2L_HW_CONFIG') or 'box',
+                    label=getattr(result, 'attrs', {}).get('label', ''))
+        _hw_write(os.path.join(_hw_regen_dir(name), _hw_entry_file(entry)),
+                  result, meta)
+        if show is not None:
+            show(result)
+        return result
+    loaded = _hw_load(name, entry)
+    if loaded is not None:
+        result, meta = loaded
+        d = d2l._config_diff(config, meta.get('config'))
+        if d:
+            key = d2l.HW_ARTIFACTS[name][0]
+            raise ValueError(f'page configuration differs from the committed '
+                             f'run {key}: {d[0]} {d[1]!r} != {d[2]!r}')
+        if show is not None:
+            show(result)
+        _hw_live(live_check, result, meta, live_label)
+        return result
+    if rerun or name in d2l.HW_PENDING:
+        return _hw_pending(name, empty)
+    raise KeyError(f'{name} is not committed yet: run tools/hw_regen.py '
+                   f'{name}')
+
+def hw_box_log(name, entry=None):
+    """A committed box result (an HW_ARTIFACTS name) for a section that
+    reads another section's measurement: the entry's result, or with
+    entry=None a dict of every entry of a multi-part result. No
+    configuration check and no live check; absent as in _hw_result.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    assert name in d2l.HW_ARTIFACTS, name
+    folder = _hw_folder(name)
+    if folder is None:
+        if _hw_regenerating() or name in d2l.HW_PENDING:
+            return _hw_pending(name)
+        raise KeyError(f'{name} is not committed yet: run tools/hw_regen.py '
+                       f'{name}')
+    path = os.path.join(folder, _hw_entry_file(entry))
+    if entry is not None or os.path.exists(path):
+        return _hw_read(path)[0]
+    return {f[:-len('.json.gz')]: _hw_read(os.path.join(folder, f))[0]
+            for f in sorted(os.listdir(folder)) if f.endswith('.json.gz')}
+
+def _hw_box_file(name, filename):
+    """Local path of a raw file (topo.txt, alpha_beta.json, ...) stored
+    with a committed box result, or None while the result is absent.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    folder = _hw_folder(name)
+    return None if folder is None else os.path.join(folder, filename)
+
+def hw_registered(name):
+    """True when the artifact of a chapter name (box result, campaign log
+    or static table) is registered in DATA_HUB.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    for registry in (d2l.HW_ARTIFACTS, d2l.HW_CAMPAIGNS, d2l.HW_STATIC):
+        if name in registry:
+            return registry[name][0] in d2l.DATA_HUB
+    raise KeyError(f'{name} is not a chapter-22 name')
+
+class CampaignPending(collections.namedtuple(
+        'CampaignPending', ['name', 'campaign', 'hardware'])):
+    """What hw_campaign_log returns while a campaign's log is not
+    registered: false in a test, and it names what is missing.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    def __bool__(self):
+        return False
+
+def hw_campaign_log(name):
+    """The committed log of a campaign run elsewhere (an HW_CAMPAIGNS
+    name): the dict of its entries (tar), its table (jsonl) or its JSON;
+    while the log is not registered, a CampaignPending (false), which is
+    the normal state of a campaign log, not an error.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if name not in d2l.HW_CAMPAIGNS:
+        raise KeyError(f'unknown campaign log {name!r}; one of '
+                       f'{sorted(d2l.HW_CAMPAIGNS)}')
+    key, kind, campaign, hardware = d2l.HW_CAMPAIGNS[name]
+    if key not in d2l.DATA_HUB:
+        return CampaignPending(name, campaign, hardware)
+    with d2l._quiet():
+        path = d2l.download_keyed(key)
+    if kind == 'json':
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    folder = _hw_unpack(path, kind)
+    entries = {f[:-len('.json.gz')]: _hw_read(os.path.join(folder, f))[0]
+               for f in sorted(os.listdir(folder)) if f.endswith('.json.gz')}
+    return entries.get('result', entries) if kind == 'jsonl' else entries
+
+def hw_status_line(log):
+    """The one line a display prints for a campaign log that is not
+    committed yet (empty for a committed log).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if not isinstance(log, CampaignPending):
+        return ''
+    if log.campaign.startswith('chapter'):
+        return f'{log.name}: {log.campaign}\'s measurement, not committed yet'
+    return f'{log.hardware}: campaign {log.campaign} not run yet'
+
+def _hw_static(name):
+    """A registered static table of the chapter (HW_STATIC): a DataFrame
+    (csv), a dict (json) or a folder (tar).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if name not in d2l.HW_STATIC:
+        raise KeyError(f'unknown table {name!r}')
+    key, kind = d2l.HW_STATIC[name]
+    if key not in d2l.DATA_HUB:
+        raise KeyError(f'{name} is not committed yet')
+    with d2l._quiet():
+        path = d2l.download_keyed(key)
+    if kind == 'csv':
+        return pd.read_csv(path)
+    if kind == 'json':
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    folder = os.path.join(os.path.dirname(path), 'extracted')
+    if not os.path.isdir(folder):
+        with tarfile.open(path) as t:
+            t.extractall(folder, filter='data')
+    return folder
+
+def hw_config(model_id):
+    """The text configuration of a Hub model at its pinned revision
+    (HF_REVISIONS, else HW_REVISIONS): configuration JSON only, no
+    weights.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    revision = d2l.HF_REVISIONS.get(model_id) or d2l.HW_REVISIONS.get(
+        model_id)
+    if revision is None:
+        raise KeyError(f'{model_id} is not pinned')
+    from transformers import AutoConfig
+    with d2l._quiet():
+        return AutoConfig.from_pretrained(model_id, revision=revision)
+
+HWRun = collections.namedtuple(
+    'HWRun', ['cmd', 'returncode', 'stdout', 'stderr', 'seconds', 'refused'])
+
+def hw_bin(tool):
+    """Path of a benchmark tool built by tools/build_hw_tools.sh (D2L_HW_BIN,
+    else ../data/hw-tools/bin), else on PATH, else None.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    folder = os.environ.get('D2L_HW_BIN') or os.path.join(
+        '..', 'data', 'hw-tools', 'bin')
+    return shutil.which(tool, path=folder) or shutil.which(tool)
+
+def _nccl_tests_env(env=None):
+    """The environment for the nccl-tests binaries: the torch wheel's NCCL
+    (libnccl.so.2) first on the library path.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    import nvidia.nccl
+    lib = os.path.join(list(nvidia.nccl.__path__)[0], 'lib')
+    env = dict(env or {})
+    path = env.get('LD_LIBRARY_PATH', os.environ.get('LD_LIBRARY_PATH', ''))
+    env['LD_LIBRARY_PATH'] = lib + (os.pathsep + path if path else '')
+    return env
+
+def hw_run(cmd, timeout_s, env=None, record=False):
+    """Run a command (a list) with a timeout and return an HWRun record.
+    On timeout the whole process group is killed and the record says why
+    (refused='timeout after N s'); a missing binary or a non-zero exit is
+    a refusal too. In a regeneration run a refusal raises instead (a
+    timeout fails the run), unless record=True: a configuration the tool
+    may refuse (a forced NCCL algorithm or protocol) is then a result, and
+    its refusal record is returned. env adds variables to the current
+    ones.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    t = time.time()
+    try:
+        proc = subprocess.Popen(
+            [str(c) for c in cmd], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True,
+            env=dict(os.environ, **(env or {})))
+    except OSError as e:
+        run = HWRun(list(cmd), None, '', str(e), 0.0,
+                    f'cannot start: {type(e).__name__}')
+    else:
+        try:
+            out, err = proc.communicate(timeout=timeout_s)
+            refused = (None if proc.returncode == 0 else
+                       f'exit status {proc.returncode}')
+        except subprocess.TimeoutExpired:
+            d2l._kill_session(proc)
+            out, err = proc.communicate()
+            refused = f'timeout after {timeout_s:g} s'
+        run = HWRun(list(cmd), proc.returncode, out, err,
+                    round(time.time() - t, 2), refused)
+    if run.refused and not record and _hw_regenerating():
+        raise RuntimeError(f'{os.path.basename(str(cmd[0]))}: {run.refused}'
+                           f'\n{run.stderr[-2000:]}')
+    return run
+
+def _hw_fmt(x, digits=None):
+    """A number as the prose quotes it: digits decimals if given, else 3
+    significant digits, thousands separated (integers, and whole floats
+    from 100 up, exact); NaN as an empty cell.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if isinstance(x, (bool, np.bool_)) or not isinstance(
+            x, (int, float, np.integer, np.floating)):
+        return str(x)
+    if isinstance(x, (float, np.floating)) and not np.isfinite(x):
+        return '' if np.isnan(x) else str(x)
+    if digits is not None:
+        return f'{x:,.{digits}f}'
+    if isinstance(x, (int, np.integer)) or (float(x).is_integer()
+                                            and math.fabs(x) >= 100):
+        return f'{int(round(x)):,}'
+    mag = math.floor(math.log10(math.fabs(x))) if x else 0
+    if mag >= 3:  # 533,907.3 -> 534,000
+        return f'{int(round(x, 2 - mag)):,}'
+    return f'{x:,.{max(0, 2 - mag)}f}'
+
+def show_table(df, digits=None, max_rows=15, headers=None, width=100):
+    """Print df as an aligned table: numbers rounded (digits: one int for
+    every column or a dict per column; default 3 significant digits),
+    columns renamed by headers, at most max_rows rows (a last line counts
+    the rest). A line wider than width characters raises: shorten the
+    headers instead.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if isinstance(df, pd.Series):
+        df = df.to_frame()
+    shown = df.head(max_rows)
+    cols = {}
+    for c in shown.columns:
+        d = digits.get(c) if isinstance(digits, dict) else digits
+        cols[(headers or {}).get(c, c)] = [_hw_fmt(v, d) for v in shown[c]]
+    table = pd.DataFrame(cols, index=shown.index)
+    table.index.names = [None] * table.index.nlevels  # no name line
+    show_index = not isinstance(df.index, pd.RangeIndex)
+    text = table.to_string(index=show_index, justify='right')
+    if len(df) > max_rows:
+        text += f'\n... {len(df) - max_rows} more rows'
+    wide = max(len(line) for line in text.splitlines())
+    if wide > width:
+        raise ValueError(f'table is {wide} characters wide (> {width}): '
+                         'pass shorter headers or fewer columns')
+    print(text)
+
+_HW_BOOK_TABLE = {  # tab_gpu_specs of sec_hardware, as printed (strings keep its rounding)
+    'H100 SXM': dict(mem_gb='80', mem_bw_tbs='3.35', p16_tflops='989',
+                     p8_tflops='1979', p4_tflops=None, tdp_w='700',
+                     ridge16='295', link='450'),
+    'B200': dict(mem_gb='180', mem_bw_tbs='8', p16_tflops='2250',
+                 p8_tflops='4500', p4_tflops='9000', tdp_w='1000',
+                 ridge16='281', link='900'),
+    'RTX 4090': dict(mem_gb='24', mem_bw_tbs='1.0', p16_tflops='165',
+                     p8_tflops='330', p4_tflops=None, tdp_w='450',
+                     ridge16='164', link='32'),
+    'RTX 5090': dict(mem_gb='32', mem_bw_tbs='1.8', p16_tflops='210',
+                     p8_tflops='419', p4_tflops='1676', tdp_w='575',
+                     ridge16='117', link='64')}
+
+_HW_SPEC_COLUMNS = (
+    'vendor', 'kind', 'year', 'mem_type', 'mem_gb', 'mem_bw_tbs', 'sram_mb',
+    'p16_tflops', 'p8_tflops', 'p4_tflops', 'tdp_w', 'scaleup_gbs',
+    'scaleup_note', 'scaleup_domain', 'scaleout_gbs', 'sparsity_note',
+    'source_url', 'retrieved', 'notes', 'status', 'tf32_tflops',
+    'fp32_tflops')
+
+def _book_round(x, printed):
+    """x rounded as the book prints `printed` (its number of decimals).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    decimals = len(printed.split('.')[1]) if '.' in printed else 0
+    return round(float(x), decimals) == float(printed)
+
+def _check_specs(df):
+    """Assert the table's contract: the 01_interfaces columns (plus status,
+    tf32_tflops, fp32_tflops), a source and a retrieval date per row, a
+    known kind and status, and the book's four rows reproduced (the ridge
+    to +-1 FLOP/byte, links as half the bidirectional scale-up figure).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    missing = [c for c in _HW_SPEC_COLUMNS if c not in df.columns]
+    assert not missing, f'chip table lacks columns {missing}'
+    assert df.index.name == 'chip' and df.index.is_unique
+    for chip, row in df.iterrows():
+        assert isinstance(row.source_url, str) and row.source_url.startswith(
+            'https://'), f'{chip}: no source_url'
+        assert isinstance(row.retrieved, str) and len(row.retrieved) == 10, (
+            f'{chip}: no retrieval date')
+        assert row.kind in ('gpu', 'tpu', 'asic', 'wafer', 'lpu'), chip
+        assert row.status in ('shipping', 'announced'), chip
+    for chip, book in _HW_BOOK_TABLE.items():
+        row = df.loc[chip]
+        for col in ('mem_gb', 'mem_bw_tbs', 'p16_tflops', 'p8_tflops',
+                    'p4_tflops', 'tdp_w'):
+            if book[col] is None:
+                assert np.isnan(row[col]), f'{chip} {col}: book has none'
+            else:
+                assert _book_round(row[col], book[col]), (
+                    f'{chip} {col}: {row[col]} != book {book[col]}')
+        ridge = row.p16_tflops / row.mem_bw_tbs
+        assert math.fabs(ridge - float(book['ridge16'])) <= 1, f'{chip} ridge'
+        assert _book_round(row.scaleup_gbs / 2, book['link']), f'{chip} link'
+
+d2l.DATA_HUB['lm-hw-chip-specs-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-chip-specs-v1.csv',
+    '173e1685760ac66e99376ce195fe667f83a15dcb')
+d2l.DATA_HUB['lm-hw-buildbox-microbench-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-microbench-v1.tar',
+    '157bc43c133638fe94bc5aeadb1059206f8dd2bd')
+
+def _hw_time(fn, repeats=20, graph=True, target_ms=2.0, max_inner=100,
+             warmup=3):
+    """Milliseconds per call of fn() on the current GPU, repeats values:
+    warm-up calls, then inner calls per timing (enough for target_ms, at
+    most max_inner), captured in one CUDA graph when graph (no launch
+    cost between them), timed with CUDA events.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    stop = torch.cuda.Event(enable_timing=True)
+    start.record()
+    fn()
+    stop.record()
+    stop.synchronize()
+    inner = int(min(max_inner, max(1, math.ceil(
+        target_ms / max(start.elapsed_time(stop), 1e-4)))))
+    if graph:
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            fn()
+        torch.cuda.current_stream().wait_stream(side)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            for _ in range(inner):
+                fn()
+        run = g.replay
+        run()
+    else:
+        def run():
+            for _ in range(inner):
+                fn()
+    times = []
+    for _ in range(repeats):
+        start.record()
+        run()
+        stop.record()
+        stop.synchronize()
+        times.append(start.elapsed_time(stop) / inner)
+    return np.array(times)
+
+def _hw_stats(t):
+    """(median, median absolute deviation) of the times t.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    med = float(np.median(t))
+    return med, float(np.median(np.abs(np.asarray(t) - med)))
+
+@contextlib.contextmanager
+def _hw_tf32(on):
+    """FP32 matrix products on TF32 tensor cores (on) or in full FP32.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    old = torch.backends.cuda.matmul.allow_tf32, torch.get_float32_matmul_precision()
+    torch.backends.cuda.matmul.allow_tf32 = on
+    torch.set_float32_matmul_precision('high' if on else 'highest')
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old[0]
+        torch.set_float32_matmul_precision(old[1])
+
+def _hw_fits(nbytes, fraction=0.5):
+    """True when nbytes fit in fraction of this GPU's memory (the ladders
+    skip larger working sets on a smaller card).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    return nbytes <= fraction * torch.cuda.get_device_properties(0).total_memory
+
+_HW_L1_KIB = {  # unified L1/shared-memory SRAM per SM by compute capability
+    (8, 0): 192, (8, 6): 128, (8, 9): 128, (9, 0): 256, (10, 0): 256,
+    (12, 0): 128}  # NVIDIA Ampere, Ada, Hopper and Blackwell tuning guides
+
+def _hw_frame(rows):
+    """A result table with the GPU it was measured on in its attrs: name,
+    memory, L2, SMs, shared memory and the unified L1/shared SRAM per SM.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    df = pd.DataFrame(rows)
+    p = torch.cuda.get_device_properties(0)
+    l1 = _HW_L1_KIB.get((p.major, p.minor))
+    df.attrs.update(gpu=_gpu_short(p.name), mem_bytes=int(p.total_memory),
+                    l2_bytes=int(p.L2_cache_size),
+                    n_sm=int(p.multi_processor_count),
+                    smem_per_sm=int(p.shared_memory_per_multiprocessor),
+                    l1_bytes=l1 * 2**10 if l1 else None)
+    return df
+
+def _hw_steady(bench, warm_s=0.5, hz=100):
+    """bench() (a dict) repeated for warm_s seconds, then once more for the
+    result under a power trace: that result plus the median SM clock (MHz)
+    and board power (W) sampled while it ran (NaN without samples; NVML
+    averages power over about a second, which the warm-up fills with the
+    same load). The warm-up brings the card to the clock and power it holds
+    under this load, so the timing and its clock come from one state.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    t = time.time()
+    while time.time() - t < warm_s:
+        bench()
+    with _hw_power_trace(hz) as samples:
+        r = bench()
+    return dict(r, sm_mhz=_hw_median(samples, 'sm_mhz'),
+                power_w=_hw_median(samples, 'power_w'))
+
+def _hw_median(samples, key):
+    """Median of key over the trace samples that have it (NaN if none).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    values = [x[key] for x in samples if x.get(key) is not None]
+    return float(np.median(values)) if values else math.nan
+
+_HW_GPU_FIELDS = ('clocks.max.sm', 'clocks.max.mem', 'power.limit',
+                  'power.default_limit', 'power.min_limit', 'power.max_limit',
+                  'pcie.link.gen.max', 'pcie.link.width.max',
+                  'pcie.link.gen.current', 'pcie.link.width.current')
+
+def _hw_number(s):
+    try:
+        x = float(s)
+    except (TypeError, ValueError):
+        return None
+    return int(x) if x.is_integer() else x
+
+def _hw_gpu_limits():
+    """Limits of the first visible GPU (nvidia-smi, by UUID): clocks, power
+    limits, PCIe link; its SM count and the host's GPU count.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if not torch.cuda.is_available():
+        return {}
+    uuid = _hw_visible_uuids()[0]
+    rows = _hw_smi('--query-gpu=' + ','.join(_HW_GPU_FIELDS), '-i', uuid)
+    vals = [x.split()[0] if x.split() else x
+            for x in (rows[0] if rows else [None] * len(_HW_GPU_FIELDS))]
+    out = {f.replace('.', '_'): _hw_number(v)
+           for f, v in zip(_HW_GPU_FIELDS, vals)}
+    out['n_sm'] = torch.cuda.get_device_properties(0).multi_processor_count
+    out['n_host'] = len(_hw_smi('--query-gpu=uuid'))
+    return out
+
+def _hw_pack_raw(raw):
+    """Raw tool output as gzip + base64 text, so a parser can be fixed and
+    rerun on the stored output later.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    import base64
+    data = raw.encode() if isinstance(raw, str) else bytes(raw)
+    return base64.b64encode(gzip.compress(data, mtime=0)).decode('ascii')
+
+def _hw_unpack_raw(text):
+    import base64
+    return gzip.decompress(base64.b64decode(text)).decode()
+
+def _hw_nvml_sampler(hz, samples, stop):
+    """Append NVML samples of the first visible GPU at hz until stop is set
+    (False if pynvml cannot be used).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+    except Exception:
+        return False
+    def run():
+        h = pynvml.nvmlDeviceGetHandleByUUID(_hw_visible_uuids()[0])
+        t0 = time.time()
+        while not stop.is_set():
+            samples.append(dict(
+                t=round(time.time() - t0, 3),
+                power_w=pynvml.nvmlDeviceGetPowerUsage(h) / 1000,
+                sm_mhz=pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_SM),
+                mem_mhz=pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_MEM),
+                temp_c=pynvml.nvmlDeviceGetTemperature(
+                    h, pynvml.NVML_TEMPERATURE_GPU),
+                throttle=int(
+                    pynvml.nvmlDeviceGetCurrentClocksEventReasons(h))))
+            stop.wait(1 / hz)
+        pynvml.nvmlShutdown()
+    import threading
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+@contextlib.contextmanager
+def _hw_power_trace(hz=10):
+    """Samples (t, power_w, sm_mhz, mem_mhz, temp_c, throttle) of the first
+    visible GPU at hz during the block: pynvml, else an `nvidia-smi -lms`
+    subprocess, else none (an empty list).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    import threading
+    samples, stop = [], threading.Event()
+    thread = (_hw_nvml_sampler(hz, samples, stop)
+              if torch.cuda.is_available() else False)
+    proc = None
+    if thread is False and torch.cuda.is_available():
+        try:
+            proc = subprocess.Popen(
+                ['nvidia-smi', '-i', _hw_visible_uuids()[0],
+                 '--query-gpu=power.draw,clocks.sm,clocks.mem,'
+                 'temperature.gpu,clocks_event_reasons.active',
+                 '--format=csv,noheader,nounits', f'-lms={int(1000 / hz)}'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                start_new_session=True)
+        except OSError:
+            proc = None
+    try:
+        yield samples
+    finally:
+        stop.set()
+        if thread:
+            thread.join(timeout=5)
+        if proc is not None:
+            d2l._kill_session(proc)
+            out = proc.communicate()[0]
+            for i, line in enumerate(out.splitlines()):
+                v = [x.strip() for x in line.split(',')]
+                if len(v) == 5:
+                    samples.append(dict(
+                        t=round(i / hz, 3), power_w=_hw_number(v[0]),
+                        sm_mhz=_hw_number(v[1]), mem_mhz=_hw_number(v[2]),
+                        temp_c=_hw_number(v[3]), throttle=int(v[4], 16)
+                        if v[4].startswith('0x') else None))
+
+@triton.jit
+def _l1_read_kernel(x_ptr, out_ptr, iters, WORK: tl.constexpr,
+                    BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for i in range(iters):
+        acc += tl.load(x_ptr + pid * WORK + (offs + i * BLOCK) % WORK,
+                       cache_modifier='.ca')
+    tl.store(out_ptr + pid * BLOCK + offs, acc)
+
+@triton.jit
+def _chase_kernel(next_ptr, pos_ptr, steps):
+    j = tl.load(pos_ptr)  # continue where the last launch stopped
+    for _ in range(steps):
+        j = tl.load(next_ptr + j)  # each address depends on the last load
+    tl.store(pos_ptr, j)
+
+@triton.jit
+def _read_kernel(x_ptr, out_ptr, n, passes, BLOCK: tl.constexpr):
+    pid, grid = tl.program_id(0), tl.num_programs(0)
+    offs = tl.arange(0, BLOCK)
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for _ in range(passes):
+        for start in range(pid * BLOCK, n, grid * BLOCK):
+            i = start + offs
+            acc += tl.load(x_ptr + i, mask=i < n, other=0.0,
+                           cache_modifier='.cg')  # L2 only, never L1
+    tl.store(out_ptr + pid * BLOCK + offs, acc)
+
+def read_passes(x, passes, block=2048, programs_per_sm=4, min_block=128):
+    """Read the fp32 tensor x passes times in one kernel (loads cached in
+    L2, not L1), so a working set that fits L2 is served from L2 after the
+    first pass and launch cost is paid once; returns the per-program sums.
+    A small x gets smaller blocks (down to min_block elements), so that
+    every SM still runs programs_per_sm programs: the small end of the
+    ladder then measures the memory system, not a half-empty grid.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    n_sm = torch.cuda.get_device_properties(x.device).multi_processor_count
+    programs = n_sm * programs_per_sm
+    while block > min_block and triton.cdiv(x.numel(), block) < programs:
+        block //= 2
+    grid = (max(1, min(programs, triton.cdiv(x.numel(), block))),)
+    out = torch.empty(grid[0] * block, device=x.device)
+    _read_kernel[grid](x, out, x.numel(), passes, BLOCK=block,
+                       num_warps=max(1, min(8, block // 256)))
+    return out
+
+_HW_L1_BYTES_PER_CLK = 128  # per SM per clock, Ada and Ampere whitepapers
+
+def _smem_compute(programs_per_sm=8, work=2048, block=1024, iters=8192,
+                  repeats=20):
+    x = torch.rand(torch.cuda.get_device_properties(0).multi_processor_count
+                   * programs_per_sm * work, device='cuda')
+    grid = (x.numel() // work,)
+    out = torch.empty(grid[0] * block, device='cuda')
+    fn = lambda: _l1_read_kernel[grid](x, out, iters, WORK=work, BLOCK=block,
+                                       num_warps=4)
+    with d2l._quiet():  # the first call compiles
+        fn()
+    r = _hw_steady(lambda: dict(zip(('ms', 'mad'), _hw_stats(
+        _hw_time(fn, repeats, graph=False, max_inner=1)))))
+    p = torch.cuda.get_device_properties(0)
+    moved = grid[0] * iters * block * 4
+    peak = p.multi_processor_count * _HW_L1_BYTES_PER_CLK * r['sm_mhz'] / 1e6
+    return dict(r, gpu=_gpu_short(p.name), mem_bytes=int(p.total_memory),
+                tbs=moved / r['ms'] / 1e9, n_sm=p.multi_processor_count,
+                peak_tbs=peak)
+
+def _show_smem(r):
+    if not r:
+        return
+    print(f"L1 loads: {_hw_sig(r['tbs'])} TB/s measured; bound "
+          f"{r['n_sm']} SMs x {_HW_L1_BYTES_PER_CLK} B/clk x "
+          f"{_hw_sig(r['sm_mhz'] / 1000, 3)} GHz = {_hw_sig(r['peak_tbs'])} "
+          'TB/s')
+
+def _smem_live(r, same):
+    live = _smem_compute(repeats=5)
+    return _hw_agreement([('L1', r.get('tbs'), live['tbs'], r.get('mad', 0)
+                           / r.get('ms', 1))], same, 'TB/s')
+
+def hw_smem_bench():
+    """L1 load bandwidth of every SM at once (TB/s), with the bound
+    n_SM x 128 B/clk x the median SM clock sampled while the kernel ran.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    return _hw_result('box-microbench', _smem_compute, dict(kernel='l1-read'),
+                      entry='smem', live_check=_smem_live, show=_show_smem,
+                      empty=dict, live_label='L1')
+
+def _chase_next(nbytes, line=128, seed=0):
+    """The pointer-chase array over nbytes: one int32 per line bytes, a
+    random cycle through all of them (each entry the next one's index).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    n_lines, stride = nbytes // line, line // 4
+    g = torch.Generator(device='cuda').manual_seed(seed)
+    perm = torch.randperm(n_lines, device='cuda', generator=g)
+    nxt = torch.zeros(nbytes // 4, dtype=torch.int32, device='cuda')
+    nxt[perm * stride] = (torch.roll(perm, -1) * stride).int()
+    return nxt  # index 0 (line 0) is on the cycle: the chase starts there
+
+def _chase_ns(nbytes, steps=16384, repeats=5, warm_lines=2**20):
+    """ns per load of the chase over nbytes: one warm-up walk over the whole
+    cycle (up to warm_lines lines), then timed walks of steps loads, each
+    continuing where the last stopped (a cycle larger than the L2 keeps
+    missing it).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    nxt = _chase_next(nbytes)
+    pos = torch.zeros(1, dtype=torch.int32, device='cuda')
+    with d2l._quiet():  # the first launch compiles
+        _chase_kernel[(1,)](nxt, pos, min(nbytes // 128, warm_lines),
+                            num_warps=1)
+    fn = lambda: _chase_kernel[(1,)](nxt, pos, steps, num_warps=1)
+    t = _hw_time(fn, repeats, graph=False, max_inner=1, warmup=0)
+    ms, mad = _hw_stats(t)
+    return dict(bytes=nbytes, ns_per_load=ms * 1e6 / steps,
+                mad=mad * 1e6 / steps)
+
+def _latency_sweep(sizes):
+    """The pointer-chase sweep: one row per working set (bytes) that fits,
+    in the order given, each measured after the ones before it.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    return _hw_frame([_chase_ns(s) for s in sizes if _hw_fits(s)])
+
+def _latency_live(r, same, sizes):
+    """The latency live check: the committed sweep over sizes (the stored
+    configuration, which _hw_result has checked) run again in its order,
+    compared at the first, the middle and the last committed point.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if not len(r):
+        return 'no committed points'
+    live = _latency_sweep(sizes).set_index('bytes').ns_per_load
+    picks = r.iloc[[0, len(r) // 2, -1]]
+    pairs = [(f"{_hw_bytes(b)}", ns, float(live[b]), mad / ns)
+             for b, ns, mad in zip(picks.bytes, picks.ns_per_load, picks.mad)
+             if b in live.index]
+    return _hw_agreement(pairs, same, 'ns')
+
+def _latency_plateaus(lat):
+    """(L1, L2, DRAM) ns per dependent load: medians over working sets up to
+    a quarter of the L1, from 1 MiB to a quarter of the L2, and from four
+    times the L2 up.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    l1 = lat.attrs.get('l1_bytes') or 128 * 2**10
+    l2 = lat.attrs.get('l2_bytes') or 2**25
+    b, ns = lat.bytes, lat.ns_per_load
+    return tuple(float(ns[m].median()) if m.any() else math.nan for m in (
+        b <= l1 / 4, (b >= 2**20) & (b <= l2 / 4), b >= 4 * l2))
+
+def _show_latency(lat):
+    if lat.empty:
+        return
+    l1, l2, dram = _latency_plateaus(lat)
+    print(f'latency per dependent load: L1 {_hw_sig(l1)} ns, '
+          f'L2 {_hw_sig(l2)} ns, DRAM {_hw_sig(dram)} ns')
+
+def hw_latency_bench(sizes):
+    """Nanoseconds per dependent load (one thread chasing a random cycle)
+    for working sets of each size in bytes: L1, L2 and DRAM latency.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    sizes = [int(s) for s in sizes]
+    return _hw_result('box-microbench', lambda: _latency_sweep(sizes),
+                      dict(sizes=sizes), entry='latency',
+                      live_check=lambda r, same: _latency_live(r, same,
+                                                               sizes),
+                      show=_show_latency, live_label='latency')
+
+def _hw_sig(x, digits=2):
+    """x at `digits` significant digits, thousands separated.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if x is None or not np.isfinite(x):
+        return 'n/a'
+    if x == 0:
+        return '0'
+    mag = math.floor(math.log10(math.fabs(x)))
+    r = round(x, digits - 1 - mag)
+    return f'{r:,.{max(0, digits - 1 - mag)}f}'
+
+def _hw_bytes(n):
+    """4096 -> '4 KiB', 2**30 -> '1 GiB'.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    for unit, size in (('GiB', 2**30), ('MiB', 2**20), ('KiB', 2**10)):
+        if n >= size:
+            return f'{n / size:g} {unit}'
+    return f'{n} B'
+
+def _hw_agreement(points, same, unit, floor=0.1, k=5):
+    """The live line: on the committed run's GPU, the largest relative
+    difference of (label, committed, live, committed relative noise)
+    points, and 'differs' for any beyond max(k x noise, floor): series not
+    run back to back with unlocked clocks move by several percent with the
+    card's temperature; on another GPU, the live values.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if not same:
+        return ', '.join(f'{p[0]} {_hw_sig(p[2])}' for p in points) + f' {unit}'
+    diffs = [(p[0], p[1], p[2], math.fabs(p[2] - p[1]) / p[1]) for p in points]
+    worst = max(d[3] for d in diffs)
+    bad = [d for d, p in zip(diffs, points) if d[3] > max(k * p[3], floor)]
+    text = (f'{len(points)} point{"s" if len(points) > 1 else ""}, largest '
+            f'difference {worst:.0%}')
+    if bad:
+        text += '; differs: ' + ', '.join(
+            f'{d[0]} {_hw_sig(d[2])} vs {_hw_sig(d[1])} {unit}' for d in bad)
+    return text
+
+def _hw_noise(df, i, col):
+    """Relative noise of row i's col in a committed table: the larger of
+    its within-process MAD (over the timed repeats) and its spread between
+    the regeneration's processes.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    row = df.iloc[i]
+    spread = df.attrs.get('spread', {}).get(col)
+    return max(row.mad / row.ms, spread[i] if spread else 0.0)
+
+def _ladder_live(r, same):
+    picks = [s for s in (2**26, 2**30, 2**32) if _hw_fits(s)]
+    pts = []
+    for s in picks:
+        hit = np.flatnonzero((r.kind == 'read').to_numpy()
+                             & (r.bytes == s).to_numpy())
+        if len(hit):
+            i = int(hit[0])
+            pts.append((_hw_bytes(s), r.gbs.iloc[i], d2l.hw_copy_bench(
+                s, 'read', repeats=5)['gbs'], _hw_noise(r, i, 'gbs')))
+    return _hw_agreement(pts, same, 'GB/s')
+
+def _dtype_live(r, same):
+    n = int(r.attrs.get('n', 8192))
+    fp8 = d2l.has_fp8_cores('cuda')  # fp8 tensor cores: sm_89 and newer
+    pts = [(f, r.tflops.iloc[i],
+            d2l.hw_matmul_bench(n, n, n, f, repeats=5)['tflops'],
+            _hw_noise(r, i, 'tflops'))
+           for i, f in enumerate(r.format)
+           if f == 'bf16' or (f == 'fp8' and fp8)]
+    return _hw_agreement(pts, same, 'TFLOP/s')
+
+_HW_DATASHEET = {'fp32': 'fp32_tflops', 'tf32': 'tf32_tflops',
+                 'bf16': 'p16_tflops', 'fp16': 'p16_tflops',
+                 'fp8': 'p8_tflops'}
+
+_HW_BOOST_MHZ = {  # the boost clock the vendor's peak figures assume
+    'RTX 4090': 2520,  # NVIDIA RTX 4090 product page
+    'A100 PCIe 40 GB': 1410}  # NVIDIA A100 datasheet
+
+def _hw_unsupported(fmt, device='cuda'):
+    """Why device cannot run hw_matmul_bench in format fmt ('no fp8 tensor
+    cores' for fp8 before sm_89), or None when it can.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if fmt == 'fp8' and not d2l.has_fp8_cores(device):
+        return 'no fp8 tensor cores'
+    return None
+
+def _hw_chip_row(gpu, mem_bytes, specs):
+    """The chip-table row of a measured GPU: the longest row name inside
+    the device name (letters and digits, case ignored) whose capacity is
+    within 10% of the device's memory (mem_bytes, unchecked if None);
+    None when no row fits (an A100 SXM 80 GB is not the A100 PCIe 40 GB).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if not gpu:
+        return None
+    key = lambda name: re.sub(r'[^a-z0-9]', '', name.lower())
+    for chip in sorted((c for c in specs.index if key(c) in key(gpu)),
+                       key=len, reverse=True):
+        gib = specs.loc[chip, 'mem_gb']
+        if mem_bytes is None or math.fabs(mem_bytes / 2**30 / gib - 1) <= 0.1:
+            return chip
+    return None
+
+def _show_dtypes(r):
+    """The format ladder against the datasheet, with the spread between
+    processes and the SM clock and board power while each format ran.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if r.empty:
+        return
+    specs = d2l.chip_specs()
+    chip = _hw_chip_row(r.attrs.get('gpu'), r.attrs.get('mem_bytes'), specs)
+    sheet = [specs.loc[chip, _HW_DATASHEET[f]] if chip else math.nan
+             for f in r.format]
+    cols = {'format': r.format, 'TFLOP/s': [_hw_sig(x) for x in r.tflops]}
+    spread = r.attrs.get('spread', {}).get('tflops')
+    if spread:
+        cols['spread'] = [f'{100 * x:.1f}%' for x in spread]
+    cols.update({'datasheet': sheet, 'fraction': [
+        f'{m / s:.0%}' if s == s else '' for m, s in zip(r.tflops, sheet)]})
+    if 'sm_mhz' in r:
+        cols['SM GHz'] = [_hw_sig(x / 1000, 3) for x in r.sm_mhz]
+        cols['W'] = [_hw_sig(x, 3) for x in r.power_w]
+    show_table(pd.DataFrame(cols))
+    for f, why in r.attrs.get('unsupported', {}).items():
+        print(f'{f}: not measured, {why} on the {r.attrs.get("gpu")}')
+    if chip in _HW_BOOST_MHZ:
+        print(f'datasheet peaks assume the {_HW_BOOST_MHZ[chip] / 1000:.2f} '
+              'GHz boost clock')
+
+def _ladder_plateaus(ladder):
+    """(L2 read, DRAM read, DRAM copy) in GB/s: medians over 4 MiB to half
+    the L2 and over working sets of at least 1 GiB.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    l2 = ladder.attrs.get('l2_bytes', 0)
+    read, copy = ladder[ladder.kind == 'read'], ladder[ladder.kind == 'copy']
+    in_l2 = read[(read.bytes >= 2**22) & (read.bytes <= l2 / 2)]
+    return (float(in_l2.gbs.median()),
+            float(read[read.bytes >= 2**30].gbs.median()),
+            float(copy[copy.bytes >= 2**30].gbs.median()))
+
+def _show_ladder(ladder):
+    """The ladder's three plateaus, the DRAM read against the datasheet.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if ladder.empty:
+        return
+    specs = d2l.chip_specs()
+    chip = _hw_chip_row(ladder.attrs.get('gpu'), ladder.attrs.get('mem_bytes'),
+                        specs)
+    l2 = ladder.attrs.get('l2_bytes', 0)
+    l2_gbs, dram, copy = _ladder_plateaus(ladder)
+    print(f'L2 read (4 MiB to {l2 / 2**21:g} MiB): {_hw_sig(l2_gbs)} GB/s, '
+          f'{l2_gbs / dram:.1f}x the DRAM read')
+    line = f'DRAM read (1-4 GiB): {_hw_sig(dram)} GB/s'
+    if chip:
+        sheet = specs.loc[chip, 'mem_bw_tbs'] * 1000
+        line += f', {dram / sheet:.0%} of the datasheet {sheet:,.0f} GB/s'
+    print(line)
+    print(f'DRAM copy (1-4 GiB, read + write counted): {_hw_sig(copy)} GB/s')
+
+def plot_ladder(ladder, specs, reference=None):
+    """Plot read and copy bandwidth against the working set (log2 x, log
+    y) with the datasheet DRAM line and the L2 edge (half to all of the L2,
+    shaded), plus the A100 campaign's series when its log is committed and
+    measured on the chip it names (else one line says why not).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    logs, status = [ladder], ''
+    if isinstance(reference, CampaignPending):
+        status = hw_status_line(reference).replace('not run yet', 'pending')
+    elif reference:
+        ref = reference['ladder']
+        if _hw_chip_row(ref.attrs.get('gpu'), ref.attrs.get('mem_bytes'),
+                        specs):
+            logs.append(ref)
+        else:
+            status = (f"reference measured on {ref.attrs.get('gpu')}, a GPU "
+                      'without a chip-table row: not plotted')
+    X, Y, legend, fmts = [], [], [], []
+    for i, df in enumerate(logs):
+        for kind, label, colour in (('read', 'read', 'C0'),
+                                    ('copy', 'copy (read + write)', 'C1')):
+            part = df[df.kind == kind]
+            X.append(part.bytes.to_numpy())
+            Y.append(part.gbs.to_numpy())
+            fmts.append(colour + ('-' if i == 0 else ':'))
+            gpu = df.attrs.get('gpu')
+            legend.append(f'{gpu}: {label}' if len(logs) > 1 else label)
+    d2l.plot(X, Y, 'working set (bytes)', 'bandwidth (GB/s)', fmts=fmts,
+             xscale='log', yscale='log', figsize=(4.5, 3))
+    ax = d2l.plt.gca()
+    ax.set_xscale('log', base=2)
+    handles = ax.get_lines()[:len(Y)]
+    chip = _hw_chip_row(ladder.attrs.get('gpu'), ladder.attrs.get('mem_bytes'),
+                        specs)
+    if chip:
+        sheet = specs.loc[chip, 'mem_bw_tbs'] * 1000
+        handles.append(ax.axhline(sheet, color='k', ls='--', lw=1))
+        legend.append(f'datasheet {sheet:,.0f} GB/s')
+    l2 = ladder.attrs.get('l2_bytes', 0)
+    if l2:
+        handles.append(ax.axvspan(l2 / 2, l2, color='0.9', zorder=0))
+        legend.append(f'L2 edge ({l2 / 2**21:g}-{l2 / 2**20:g} MiB)')
+    ax.legend(handles, legend, fontsize=8, loc='center left',
+              bbox_to_anchor=(1.01, 0.5), frameon=False)
+    if status:
+        print(status)
+
+def plot_latency(lat):
+    """Nanoseconds per dependent load against the working set (log2 x, log
+    y), with the unified L1/shared SRAM per SM and the L2 capacity marked.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    d2l.plot(lat.bytes.to_numpy(), lat.ns_per_load.to_numpy(),
+             'working set (bytes)', 'latency (ns per load)', xscale='log',
+             yscale='log', figsize=(4.5, 3))
+    ax = d2l.plt.gca()
+    ax.set_xscale('log', base=2)
+    for size, label in ((lat.attrs.get('l1_bytes'), 'L1 per SM'),
+                        (lat.attrs.get('l2_bytes'), 'L2')):
+        if size:  # labels at the bottom, clear of the plateaus
+            ax.axvline(size, color='k', ls=':', lw=1)
+            ax.text(size * 1.15, ax.get_ylim()[0] * 1.08,
+                    f'{label} ({_hw_bytes(size)})', va='bottom', fontsize=9,
+                    bbox=dict(fc='white', ec='none', pad=1))
+
+def _place_labels(ax, points, names, radii, fontsize=7):
+    """Annotate each point with its name at the first of eight offsets
+    (outside its marker of the given radius, in points) whose text box
+    overlaps no earlier label and no other point.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    fig = ax.figure
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    marks = [ax.transData.transform(p) for p in points]
+    placed = []
+    unit = [(1, 0.5), (1, -1.4), (-1, 0.5), (-1, -1.4), (0, 1.2),
+            (0, -2.2), (1.4, -0.5), (-1.4, -0.5)]
+    for (x, y), name, own, r in zip(points, names, marks, radii):
+        offsets = [(dx * (r + 3), dy * (r + 3)) for dx, dy in unit]
+        for dx, dy in offsets:
+            text = ax.annotate(name, (x, y), xytext=(dx, dy),
+                               textcoords='offset points', fontsize=fontsize,
+                               ha='left' if dx >= 0 else 'right')
+            box = text.get_window_extent(renderer).expanded(1.05, 1.1)
+            hit = any(box.overlaps(b) for b in placed) or any(
+                box.contains(*m) for m in marks if m is not own)
+            if not hit:
+                break
+            text.remove()
+        else:
+            text = ax.annotate(name, (x, y), xytext=offsets[0],
+                               textcoords='offset points', fontsize=fontsize)
+            box = text.get_window_extent(renderer)
+        placed.append(box)
+
+def plot_chip_plane(ratios):
+    """The design plane: ridge point (FLOP/byte, dense 16-bit) against
+    sweep time C / beta (ms), marker area by memory capacity, colour by
+    kind; chips without a dense 16-bit figure (or without a bandwidth) sit
+    in the strip below, on a log axis of their own.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    fig = d2l.plt.figure(figsize=(6.5, 5))
+    ax, strip = fig.subplots(2, 1, gridspec_kw=dict(height_ratios=[5, 1.3]))
+    kinds = sorted(ratios.kind.unique())
+    colour = {k: f'C{i}' for i, k in enumerate(kinds)}
+    area = lambda df: 15 + 1.2 * df.mem_gb.clip(lower=1).to_numpy()
+    full = ratios[ratios.ridge16.notna() & ratios.sweep_ms.notna()]
+    side = ratios[ratios.ridge16.isna() & ratios.sweep_ms.notna()]
+    for kind in kinds:
+        part = full[full.kind == kind]
+        ax.scatter(part.sweep_ms, part.ridge16, s=area(part),
+                   color=colour[kind], alpha=0.6, label=kind, lw=0)
+        part = side[side.kind == kind]
+        strip.scatter(part.sweep_ms, np.zeros(len(part)), s=area(part),
+                      color=colour[kind], alpha=0.6, lw=0)
+    ax.set_xlabel('sweep time C / beta (ms)')
+    ax.set_ylabel('ridge point (FLOP/byte)')
+    ax.margins(0.12)
+    handles = [d2l.plt.Line2D([], [], ls='', marker='o', alpha=0.6,
+                              color=colour[k], label=k) for k in kinds]
+    ax.legend(handles=handles, fontsize=8, loc='upper left',
+              bbox_to_anchor=(1.01, 1), title='marker area:\nmemory',
+              title_fontsize=8, frameon=False)
+    ax.text(0.02, 0.97, 'more FLOP per byte: prefill, training',
+            transform=ax.transAxes, va='top', fontsize=8, color='k')
+    ax.text(0.02, 0.03, 'shorter sweep: decode', transform=ax.transAxes,
+            va='bottom', fontsize=8, color='k')
+    strip.set_xscale('log')
+    strip.set_yticks([])
+    strip.set_ylim(-1, 1.6)
+    strip.margins(x=0.15)
+    strip.set_xlabel('sweep time (ms), chips without a dense 16-bit figure')
+    fig.tight_layout()
+    radius = lambda df: np.sqrt(area(df) / np.pi)
+    _place_labels(ax, list(zip(full.sweep_ms, full.ridge16)), list(full.index),
+                  radius(full))
+    _place_labels(strip, list(zip(side.sweep_ms, np.zeros(len(side)))),
+                  list(side.index), radius(side))
+    for a in (ax, strip):
+        for spine in a.spines.values():
+            spine.set_color('k')
+
+def show_env(env):
+    """The fingerprint as six labelled lines; one line without a GPU.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    tools = (f"CUDA {env.get('cuda')}, torch {env.get('torch')}, Triton "
+             f"{env.get('triton') or 'absent'}")
+    if not env.get('gpu'):
+        print(f'no CUDA GPU visible; {tools}')
+        return
+    v = lambda k, spec='': 'n/a' if env.get(k) is None else format(env[k],
+                                                                    spec)
+    print(f"GPU: {_gpu_short(env['gpu'])} ({v('n_gpu')} visible, "
+          f"{env.get('n_host') or v('n_gpu')} on the host)")
+    print(f"SMs per GPU: {v('n_sm')}")
+    print(f"max SM clock: {v('clocks_max_sm', ',')} MHz; memory clock "
+          f"{v('clocks_max_mem', ',')} MHz")
+    print(f"power limit: {v('power_limit', 'g')} W (settable "
+          f"{v('power_min_limit', 'g')}-{v('power_max_limit', 'g')} W)")
+    print(f"PCIe: Gen {v('pcie_link_gen_max')} x{v('pcie_link_width_max')} "
+          f"(max); Gen {v('pcie_link_gen_current')} "
+          f"x{v('pcie_link_width_current')} now")
+    print(f"driver {v('driver')}, NCCL {v('nccl')}, {tools}")
+
+_HW_SHEET_ROWS = (  # quantity, datasheet column, (entry, key) of the measurement
+    ('BF16 (TFLOP/s)', 'p16_tflops', ('dtypes', 'bf16')),
+    ('FP16 (TFLOP/s)', 'p16_tflops', ('dtypes', 'fp16')),
+    ('TF32 (TFLOP/s)', 'tf32_tflops', ('dtypes', 'tf32')),
+    ('FP32 (TFLOP/s)', 'fp32_tflops', ('dtypes', 'fp32')),
+    ('FP8 (TFLOP/s)', 'p8_tflops', ('dtypes', 'fp8')),
+    ('DRAM read (GB/s)', 'mem_bw_tbs', ('ladder', 'dram')),
+    ('L2 read (GB/s)', None, ('ladder', 'l2')),
+    ('L1 loads (TB/s)*', None, ('smem', 'tbs')),
+    ('FP4 (TFLOP/s)', 'p4_tflops', ('fp4', 'nvfp4')))  # chips with an FP4 figure
+
+def _hw_sheet_rows(row):
+    """The _HW_SHEET_ROWS of a chip row: the FP4 row only when the row has
+    an FP4 datasheet figure.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    has = lambda c: c != 'p4_tflops' or bool(np.isfinite(pd.to_numeric(
+        pd.Series([row.get(c)], dtype=object), errors='coerce').iloc[0]))
+    return [r for r in _HW_SHEET_ROWS if has(r[1])]
+
+def _hw_measured(entries, entry, key):
+    """One measured number of a {'ladder', 'dtypes', 'smem'} dict.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    r = entries.get(entry)
+    if r is None or len(r) == 0:
+        return math.nan
+    if entry in ('dtypes', 'fp4'):
+        rows = r.set_index('format')
+        return float(rows.loc[key, 'tflops']) if key in rows.index else math.nan
+    if entry == 'ladder':
+        l2, dram, _ = _ladder_plateaus(r)
+        return dram if key == 'dram' else l2
+    return float(r.get(key, math.nan))
+
+def _hw_entries(measured):
+    """The {'ladder', 'dtypes', 'smem'[, 'fp4']} dict of
+    datasheet_vs_measured's arguments; {} for a pending campaign log.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if len(measured) == 1:
+        return {} if isinstance(measured[0], CampaignPending) else dict(
+            measured[0])
+    return dict(zip(('ladder', 'dtypes', 'smem', 'fp4'), measured))
+
+def _hw_measured_gpu(entries):
+    """(device name, memory in bytes) the entries were measured on.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    for name in ('ladder', 'dtypes'):
+        if name in entries and len(entries[name]):
+            a = entries[name].attrs
+            return a.get('gpu'), a.get('mem_bytes')
+    smem = entries.get('smem') or {}
+    return smem.get('gpu'), smem.get('mem_bytes')
+
+def _hw_sheet_table(row, entries):
+    """Datasheet, measured and their fraction for the quantities of the
+    chip row (_hw_sheet_rows: eight, nine with an FP4 figure); the L1
+    reference is the bound n_SM x 128 B/clk x the measured SM clock, not a
+    datasheet figure.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    rows = []
+    for quantity, column, (entry, key) in _hw_sheet_rows(row):
+        sheet = math.nan if column is None else float(row[column])
+        if column == 'mem_bw_tbs':
+            sheet *= 1000
+        if entry == 'smem' and entries.get('smem'):
+            sheet = entries['smem'].get('peak_tbs', math.nan)
+        rows.append((quantity, sheet, _hw_measured(entries, entry, key)))
+    table = pd.DataFrame(rows, columns=['quantity', 'datasheet', 'measured']
+                         ).set_index('quantity')
+    table['fraction'] = table.measured / table.datasheet
+    return table
+
+def datasheet_vs_measured(row, *measured):
+    """Print datasheet, measured and their fraction for the quantities of
+    the chip row (eight; nine for a chip with an FP4 figure): measured is
+    (ladder, dtypes, smem[, fp4]), fp4 hw_fp4_matmul's live table, or one
+    committed campaign log (a dict of those entries). Measurements from a GPU that is
+    not this row print one line instead; a pending campaign log prints its
+    status and the datasheet column only.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    entries = _hw_entries(measured)
+    table = _hw_sheet_table(row, entries)
+    if not entries:
+        print(hw_status_line(measured[0]) + ' (datasheet values only)')
+        show_table(table[['datasheet']].dropna())
+        return
+    gpu, mem = _hw_measured_gpu(entries)
+    specs = d2l.chip_specs()
+    if _hw_chip_row(gpu, mem, specs) != row.name:
+        print(f'measured on {gpu} ({_hw_bytes(mem or 0)}), not the '
+              f'{row.name}: no datasheet comparison')
+        return
+    dtypes = entries.get('dtypes')
+    skipped = {} if dtypes is None else dtypes.attrs.get('unsupported', {})
+    show_table(pd.DataFrame({
+        'datasheet': table.datasheet,
+        'measured': ['none' if e == 'dtypes' and key in skipped
+                     else _hw_sig(x) for (_, _, (e, key)), x in zip(
+                         _hw_sheet_rows(row), table.measured)],
+        'fraction': [f'{f:.0%}' if f == f else '' for f in table.fraction]
+    }, index=table.index))
+    smem = entries.get('smem') or {}
+    for f, why in skipped.items():
+        print(f'{f}: none measured, {why}')
+    if smem.get('peak_tbs') is not None and np.isfinite(smem['peak_tbs']):
+        print(f"* bound, not a datasheet figure: {smem['n_sm']} SMs x "
+              f"{_HW_L1_BYTES_PER_CLK} B/clk x "
+              f"{_hw_sig(smem['sm_mhz'] / 1000, 3)} GHz")
+
+def env_fingerprint():
+    """What a measurement ran on: software versions, the GPU model, count,
+    SMs, clocks, power limits and PCIe link, sha1 prefixes of the host name
+    and of `nvidia-smi topo -m`, the git commit (no names, no paths).
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    env = _hw_env()
+    env.update(_hw_gpu_limits())
+    topo = hw_run(['nvidia-smi', 'topo', '-m'], timeout_s=60)
+    env['topo_sha1'] = (None if topo.refused else
+                        hashlib.sha1(topo.stdout.encode()).hexdigest()[:8])
+    return env
+
+class BenchLog:
+    """An append-only JSONL log of microbenchmark records (tool, tier):
+    each record holds the command, its parameters and results, the raw
+    tool output (gzip + base64), the environment, and contended: a foreign
+    compute process on the GPU when the log opened or at the record.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    def __init__(self, path, tool, tier):
+        self.path, self.tool, self.tier = path, tool, tier
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
+        self.env = d2l.env_fingerprint()
+        self.foreign = d2l._hw_contention()[0]
+        self.file = open(self.path, 'a', encoding='utf-8')
+        return self
+
+    def __exit__(self, *exc):
+        self.file.close()
+
+    def record(self, cmd, params, results, raw=''):
+        rec = dict(ts=round(time.time(), 3), tool=self.tool, tier=self.tier,
+                   cmd=cmd, params=params, results=results, env=self.env,
+                   contended=bool(self.foreign or d2l._hw_contention()[0]),
+                   raw=d2l._hw_pack_raw(raw))
+        self.file.write(json.dumps(d2l._hw_encode(rec)) + '\n')
+        self.file.flush()
+        return rec
+
+    @staticmethod
+    def read(path):
+        with open(path, encoding='utf-8') as f:
+            recs = [d2l._hw_decode(json.loads(l)) for l in f if l.strip()]
+        for r in recs:
+            r['raw'] = d2l._hw_unpack_raw(r['raw'])
+        return recs
+
+    def power_trace(self, hz=10):
+        """Samples (power, clocks, temperature, throttle reasons) at hz
+        while the block runs (pynvml, else nvidia-smi)."""
+        return d2l._hw_power_trace(hz)
+
+def hw_bandwidth_ladder(sizes, kinds=('read', 'copy')):
+    """The bandwidth ladder: hw_copy_bench for each kind and working set
+    (bytes; sizes too large for this GPU skipped), each point after a short
+    warm-up, with the SM clock and board power while it ran.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    sizes, kinds = [int(s) for s in sizes], list(kinds)
+    def compute():  # largest first: a small point never starts on a cold card
+        rows = [dict(bytes=s, kind=k, **_hw_steady(
+                    lambda: d2l.hw_copy_bench(s, k)))
+                for k in kinds for s in sorted(sizes, reverse=True)
+                if _hw_fits(s * (2 if k == 'copy' else 1))]
+        rows.sort(key=lambda r: (kinds.index(r['kind']), r['bytes']))
+        return _hw_frame(rows)
+    return _hw_result('box-microbench', compute,
+                      dict(sizes=sizes, kinds=kinds), entry='ladder',
+                      live_check=_ladder_live, show=_show_ladder,
+                      live_label='read bandwidth')
+
+def hw_dtype_ladder(n, formats):
+    """Measured TFLOP/s of an n x n x n product in each format
+    (hw_matmul_bench), each after a one-second warm-up, with the SM clock
+    and board power while it ran, against the datasheet of the GPU. A
+    format this GPU cannot run (fp8 without fp8 tensor cores) is not timed:
+    attrs['unsupported'] maps it to the reason.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    formats = list(formats)
+    def compute():
+        why = {f: _hw_unsupported(f) for f in formats}
+        df = _hw_frame([dict(format=f, **_hw_steady(
+            lambda: d2l.hw_matmul_bench(n, n, n, f), warm_s=1.0))
+            for f in formats if why[f] is None])
+        df.attrs.update(n=n, unsupported={f: w for f, w in why.items() if w})
+        return df
+    return _hw_result('box-microbench', compute,
+                      dict(n=n, formats=formats), entry='dtypes',
+                      live_check=_dtype_live, show=_show_dtypes,
+                      live_label='matmul')
+
+_HW_FP4_FORMATS = {'nvfp4': 'e4m3', 'mxfp4': 'pow2'}  # chapter 21's scale kinds
+
+def hw_fp4_matmul(n=8192, formats=('nvfp4', 'mxfp4'), repeats=20,
+                  device='cuda'):
+    """TFLOP/s of the n x n x n product in each 4-bit format on FP4 tensor
+    cores, against the chip row's FP4 datasheet peak, where chapter 21's
+    check selects the native path (a Blackwell GPU whose probe GEMM agrees
+    with the simulator, d2l._fp4_why_not). The operands are the simulator's
+    quantization of random matrices, encoded once before the timing by
+    chapter 21's _fp4_operand and multiplied by its _fp4_scaled_mm, so the
+    rate is the tensor cores' (no encoding inside the timed product). On
+    any other GPU it prints why not and times nothing. A live rate, never
+    committed: a DataFrame (format, tflops, ms, mad, peak, fraction),
+    shown when not empty.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    cols = ['format', 'tflops', 'ms', 'mad', 'peak', 'fraction']
+    dev = torch.device(device)
+    cuda = dev.type == 'cuda' and torch.cuda.is_available()
+    cap = torch.cuda.get_device_capability(dev) if cuda else None
+    gpu = _gpu_short(d2l.device_name(dev)) if cuda else 'no CUDA GPU'
+    if cap not in d2l._FP4_CAPABILITIES:
+        where = gpu + (' (sm_{}{})'.format(*cap) if cap else '')
+        print(f'{where}: no FP4 tensor cores, no 4-bit rate to measure')
+        print(f"{', '.join(f.upper() for f in formats)}: simulated here; "
+              'timed natively on sm_100 / sm_120')
+        return pd.DataFrame(columns=cols)
+    specs = d2l.chip_specs()
+    chip = _hw_chip_row(d2l.device_name(dev),
+                        torch.cuda.get_device_properties(dev).total_memory,
+                        specs)
+    peak = (math.nan if chip is None else
+            float(pd.to_numeric(specs.loc[chip, 'p4_tflops'],
+                                errors='coerce')))
+    rows = []
+    for f in formats:
+        scale = _HW_FP4_FORMATS[f]
+        why = d2l._fp4_why_not(dev, scale)
+        if why is not None:  # chapter 21's one-line reason
+            head = f'{f.upper()}: simulated here ('
+            print(head + why[:80 - len(head) - 1] + ')')
+            continue
+        block = d2l._FP4_HW[scale][1]
+        g = torch.Generator(device=dev).manual_seed(0)
+        A = torch.randn(n, n, device=dev, generator=g)
+        B = torch.randn(n, n, device=dev, generator=g)
+        a = d2l._fp4_operand(d2l.fake_quant_fp4(A, block, scale), A, block,
+                             scale)
+        b = d2l._fp4_operand(d2l.fake_quant_fp4(B, block, scale, dim=0).T,
+                             B.T, block, scale)
+        fn = lambda: d2l._fp4_scaled_mm(a[0], b[0].T, a[1], b[1])
+        ms, mad = d2l._hw_stats(d2l._hw_time(fn, repeats))
+        tflops = 2 * n ** 3 / ms / 1e9
+        rows.append(dict(format=f, tflops=tflops, ms=ms, mad=mad, peak=peak,
+                         fraction=tflops / peak))
+        del A, B, a, b
+    df = pd.DataFrame(rows, columns=cols)
+    df.attrs.update(gpu=d2l.device_name(dev), mem_bytes=torch.cuda.
+                    get_device_properties(dev).total_memory)
+    if len(df):
+        print(f'{gpu}: FP4 tensor cores, a live rate (n = {n})')
+        show_table(df.assign(fraction=[f'{x:.0%}' if x == x else ''
+                                       for x in df.fraction]), digits=3)
+    return df
+
+_HW_TIERS = {'box': 'T1', 't2': 'T2'}
+
+_HW_CAMPAIGN_GPUS = {  # (GPU models, GPUs, exactly that many, link of 0-1)
+    't2': (('A100 PCIe 40 GB',), 1, False, None),
+    't2pair': (('A100 PCIe 40 GB',), 2, True, 'NV'),
+    't3': (('A100 PCIe 40 GB', 'A100 SXM4 40 GB'), 8, True, None),
+    't4': (('A100 PCIe 40 GB', 'A100 SXM4 40 GB'), 16, True, None)}
+
+def _hw_gpu_is(gpu, mem_bytes, model):
+    """True when a device (name, memory in bytes) is the GPU model names:
+    the words before the capacity inside the device name (letters and
+    digits, case ignored) and the memory within 10% of the capacity ('A100
+    SXM4 40 GB' is 'NVIDIA A100-SXM4-40GB', not 'NVIDIA A100-SXM4-80GB').
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    *words, gb, _ = model.split()
+    key = lambda name: re.sub(r'[^a-z0-9]', '', (name or '').lower())
+    return (key(''.join(words)) in key(gpu)
+            and math.fabs(mem_bytes / 2**30 / float(gb) - 1) <= 0.1)
+
+def _hw_check_hardware(name, config):
+    """Raise unless the visible GPUs are the hardware of campaign
+    configuration config (_HW_CAMPAIGN_GPUS: every GPU one of its models,
+    their number, NVLink between GPUs 0 and 1 where it asks for it; no
+    check for the box run); the message names the campaign's hardware.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if config == 'box':
+        return
+    models, need, exact, link = _HW_CAMPAIGN_GPUS[config]
+    hardware = d2l.HW_CAMPAIGNS[d2l.HW_CONFIG_LOGS[(name, config)]][3]
+    n = torch.cuda.device_count()
+    props = [torch.cuda.get_device_properties(i) for i in range(n)]
+    seen = sorted({f'{p.name} ({p.total_memory / 2**30:.0f} GiB)'
+                   for p in props}) or ['GPU']
+    if (n != need if exact else n < need) or not all(
+            any(_hw_gpu_is(p.name, p.total_memory, m) for m in models)
+            for p in props):
+        raise RuntimeError(f'config {config} measures the {hardware}, not '
+                           f'{n} x {" + ".join(seen)}')
+    if link:
+        rel = d2l._smi_relations()(0, 1)
+        if not rel.startswith(link):
+            raise RuntimeError(f'config {config} measures the {hardware}; '
+                               f'GPUs 0 and 1 are joined by {rel}, not '
+                               'NVLink')
+
+def regen_microbench(config='box'):
+    """Driver of box-microbench: the accelerator-design page's calls on the
+    full configuration, each point also recorded in a BenchLog; config
+    't2' is campaign C-T2 and runs only on the chip its log names.
+
+    Defined in :numref:`sec_lm_accelerator_design`"""
+    if not torch.cuda.is_available():
+        raise RuntimeError('box-microbench needs a CUDA GPU')
+    if (os.environ.get('D2L_HW_CONFIG') or 'box') != config:
+        raise ValueError(f'config {config!r} needs D2L_HW_CONFIG={config} '
+                         '(tools/hw_regen.py --config)')
+    _hw_check_hardware('box-microbench', config)
+    folder = _hw_regen_dir('box-microbench')
+    os.makedirs(folder, exist_ok=True)
+    topo = hw_run(['nvidia-smi', 'topo', '-m'], timeout_s=60)
+    with open(os.path.join(folder, 'topo.txt'), 'w') as f:
+        f.write(topo.stdout)
+    with d2l.BenchLog(os.path.join(folder, 'benchlog.jsonl'), 'torch',
+                      _HW_TIERS[config]) as log:
+        with open(os.path.join(folder, 'fingerprint.json'), 'w') as f:
+            json.dump(_hw_encode(log.env), f, indent=1)
+        ladder = d2l.hw_bandwidth_ladder(sizes=2**np.arange(18, 33),
+                                         kinds=('read', 'copy'))
+        dtypes = d2l.hw_dtype_ladder(  # fp8 recorded unsupported before sm_89
+            n=8192, formats=('fp32', 'tf32', 'bf16', 'fp16', 'fp8'))
+        smem = hw_smem_bench()
+        lat = hw_latency_bench(sizes=2**np.arange(12, 31))
+        kernels = _regen_kernels()  # sec_lm_kernels: kernels-lib.md
+        for cmd, df in (('hw_copy_bench', ladder), ('hw_matmul_bench', dtypes),
+                        ('pointer chase', lat), *kernels):
+            for rec in df.to_dict('records'):
+                log.record(cmd, {k: rec[k] for k in (
+                    'bytes', 'kind', 'format', 'arm', 'name', 'M', 'N', 'K',
+                    'shape') if k in rec}, rec)
+        log.record('l1 read kernel', {}, smem)
+
+d2l.HW_ARTIFACTS['box-workloads'] = ('lm-hw-buildbox-workloads-v1', 'tar')
+d2l.HW_ARTIFACTS['box-moe'] = ('lm-hw-buildbox-moe-v1', 'tar')
+d2l.HW_STATIC['hw-inferencex-snapshot'] = ('lm-hw-inferencex-snapshot-v1', 'tar')
+d2l.HW_CAMPAIGNS['a100-workloads'] = (
+    'lm-hw-a100-workloads-v1', 'tar', 'C-T2', 'A100 PCIe 40 GB')
+d2l.HW_CAMPAIGNS['t2pair-moe'] = (
+    'lm-hw-t2pair-moe-v1', 'tar', 'C-T2pair',
+    'two A100 40 GB with an NVLink bridge')
+
+d2l.DATA_HUB['lm-hw-buildbox-workloads-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-workloads-v1.tar',
+    '35446a34dab2afe999c020ae9318764c87a5a6e2')
+d2l.DATA_HUB['lm-hw-buildbox-moe-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-moe-v1.tar',
+    '588f52bbf8b2f4037295831bde65b63de33dfd88')
+d2l.DATA_HUB['lm-hw-inferencex-snapshot-v1'] = (  # DeepSeek-R1-0528, F8 (ii)
+    d2l.LM_DATA_URL + 'lm-hw-inferencex-snapshot-v1.tar',
+    '8b893899d71c186285a782f2f43a6a9eb68c7873')
+
+d2l.HW_JOBS['box-workloads'] = (
+    'regen_workloads', lambda: dict(config='box'))
+d2l.HW_JOBS['box-moe'] = (
+    'regen_moe', lambda: dict(config='box'))
+
+d2l.HW_CONFIG_LOGS[('box-workloads', 't2')] = 'a100-workloads'
+d2l.HW_CONFIG_LOGS[('box-moe', 't2pair')] = 't2pair-moe'
+d2l._HW_TIERS['t2pair'] = 'T2pair'
+
+def _hw_mla(cfg):
+    """True for a configuration with multi-head latent attention.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    return bool(getattr(cfg, 'kv_lora_rank', None))
+
+def _hw_mla_params(c):
+    """(attention, norm) parameters of one MLA layer: the query (through a
+    latent of q_lora_rank when there is one), the joint key-value latent
+    with the rotary key, its up-projection to keys and values, the output
+    projection; the latents' norms and the two layer norms.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    d, H, r = c.hidden_size, c.num_attention_heads, c.qk_rope_head_dim
+    qk, kv, v = c.qk_nope_head_dim + r, c.kv_lora_rank, c.v_head_dim
+    q_r = getattr(c, 'q_lora_rank', None)
+    q = d * q_r + q_r * H * qk if q_r else d * H * qk
+    attn = q + d * (kv + r) + kv * H * (c.qk_nope_head_dim + v) + H * v * d
+    return attn, (q_r or 0) + kv + 2 * d
+
+def _hw_cfg(cfg):
+    """cfg, or an Arch as an HWShape with the Transformers names that
+    ServingModel and TrainStepModel read (dense, no MoE), or a DeepSeek-V3
+    configuration with the Qwen3-MoE names of its experts and the mean
+    head width of MLA's two attention products added.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if getattr(cfg, 'model_type', None) == 'deepseek_v3':
+        c = cfg.to_dict()
+        c.update(num_experts=c['n_routed_experts'],
+                 mlp_only_layers=list(range(c['first_k_dense_replace'])),
+                 decoder_sparse_step=c['moe_layer_freq'],
+                 head_dim=(c['qk_nope_head_dim'] + c['qk_rope_head_dim']
+                           + c['v_head_dim']) / 2)
+        return d2l.HWShape(c)
+    if 'L' not in getattr(cfg, '_fields', ()):
+        return cfg
+    L, d, H, H_kv, d_h, f, V, tie = d2l.arch_dims(cfg)
+    return d2l.HWShape(
+        num_hidden_layers=L, hidden_size=d, num_attention_heads=H,
+        num_key_value_heads=H_kv, head_dim=d_h, intermediate_size=f,
+        vocab_size=V, tie_word_embeddings=tie, num_experts=0,
+        max_position_embeddings=cfg.T)
+
+_HW_PROMPTS = (256, 512, 1024, 2048, 4096, 8192, 16384)
+
+_HW_SMALL_STEPS = ((1, 512), (1, 1024), (1, 2048))
+
+_HW_MOE = dict(model='Qwen/Qwen3-30B-A3B', n_prose=1536, n_code=64,
+               n_tokens=256, micro_batch=16, draws=200, seed=0,
+               batches=(1, 2, 4, 8, 16, 32, 64, 128, 256))
+
+HW_WORKLOAD_CONFIGS = {
+    'box': dict(
+        chip='RTX 4090', mem_gb=None,
+        decode=(('Qwen/Qwen3-8B', (1, 2, 4, 8, 16, 32, 64),
+                 (512, 2048, 8192), 'grid'),
+                ('Qwen/Qwen3-0.6B', (1, 4, 16, 64, 128), (512, 2048), 'grid'),
+                ('Qwen/Qwen3-0.6B', (1, 8, 32, 128), (1024,), 'cross')),
+        prefill=(('Qwen/Qwen3-8B', _HW_PROMPTS),
+                 ('Qwen/Qwen3-0.6B', _HW_PROMPTS)),
+        train=(('Qwen/Qwen3-8B', (1, 2, 3), ((1, 2048), (2, 2048))),
+               ('Qwen/Qwen3-0.6B', (None,), _HW_SMALL_STEPS)),
+        eager=(('Qwen/Qwen3-8B', (1, 4), 2048),
+               ('Qwen/Qwen3-0.6B', (1, 8), 2048)),
+        control=('Qwen/Qwen3-8B', 1, 2048), moe=_HW_MOE),
+    't1': dict(
+        chip='RTX 4090', mem_gb=16,
+        decode=(('Qwen/Qwen3-0.6B', (1, 4, 16, 64, 128), (512, 2048), 'grid'),
+                ('Qwen/Qwen3-1.7B', (1, 8, 32), (2048,), 'grid')),
+        prefill=(('Qwen/Qwen3-0.6B', _HW_PROMPTS),),
+        train=(('Qwen/Qwen3-0.6B', (None,), _HW_SMALL_STEPS),),
+        eager=(('Qwen/Qwen3-0.6B', (1, 8), 2048),),
+        control=('Qwen/Qwen3-0.6B', 1, 2048), moe=None),
+    't2': dict(
+        chip='A100 PCIe 40 GB', mem_gb=None,
+        decode=(('Qwen/Qwen3-8B', (1, 2, 4, 8, 16, 32, 64),
+                 (512, 2048, 8192), 'grid'),),
+        prefill=(('Qwen/Qwen3-8B', _HW_PROMPTS),),
+        train=(('Qwen/Qwen3-8B', (2, 4, 6), ((1, 2048), (2, 2048))),),
+        eager=(('Qwen/Qwen3-8B', (1, 8), 2048),),
+        control=('Qwen/Qwen3-8B', 1, 2048), moe=None),
+    't2pair': dict(chip='A100 PCIe 40 GB', mem_gb=None, moe=_HW_MOE)}
+
+def hw_rates(chip, calib=None, dtype_bytes=2):
+    """(FLOP/s, byte/s) of a chip_specs row: the dense peak of the weight
+    format (bf16, or FP8 for dtype_bytes=1 where the row has one) and the
+    memory bandwidth, or the calibration's P_eff_bf16 (scaled like the
+    datasheet for FP8, times a fitted eta_compute) and beta_eff. A chip
+    without a published FLOP figure gets an infinite one: its compute term
+    drops out and the prediction is a bandwidth bound.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    p16 = chip.p16_tflops * 1e12
+    p8 = chip.p8_tflops * 1e12 if dtype_bytes == 1 else math.nan
+    P = p8 if np.isfinite(p8) else p16
+    P = P if np.isfinite(P) else math.inf
+    beta = chip.mem_bw_tbs * 1e12
+    if calib:
+        scale = P / p16 if np.isfinite(P) and np.isfinite(p16) else 1.0
+        P = calib['P_eff_bf16'] * scale * calib.get('eta_compute', 1.0)
+        beta = calib['beta_eff']
+    return P, beta
+
+def _hw_peak():
+    """Peak GPU memory allocated since the last reset, in GiB.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    return torch.cuda.max_memory_allocated() / 2**30
+
+def _hw_measure(bench, *args, **kwargs):
+    """bench(*args, **kwargs) (a dict) with the peak GPU memory (GiB) the
+    call reached.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    torch.cuda.reset_peak_memory_stats()
+    return dict(bench(*args, **kwargs), peak_gib=_hw_peak())
+
+def _hw_card_gib():
+    """Memory of this GPU in GiB (0 without one).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if not torch.cuda.is_available():
+        return 0.0
+    return torch.cuda.get_device_properties(0).total_memory / 2**30
+
+def hw_eager_decode(model, b, L, steps=64):
+    """Milliseconds per eager decode step of b sequences (no CUDA graph:
+    Python launches every kernel) over a prefilled dynamic cache of L
+    tokens, timed by hf_decode_ms: median and MAD (half the interquartile
+    range).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    token = torch.randint(model.config.vocab_size, (b, 1), device='cuda')
+    with torch.inference_mode():
+        cache = d2l.hf_prefill(model, token.repeat(1, L), L)[0].past_key_values
+        median, q1, q3 = d2l.hf_decode_ms(model, cache, token, steps)
+    return dict(ms=median, mad=(q3 - q1) / 2)
+
+_HW_CONFIGS = {}  # (model id, layers kept): configuration, never modified
+
+def _hw_model_config(model_id, n_layers=None):
+    """The pinned configuration of model_id keeping its first n_layers (a
+    shared copy: read it, do not modify it).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    import copy
+    key = (model_id, None if n_layers is None else int(n_layers))
+    if key not in _HW_CONFIGS:
+        cfg = copy.deepcopy(d2l.hw_config(model_id))
+        if n_layers is not None:
+            cfg.num_hidden_layers = int(n_layers)
+            if getattr(cfg, 'layer_types', None):
+                cfg.layer_types = cfg.layer_types[:int(n_layers)]
+        _HW_CONFIGS[key] = cfg
+    return _HW_CONFIGS[key]
+
+_HW_ATTENTION = 'd2l_full_cache'
+
+def _full_cache_attention(module, query, key, value, attention_mask,
+                          scaling=None, **kwargs):
+    """Transformers attention for the benchmarks: one query token over a
+    fully used cache through SDPA's grouped-query path (the all-true mask
+    dropped); more tokens through Transformers' SDPA.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    from transformers.integrations.sdpa_attention import (
+        sdpa_attention_forward)
+    if query.shape[2] == 1:
+        out = F.scaled_dot_product_attention(query, key, value, scale=scaling,
+                                             enable_gqa=True)
+        return out.transpose(1, 2).contiguous(), None
+    return sdpa_attention_forward(module, query, key, value, attention_mask,
+                                  scaling=scaling, **kwargs)
+
+def _hw_bind_attention():
+    """Register _full_cache_attention (and SDPA's mask builder) under
+    _HW_ATTENTION with Transformers; repeated calls are harmless.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    from transformers import AttentionInterface, AttentionMaskInterface
+    from transformers.masking_utils import sdpa_mask
+    AttentionInterface.register(_HW_ATTENTION, _full_cache_attention)
+    AttentionMaskInterface.register(_HW_ATTENTION, sdpa_mask)
+
+def _hw_revision(model_id):
+    return d2l.HF_REVISIONS.get(model_id) or d2l.HW_REVISIONS[model_id]
+
+def hw_random_model(model_id, n_layers=None, seed=0):
+    """model_id with random bf16 weights on the GPU, built from its pinned
+    configuration (no download), its first n_layers only if given, with
+    the benchmark attention, in eval mode.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    import transformers
+    cfg = _hw_model_config(model_id, n_layers)
+    _hw_bind_attention()
+    torch.manual_seed(seed)
+    with d2l._quiet(), torch.device('cuda'):
+        model = transformers.AutoModelForCausalLM.from_config(
+            cfg, dtype=torch.bfloat16, attn_implementation=_HW_ATTENTION)
+    return model.eval()
+
+def hw_pretrained_model(model_id, cached_only=False):
+    """model_id with its real weights at the pinned revision (from the Hub
+    cache; cached_only raises OSError instead of downloading), built
+    exactly as hw_random_model builds it (same class, dtype, attention and
+    GPU), in eval mode: only the weight values differ.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    import transformers
+    from transformers.utils import logging as hf_logging
+    _hw_bind_attention()
+    bar = hf_logging.is_progress_bar_enabled()
+    hf_logging.disable_progress_bar()  # a notebook shows it despite _quiet
+    try:
+        with d2l._quiet():
+            model = transformers.AutoModelForCausalLM.from_pretrained(
+                model_id, revision=_hw_revision(model_id),
+                dtype=torch.bfloat16, attn_implementation=_HW_ATTENTION,
+                device_map='cuda', use_safetensors=True,
+                local_files_only=cached_only)
+    finally:
+        if bar:
+            hf_logging.enable_progress_bar()
+    return model.eval()
+
+def _hw_twin(model_id, n_layers=None, width=256, vocab=8192, head_dim=32):
+    """A narrow twin of the model: the same layers and the same grouping of
+    query heads (one KV head with its group), head size head_dim, hidden and
+    MLP width `width`, a vocabulary of `vocab`; it launches the kernels of
+    the model while its GPU work is small (attention included).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    import copy
+    import transformers
+    cfg = copy.deepcopy(_hw_model_config(model_id, n_layers))
+    group = cfg.num_attention_heads // cfg.num_key_value_heads
+    cfg.num_attention_heads, cfg.num_key_value_heads = group, 1
+    cfg.head_dim = head_dim
+    cfg.hidden_size = cfg.intermediate_size = width
+    cfg.vocab_size = vocab
+    if getattr(cfg, 'moe_intermediate_size', None):
+        cfg.moe_intermediate_size = width
+    _hw_bind_attention()
+    with d2l._quiet(), torch.device('cuda'):
+        twin = transformers.AutoModelForCausalLM.from_config(
+            cfg, dtype=torch.bfloat16, attn_implementation=_HW_ATTENTION)
+    return twin.eval()
+
+def hw_static_cache(model, b, L):
+    """A static cache of L + 1 positions for b sequences, holding L tokens
+    (zeros: values do not change the time), and refill(), which sets every
+    layer's fill level back to L in one kernel, so a captured decode step
+    writes position L and attends over all L + 1 at every replay.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    from transformers import StaticCache
+    c = model.config
+    cache = StaticCache(config=c, max_cache_len=L + 1)
+    cache.early_initialization(b, c.num_key_value_heads, c.head_dim,
+                               model.dtype, model.device)
+    level = torch.full((len(cache.layers),), L, dtype=torch.long,
+                       device=model.device)
+    for i, layer in enumerate(cache.layers):
+        layer.cumulative_length = level[i]  # views of one tensor
+    return cache, lambda: level.fill_(L)
+
+def _graph_kernels(fn):
+    """Kernels in a CUDA graph of one call of fn (counted from the graph's
+    nodes through the CUDA runtime), or None where that is unavailable.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    import ctypes
+    fn()
+    torch.cuda.synchronize()
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        fn()
+    torch.cuda.current_stream().wait_stream(side)
+    g = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(g):
+        fn()
+    try:
+        rt = ctypes.CDLL(f'libcudart.so.{torch.version.cuda.split(".")[0]}')
+        n = ctypes.c_size_t(0)
+        handle = ctypes.c_void_p(g.raw_cuda_graph())
+        if rt.cudaGraphGetNodes(handle, None, ctypes.byref(n)) != 0:
+            return None
+        nodes = (ctypes.c_void_p * n.value)()
+        rt.cudaGraphGetNodes(handle, nodes, ctypes.byref(n))
+        kind, kernels = ctypes.c_int(0), 0
+        for node in nodes:  # cudaGraphNodeTypeKernel is 0
+            rt.cudaGraphNodeGetType(ctypes.c_void_p(node), ctypes.byref(kind))
+            kernels += kind.value == 0
+        return int(kernels)
+    except (OSError, AttributeError, RuntimeError):
+        return None
+
+def _decode_kernels(model, b=1, L=2048):
+    """Kernels one CUDA-graph decode step of hw_decode_bench runs.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    token = torch.zeros((b, 1), dtype=torch.long, device='cuda')
+    position = torch.tensor([L], device='cuda')
+    with torch.inference_mode():
+        cache, refill = hw_static_cache(model, b, L)
+
+        def step():
+            refill()
+            model(token, past_key_values=cache, cache_position=position,
+                  logits_to_keep=1)
+        return _graph_kernels(step)
+
+def _calib_measure(copies=(2**18, 2**20, 2**22, 2**24, 2**26, 2**28, 2**30),
+                   squares=(4096, 8192, 16384)):
+    """hw_calibrate's tables measured now: copies of 256 KiB to 1 GiB and
+    square bf16 products (as memory allows), each after a short warm-up.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    ladder = _hw_frame([dict(bytes=s, kind='copy', **_hw_steady(
+        lambda: d2l.hw_copy_bench(s, 'copy'), warm_s=0.25))
+        for s in copies if _hw_fits(2 * s)])
+    sweep = pd.DataFrame([dict(M=n, N=n, K=n, tflops=_hw_steady(
+        lambda: d2l.hw_matmul_bench(n, n, n, 'bf16'), warm_s=0.25)['tflops'])
+        for n in squares if _hw_fits(6 * n * n)])
+    dtypes = pd.DataFrame(dict(format=['bf16'], tflops=[sweep.tflops.max()]))
+    return {'ladder': ladder, 'shape-sweep': sweep, 'dtypes': dtypes}
+
+def _calib_tables(log=None, device=None):
+    """hw_calibrate's inputs: the copy rows of the ladder sorted by size,
+    the bf16 TFLOP/s of the shape sweep and the format ladder, and the GPU;
+    from log (box-microbench's tables), else measured now on device; None
+    without either (no GPU, or box-microbench pending).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if log is None and torch.cuda.is_available():
+        with torch.cuda.device(device or 0):
+            log = _calib_measure()
+    if not isinstance(log, dict):
+        return None
+    copy = log['ladder'][log['ladder'].kind == 'copy'].sort_values('bytes')
+    dtypes = log['dtypes']
+    bf16 = pd.concat([log['shape-sweep'].tflops,
+                      dtypes[dtypes.format == 'bf16'].tflops])
+    return copy, bf16, log['ladder'].attrs.get('gpu')
+
+def _calib_allreduce():
+    """alpha_ar (s) and beta_ar (byte/s) of the box's all-reduce from the
+    committed fit of sec_lm_server_paths, or None while it is absent (A5
+    allows null).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    out = dict(alpha_ar=None, beta_ar=None)
+    if not (hasattr(d2l, 'box_alpha_beta') and hw_registered('box-p2p')):
+        return out
+    try:
+        fit = d2l.box_alpha_beta()
+        out.update(alpha_ar=fit.get('alpha'), beta_ar=fit.get('beta'))
+    except (KeyError, AttributeError, TypeError, OSError):
+        pass
+    return out
+
+def show_calib(calib, chip, live=None):
+    """The calibration against the chip's datasheet, then the live line:
+    live (hw_calibrate measured now) compared on the committed GPU, its
+    values otherwise.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if calib is None:
+        print('box-microbench pending: no calibration, the datasheet only')
+        return
+    p16, bw = chip.p16_tflops, chip.mem_bw_tbs * 1e3
+    P, beta = calib['P_eff_bf16'] / 1e12, calib['beta_eff'] / 1e9
+    print(f'P_eff, the best bf16 product: {P:.0f} TFLOP/s '
+          f'({P / p16:.0%} of the datasheet\'s {p16:.0f})')
+    print(f'beta_eff, a DRAM-sized copy: {beta:,.0f} GB/s '
+          f'({beta / bw:.0%} of the datasheet\'s {bw:,.0f})')
+    print(f'alpha_k, one kernel in a CUDA graph: '
+          f'{calib["alpha_k"] * 1e6:.1f} us')
+    if calib.get('alpha_ar') is None:
+        print('all-reduce alpha and beta (sec_lm_server_paths): not '
+              'committed yet')
+    else:
+        print(f'all-reduce: alpha {calib["alpha_ar"] * 1e6:.0f} us, '
+              f'beta {calib["beta_ar"] / 1e9:.1f} GB/s')
+    if live is None:
+        return
+    # (label, committed, live, relative noise): a launch cost under a
+    # microsecond moves by several percent between runs
+    pts = [('P_eff', P, live['P_eff_bf16'] / 1e12, 0.0),
+           ('beta_eff', beta, live['beta_eff'] / 1e9, 0.0),
+           ('alpha_k', calib['alpha_k'] * 1e6, live['alpha_k'] * 1e6, 0.05)]
+    if live.get('gpu') == calib.get('gpu'):
+        print(f'live check on {live["gpu"]} (calibration): '
+              f'{_hw_agreement(pts, True, "")}')
+    else:
+        units = ('TFLOP/s', 'GB/s', 'us')
+        print(f'live values on {live.get("gpu")} (calibration): ' + ', '.join(
+            f'{p[0]} {_hw_sig(p[2])} {u}' for p, u in zip(pts, units)))
+
+def _cut_chip(spec):
+    """The chip_specs row the capacity cut of a configuration uses (the
+    configuration's mem_gb, if given, replaces the row's capacity).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    chip = d2l.chip_specs().loc[spec['chip']].copy()
+    if spec.get('mem_gb'):
+        chip['mem_gb'] = spec['mem_gb']
+    return chip
+
+def _model_short(model_id):
+    return model_id.split('/')[-1]
+
+def _grid_models(spec):
+    """The configuration's models in order of first appearance.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    ids = [d[0] for d in spec['decode']] + [p[0] for p in spec['prefill']]
+    ids += [t[0] for t in spec['train']] + [e[0] for e in spec['eager']]
+    return list(dict.fromkeys(ids))
+
+def _serving_points(spec, model_id, chip):
+    """(decode points kept, points cut by capacity) of one model.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    sm = d2l.ServingModel(_hw_model_config(model_id), chip)
+    kept, cut = [], []
+    for mid, batches, contexts, series in spec['decode']:
+        if mid != model_id:
+            continue
+        for L in contexts:
+            for b in batches:
+                (kept if b <= sm.max_batch(L) else cut).append((b, L, series))
+    return kept, cut
+
+def _serving_rows(spec, model_id, chip):
+    """Decode, prefill and eager points of one model on one card.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    kept, cut = _serving_points(spec, model_id, chip)
+    model, rows = hw_random_model(model_id), []
+    base = dict(model=model_id, n_layers=model.config.num_hidden_layers)
+    for b, L, series in kept:
+        rows.append(dict(base, workload='decode', series=series, b=b, L=L,
+                         **_hw_measure(d2l.hw_decode_bench, model, b, L)))
+        d2l.lm_free()
+    prompts = next((p for mid, p in spec['prefill'] if mid == model_id), ())
+    for n in prompts:
+        rows.append(dict(base, workload='prefill', series='grid', b=1, L=n,
+                         **_hw_measure(d2l.hw_prefill_bench, model, n)))
+        d2l.lm_free()
+    for mid, batches, L in spec['eager']:
+        for b in batches if mid == model_id else ():
+            rows.append(dict(base, workload='eager', series='eager', b=b,
+                             L=L, **_hw_measure(hw_eager_decode, model, b,
+                                                L)))
+            d2l.lm_free()
+    kernels = _decode_kernels(model)
+    del model
+    d2l.lm_free()
+    if prompts:  # the CPU's time to launch an eager prefill
+        twin = _hw_twin(model_id)
+        floors = {n: d2l.hw_prefill_bench(twin, n)['ms'] for n in prompts}
+        for r in rows:
+            if r['workload'] == 'prefill':
+                r['floor_ms'] = floors[r['L']]
+        del twin
+        d2l.lm_free()
+    return rows, [[model_id, b, L] for b, L, _ in cut], kernels
+
+def _train_rows(spec, model_id):
+    """Training points of one model, one depth on the card at a time.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    rows = []
+    for mid, layers, shapes in spec['train']:
+        for n_layers in layers if mid == model_id else ():
+            model = hw_random_model(model_id, n_layers)
+            for b, s in shapes:
+                rows.append(dict(model=model_id, workload='train',
+                                 series='grid', b=b, L=s,
+                                 n_layers=model.config.num_hidden_layers,
+                                 **_hw_measure(d2l.hw_train_bench, model, b,
+                                               s)))
+            del model
+            d2l.lm_free()
+            twin = _hw_twin(model_id, n_layers)  # the launch floor
+            for r, (b, s) in zip(rows[-len(shapes):], shapes):
+                r['floor_ms'] = d2l.hw_train_bench(twin, b, s)['ms']
+            del twin
+            d2l.lm_free()
+    return rows
+
+def _workload_compute(name):
+    """Measure every point of HW_WORKLOAD_CONFIGS[name] on this GPU, one
+    model on the card at a time.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    spec, rows, cut, kernels = d2l.HW_WORKLOAD_CONFIGS[name], [], [], {}
+    chip = _cut_chip(spec)
+    calib = d2l.hw_calibrate()  # the card as it was during this run
+    for model_id in _grid_models(spec):
+        r, c, kernels[model_id] = _serving_rows(spec, model_id, chip)
+        rows += r + _train_rows(spec, model_id)
+        cut += c
+    df = _hw_frame(rows)
+    df.attrs.update(config=name, chip=spec['chip'], cut=cut,
+                    kernels_per_step=kernels, calib=calib)
+    return df
+
+def _show_grid(grid):
+    """Counts of the measured points per model and workload, the points the
+    capacity cut dropped, and eager against graph decode at b = 1.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if grid.empty:
+        print(grid.attrs.get('label', 'no grid'))
+        return
+    names = {'decode': 'decode', 'prefill': 'prefill', 'train': 'training'}
+    parts = []
+    for model_id, g in grid.groupby('model', sort=False):
+        counts = g.workload.value_counts()
+        parts.append(_model_short(model_id) + ' ' + ', '.join(
+            f'{counts.get(w, 0)} {n}' for w, n in names.items()))
+    print(textwrap.fill('points measured: ' + '; '.join(parts), 79,
+                        subsequent_indent='  '))
+    cut = {}
+    for model_id, b, L in grid.attrs.get('cut', []):
+        cut.setdefault(_model_short(model_id), []).append(f'({b}, {L:,})')
+    text = '; '.join(f'{m} ' + ' '.join(p) for m, p in cut.items())
+    print(textwrap.fill('cut by capacity, (b, L): ' + (text or 'none'), 79,
+                        subsequent_indent='  '))
+    ratios = []
+    for _, e in grid[(grid.workload == 'eager') & (grid.b == 1)].iterrows():
+        g = grid[(grid.workload == 'decode') & (grid.model == e.model)
+                 & (grid.b == 1) & (grid.L == e.L)]
+        if len(g):
+            ratios.append(f'{_model_short(e.model)} {e.ms / g.ms.iloc[0]:.0f}x')
+    if ratios:
+        L = int(grid[grid.workload == 'eager'].L.iloc[0])
+        print(textwrap.fill(f'eager decode at b = 1, L = {L:,} (no CUDA '
+                            'graph): ' + ', '.join(ratios) + ' the graph step',
+                            79, subsequent_indent='  '))
+    if 'floor_ms' in grid:
+        floors = grid.dropna(subset=['floor_ms']).groupby(
+            ['model', 'workload'], sort=False).floor_ms
+        parts = [f'{_model_short(m)} {w} {lo:.0f}-{hi:.0f} ms' for (m, w), lo, hi
+                 in zip(floors.min().index, floors.min(), floors.max())]
+        print(textwrap.fill('launch floor of the eager steps (narrow twin): '
+                            + ', '.join(parts), 79, subsequent_indent='  '))
+
+def _live_rows(grid, card_gib=math.inf):
+    """Row indices of the four live-check points, among the points whose
+    committed peak memory (peak_gib) fits card_gib with 1 GiB to spare: of
+    each workload the first model's, and a decode point of the last.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if 'peak_gib' in grid:
+        grid = grid[~(grid.peak_gib + 1 > card_gib)]
+    picks = []
+    for workload, which, prefer in (
+            ('decode', 0, dict(b=1, L=2048)), ('prefill', 0, dict(L=2048)),
+            ('train', 0, {}), ('decode', -1, dict(b=16, L=2048))):
+        rows = grid[grid.workload == workload]
+        models = list(dict.fromkeys(rows.model))
+        if not models:
+            continue
+        rows = best = rows[rows.model == models[which]]
+        for k, v in prefer.items():
+            best = best[best[k] == v]
+        picks.append((best if len(best) else rows).index[0])
+    return list(dict.fromkeys(picks))
+
+def _grid_live(r, same):
+    pts = []
+    for i in _live_rows(r, _hw_card_gib()):
+        row = r.loc[i]
+        layers = None if row.workload != 'train' else int(row.n_layers)
+        model = hw_random_model(row.model, layers)
+        b, L, name = int(row.b), int(row.L), _model_short(row.model)
+        if row.workload == 'decode':
+            live = d2l.hw_decode_bench(model, b, L, steps=16)
+            label = f'{name} decode b={b}, L={L:,}'
+        elif row.workload == 'prefill':
+            live = d2l.hw_prefill_bench(model, L, repeats=2)
+            label = f'{name} prefill {L:,}'
+        else:
+            live = d2l.hw_train_bench(model, b, L, repeats=3, warmup=2)
+            label = f'{name} training'
+        del model
+        d2l.lm_free()
+        pts.append((label, row.ms, live['ms'],
+                    _hw_noise(r, r.index.get_loc(i), 'ms')))
+    if not pts:
+        return 'not run (no committed point fits this card)'
+    return _hw_agreement(pts, same, 'ms')
+
+def hw_workload_grid(config='box'):
+    """The measured grid of HW_WORKLOAD_CONFIGS[config]: one row per point
+    (workload decode, prefill, train or eager; model; b; L the context,
+    prompt or training sequence length; n_layers; ms and MAD; peak GiB), the
+    points cut by capacity, the kernels per decode step and the run's own
+    calibration in attrs.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    spec = d2l.HW_WORKLOAD_CONFIGS[config]
+    return _hw_result(
+        'box-workloads', lambda: _workload_compute(config),
+        dict(config=config, grid={k: v for k, v in spec.items()
+                                  if k != 'moe'}),
+        entry=f'grid-{config}', live_check=_grid_live, show=_show_grid,
+        live_label='workloads')
+
+_HW_ARMS = ('random', 'real', 'random again')
+
+def _control_compute(model_id, b, L, cached_only=False):
+    """Random, real, then random weights again (the run-to-run noise), one
+    model on the card at a time, with the kernels of each decode step.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    rows = []
+    for arm in _HW_ARMS:
+        model = (hw_pretrained_model(model_id, cached_only) if arm == 'real'
+                 else hw_random_model(model_id))
+        rows.append(dict(arm=arm, kernels=_decode_kernels(model, b, L),
+                         **_hw_measure(d2l.hw_decode_bench, model, b, L)))
+        del model
+        d2l.lm_free()
+    return pd.DataFrame(rows)
+
+def _control_noise(t):
+    """The control's noise (ms): 3 MADs or the random arms' difference.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    return max(3 * t.mad.max(), math.fabs(t.ms['random'] -
+                                          t.ms['random again']))
+
+def _show_control(r, model_id, b, L):
+    if r.empty:
+        print(r.attrs.get('label', 'no control'))
+        return
+    t = r.set_index('arm')
+    random = (t.ms['random'] + t.ms['random again']) / 2
+    diff, noise = t.ms['real'] - random, _control_noise(t)
+    same = 'the same' if t.kernels.nunique() == 1 else 'different'
+    print(f'{_model_short(model_id)}, b = {b}, L = {L:,}: random '
+          f'{t.ms["random"]:.2f} ms, real {t.ms["real"]:.2f}, random again '
+          f'{t.ms["random again"]:.2f}')
+    print(f'real minus random {diff:+.3f} ms ({diff / random:+.1%}), noise '
+          f'{noise:.3f} ms, {same} kernels ({int(t.kernels.iloc[0]):,})')
+
+def _control_live(r, same, model_id, b, L):
+    """The control's arms again on this GPU: model_id's if its committed
+    peak fits the card with 1 GiB to spare, else the reader's t1 control
+    (Qwen3-0.6B); real weights only from the Hub cache, never downloaded.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if r.peak_gib.max() + 1 > _hw_card_gib():
+        model_id, b, L = d2l.HW_WORKLOAD_CONFIGS['t1']['control']
+        r = hw_box_log('box-workloads', f'control-{_model_short(model_id)}')
+        if r.peak_gib.max() + 1 > _hw_card_gib():
+            return 'not run (the card is too small)'
+    try:
+        new = _control_compute(model_id, b, L, cached_only=True)
+    except OSError:
+        return f'not run ({_model_short(model_id)} weights not in the Hub cache)'
+    t, new = r.set_index('arm'), new.set_index('arm')
+    return f'{_model_short(model_id)} ' + _hw_agreement(
+        [(w, t.ms[w], new.ms[w], t.mad[w] / t.ms[w]) for w in _HW_ARMS],
+        same, 'ms')
+
+def hw_weight_control(model_id, b, L):
+    """Decode step time at (b, L) with random weights, model_id's real
+    weights and random weights again, back to back, one model on the card
+    at a time (the two random arms measure the run-to-run noise).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    def live(r, same):
+        return _control_live(r, same, model_id, b, L)
+    return _hw_result(
+        'box-workloads', lambda: _control_compute(model_id, b, L),
+        dict(model=model_id, b=b, L=L), entry=f'control-{_model_short(model_id)}',
+        live_check=live, show=lambda r: _show_control(r, model_id, b, L),
+        live_label='weights')
+
+_HW_FIT_WORKLOADS = ('train', 'prefill', 'decode')
+
+def _ladder_calibs(calib, grid, model_id, n_layers, extra=None):
+    """The calibrations of M0-M2 (and M3 with extra) for one point.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    full = _hw_model_config(model_id).num_hidden_layers
+    k = (grid.attrs.get('kernels_per_step') or {}).get(model_id)
+    m1 = {key: calib[key] for key in ('P_eff_bf16', 'beta_eff', 'alpha_k')}
+    m2 = dict(m1, kernels_per_step=(k or 0) * n_layers / full)
+    return {'M0': None, 'M1': m1, 'M2': m2, 'M3': dict(m2, **(extra or {}))}
+
+def _model_time(row, chip, calib):
+    """Seconds of a grid row under one calibration, by the model alone.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    cfg = _hw_model_config(row.model, row.n_layers)
+    b, L = int(row.b), int(row.L)
+    if row.workload == 'decode':
+        return d2l.ServingModel(cfg, chip, calib).decode_step(b, L)
+    if row.workload == 'train':
+        return d2l.TrainStepModel(cfg, chip, calib).step_time(b, L)
+    return d2l.ServingModel(cfg, chip, calib).prefill_time(L, b)
+
+def _launch_floor(row, calib):
+    """The launch floor (s) of an eager row under a calibration with launch
+    terms (M2, M3); 0 otherwise.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    floor = getattr(row, 'floor_ms', math.nan) / 1e3
+    launch = calib is not None and 'kernels_per_step' in calib
+    return floor if launch and np.isfinite(floor) else 0.0
+
+def _predict(row, chip, calib):
+    """Predicted seconds of a grid row under one calibration; with launch
+    terms (M2, M3) an eager step takes at least its launch floor.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    return max(_model_time(row, chip, calib), _launch_floor(row, calib))
+
+def _ladder_errors(points, chip, calib, grid, extra=None, models=None):
+    """Relative error (predicted / measured - 1) of each model M0-M3.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    models = models or ('M0', 'M1', 'M2', 'M3')
+    out = {m: [] for m in models}
+    for row in points.itertuples():
+        calibs = _ladder_calibs(calib, grid, row.model, row.n_layers, extra)
+        for m in models:
+            out[m].append(_predict(row, chip, calibs[m]) / (row.ms / 1e3) - 1)
+    return pd.DataFrame(out, index=points.index)
+
+def _fit_m3(points, chip, calib, grid):
+    """eta_compute, eta_kv and kappa minimizing the log ratios on points.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    from scipy.optimize import least_squares
+    names = ('eta_compute', 'eta_kv', 'kappa')
+
+    def residuals(x):
+        extra = dict(zip(names, np.exp(x)))
+        e = _ladder_errors(points, chip, calib, grid, extra, ('M3',))['M3']
+        return np.log1p(e.to_numpy())
+    fit = least_squares(residuals, np.zeros(3), bounds=(
+        np.log([0.05, 0.05, 0.1]), np.log([2.0, 2.0, 20.0])))
+    return dict(zip(names, np.exp(fit.x)))
+
+def _grid_entry(log):
+    """The workload grid of a campaign log (its grid-* entry), or log.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if isinstance(log, dict):
+        keys = [k for k in log if k.startswith('grid-')]
+        return log[keys[0]] if keys else pd.DataFrame()
+    return log
+
+def fit_workload_models(grid, calib=None, chip=None, within=0.15):
+    """M0-M3 on the grid's measured points (calib: hw_calibrate's dict,
+    default the run's own; chip: its chip_specs row, default the grid's):
+    median and max relative error per workload on the held-out points, the
+    fitted M3 parameters, and how many held-out points M0 and M3 predict
+    within `within`; returns the errors, the parameters and each model's M3
+    calibration (for ServingModel). A campaign log that is not committed
+    prints its status.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if isinstance(grid, CampaignPending):
+        print(hw_status_line(grid))
+        return None
+    grid = _grid_entry(grid)
+    if grid.empty:
+        print(grid.attrs.get('label', 'no grid'))
+        return None
+    calib = calib or grid.attrs['calib']
+    chip = chip if chip is not None else d2l.chip_specs().loc[
+        grid.attrs['chip']]
+    points = grid[grid.workload.isin(_HW_FIT_WORKLOADS)]
+    is_cal = np.arange(len(points)) % 3 == 0  # the calibration subset C
+    extra = _fit_m3(points[is_cal], chip, calib, grid)
+    errors = _ladder_errors(points, chip, calib, grid, extra)
+    errors['model'], errors['workload'] = points.model, points.workload
+    errors['held_out'] = ~is_cal
+    errors['floor_set'] = [  # M3's prediction is the measured launch floor
+        _launch_floor(r, c) > _model_time(r, chip, c)
+        for r in points.itertuples()
+        for c in [_ladder_calibs(calib, grid, r.model, r.n_layers,
+                                 extra)['M3']]]
+    calibs = {}  # each model's M3 calibration at full depth
+    for m in dict.fromkeys(points.model):
+        depth = _hw_model_config(m).num_hidden_layers
+        calibs[m] = _ladder_calibs(calib, grid, m, depth, extra)['M3']
+    _show_ladder_fit(errors, extra, int(is_cal.sum()), within)
+    _show_depth(points, chip, calibs)
+    return dict(errors=errors, params=extra, calib=calibs)
+
+def _show_ladder_fit(errors, extra, n_cal, within):
+    held = errors[errors.held_out]
+    table = {}
+    for m in ('M0', 'M1', 'M2', 'M3'):
+        table[m] = {}
+        for w in _HW_FIT_WORKLOADS:
+            e = held[held.workload == w][m].abs() * 100
+            table[m][w] = f'{e.median():.0f} / {e.max():.0f}' if len(e) else ''
+    show_table(pd.DataFrame(table).T.rename_axis('model'))
+    print('(median / max relative error in %, held-out points)')
+    print(f'M3 fitted on {n_cal} of {len(errors)} points: ' + ', '.join(
+        f'{k} {v:.2f}' for k, v in extra.items()))
+    parts = []
+    for model_id, h in held.groupby('model', sort=False):
+        floor = h.floor_set if 'floor_set' in h else np.zeros(len(h), bool)
+        free, set_ = h[~np.asarray(floor, bool)], h[np.asarray(floor, bool)]
+        ok = [int((free[m].abs() <= within).sum()) for m in ('M0', 'M3')]
+        ok_floor = int((set_.M3.abs() <= within).sum())
+        parts.append(f'{_model_short(model_id)} {ok[0]} / {ok[1]} of {len(free)}'
+                     + (f' (and {len(set_)} set by the launch floor, '
+                        f'{ok_floor} within)' if len(set_) else ''))
+    print(textwrap.fill(f'held-out points within {within:.0%}, M0 / M3: '
+                        + ', '.join(parts), 79, subsequent_indent='  '))
+
+def _show_depth(points, chip, calibs):
+    """Training time against depth, per model trained at several depths:
+    the largest distance of a point from its least-squares line, then per
+    step shape the line (ms per layer + ms), the line at full depth and
+    TrainStepModel's M3 prediction there (calibs: M3 at full depth).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    train = points[points.workload == 'train']
+    for model_id, t in train.groupby('model', sort=False):
+        if t.n_layers.nunique() < 2:
+            continue
+        cfg = _hw_model_config(model_id)
+        lines, resid = [], 0.0
+        for (b, s), g in t.groupby(['b', 'L'], sort=False):
+            slope, icpt = np.polyfit(g.n_layers, g.ms, 1)
+            resid = max(resid, np.abs(g.ms - icpt - slope * g.n_layers).max())
+            full = (icpt + slope * cfg.num_hidden_layers) / 1e3
+            m3 = d2l.TrainStepModel(cfg, chip, calibs[model_id]).step_time(
+                int(b), int(s))
+            lines.append(f'  {int(b)} x {int(s):,} tokens: {slope:.1f} ms per '
+                         f'layer + {icpt:.0f} ms; {cfg.num_hidden_layers} '
+                         f'layers {full:.2f} s (M3 {m3:.2f} s)')
+        lo, hi = int(t.n_layers.min()), int(t.n_layers.max())
+        print(f'{_model_short(model_id)} training, {lo}-{hi} layers, a straight '
+              f'line to within {resid:.1f} ms:')
+        print('\n'.join(lines))
+
+def _measured_decode(grid, model_id, contexts):
+    """The measured CUDA-graph decode points of model_id at the contexts:
+    row (the grid's index), b, L, ms, user_tps, gpu_tps, sorted by L and
+    b.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    cols = ['row', 'b', 'L', 'ms', 'user_tps', 'gpu_tps']
+    if grid is None or grid.empty:
+        return pd.DataFrame(columns=cols)
+    d = grid[(grid.workload == 'decode') & (grid.model == model_id)
+             & (grid.series == 'grid') & grid.L.isin(contexts)]
+    d = d[['b', 'L', 'ms']].rename_axis('row').reset_index()
+    d = d.sort_values(['L', 'b']).reset_index(drop=True)
+    return d.assign(user_tps=1e3 / d.ms, gpu_tps=d.b * 1e3 / d.ms)[cols]
+
+def _added_sequence(pts, model):
+    """Per context: the measured cost (ms) of going from b = 1 to the next
+    batch, then per added sequence from there to the largest batch, and
+    the model's cache read per sequence, L k_KV / (eta_kv beta).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    k = model.kv_bytes_per_token() / model.calib.get('eta_kv', 1.0)
+    lines = []
+    for L, p in pts.groupby('L'):
+        if len(p) < 3:
+            continue
+        b, ms = p.b.to_numpy(), p.ms.to_numpy()
+        lines.append(f'L = {L:,}: b = 1 to {b[1]} adds {ms[1] - ms[0]:.2f} ms;'
+                     f' then each sequence {(ms[-1] - ms[1]) / (b[-1] - b[1]):.3f}'
+                     f' ms (model: {L * k / model.beta * 1e3:.3f})')
+    return lines
+
+def plot_frontier(frontier, model, measured=None, fits=None):
+    """Per-GPU against per-user tokens/s along a ServingModel's frontier at
+    each context (lines up to the capacity limit) with the measured CUDA-
+    graph decode points of the same model (dots, joined by dotted lines);
+    prints the compute roof, the largest step-time error of the held-out
+    measured points (all points without fits) and, per context, the
+    measured cost of an added sequence against the model's. Returns the
+    measured points.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    from matplotlib.lines import Line2D
+    contexts = list(dict.fromkeys(frontier.L))
+    pts = _measured_decode(measured, model.cfg._name_or_path, contexts)
+    X, Y, fmts, legend = [], [], [], []
+    for i, L in enumerate(contexts):
+        f = frontier[(frontier.L == L) & (frontier.regime != 'infeasible')]
+        X.append(f.user_tps.tolist()), Y.append(f.gpu_tps.tolist())
+        fmts.append(f'C{i}-'), legend.append(f'L = {L:,}')
+    for i, L in enumerate(contexts):
+        p = pts[pts.L == L]
+        if len(p):
+            X.append(p.user_tps.tolist()), Y.append(p.gpu_tps.tolist())
+            fmts.append(f'C{i}o:')
+    d2l.plot(X, Y, xlabel='tokens/s per user', ylabel='tokens/s per GPU',
+             legend=legend, fmts=fmts, figsize=(5, 3.5))  # linear: lines
+    if len(pts):
+        ax = d2l.plt.gca()
+        handles = ax.get_legend().legend_handles[:len(legend)]
+        ax.legend(handles + [Line2D([], [], color='gray', marker='o',
+                                    ls=':')], legend + ['measured'])
+    roof = model.P / (2 * model.n_matmul()) / model.n_chips
+    print(f'compute roof P / (2 N_act): {_hw_sig(roof)} tokens/s per GPU')
+    if not len(pts):
+        return pts
+    err = pd.Series([model.decode_step(int(r.b), int(r.L)) / (r.ms / 1e3) - 1
+                     for r in pts.itertuples()], index=pts.row)
+    if fits is not None:
+        err = err[fits['errors'].held_out.reindex(err.index, fill_value=False)]
+        which = f'{len(err)} held-out of {len(pts)} measured decode points'
+    else:
+        which = f'{len(pts)} measured decode points'
+    print(f'{which}: step time {err.min():+.0%} to {err.max():+.0%} '
+          'off the line')
+    print('\n'.join(_added_sequence(pts, model)))
+    return pts
+
+class MoECoverage(collections.namedtuple(
+        'MoECoverage', ['table', 'E', 'K', 'n_layers', 'routes'])):
+    """Measured expert coverage: table (source, b, mean, lo, hi, uniform:
+    distinct experts per layer at batch b, mean and 5-95% over draws, and
+    the uniform formula) and the router's top-K sets per source (sequences
+    x layers x K).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    def coverage(self, b, source='prose'):
+        """Fraction of the E experts that b sequences touch (interpolated
+        in log b; NaN while the result is pending)."""
+        t = self.table[self.table.source == source]
+        if len(t) == 0:
+            return math.nan
+        return float(np.interp(np.log2(b), np.log2(t.b.to_numpy(float)),
+                               t['mean'].to_numpy(float))) / self.E
+
+def _moe_pending():
+    """An empty MoECoverage of the configured model (its E, K and layers
+    from the pinned configuration).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    c = d2l.hw_config(_HW_MOE['model'])
+    table = pd.DataFrame(columns=['source', 'b', 'mean', 'lo', 'hi',
+                                  'uniform'])
+    return MoECoverage(table, c.num_experts, c.num_experts_per_tok,
+                       c.num_hidden_layers, {})
+
+def _moe_inputs(spec):
+    """{'prose': ids, 'code': ids}, each (sequences x n_tokens) of Qwen3
+    tokens, and the FineWeb-Edu document indices used.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    import transformers
+    n = spec['n_tokens']
+    with d2l._quiet():
+        tok = transformers.AutoTokenizer.from_pretrained(
+            spec['model'], revision=_hw_revision(spec['model']))
+        shards, ref = d2l.fwedu_shards('val'), d2l.r2_tokenizer()
+        with open(d2l.download_keyed('lm-heldout-texts-v1')) as f:
+            texts = json.load(f)
+    prose, docs = [], []
+    for i, doc in shards.iter_docs():
+        if len(doc) - 1 < n:  # the document's tokens without its EOS
+            continue
+        ids = tok(ref.decode(doc[:-1].tolist()))['input_ids']
+        if len(ids) >= n:
+            prose.append(ids[:n]), docs.append(i)
+        if len(prose) == spec['n_prose']:
+            break
+    code = next(t['text'] for t in texts['texts'] if t['name'] == 'code')
+    ids = tok(code)['input_ids']
+    windows = [ids[j * n:(j + 1) * n] for j in range(spec['n_code'])]
+    if len(windows[-1]) != n:
+        raise ValueError('the held-out code text is too short')
+    return {'prose': np.array(prose), 'code': np.array(windows)}, docs
+
+def _moe_routes(model, ids, micro_batch):
+    """Top-K experts (sequences x layers x K, sorted) chosen at each
+    sequence's last position, from forward hooks on the layers' routers.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    layers, chosen, shape = model.model.layers, {}, {}
+
+    def hook(i):
+        def record(module, inputs, output):  # (logits, scores, indices)
+            idx = output[2].view(shape['b'], -1, output[2].shape[-1])
+            chosen[i] = idx[:, -1].cpu()
+        return record
+    handles = [layer.mlp.gate.register_forward_hook(hook(i))
+               for i, layer in enumerate(layers)]
+    out = []
+    try:
+        with torch.inference_mode():
+            for j in range(0, len(ids), micro_batch):
+                x = torch.as_tensor(ids[j:j + micro_batch])
+                shape['b'] = len(x)
+                model.model(input_ids=x.to(model.device))
+                out.append(torch.stack([chosen[i]
+                                        for i in range(len(layers))], 1))
+    finally:
+        for h in handles:
+            h.remove()
+    return torch.cat(out).sort(-1).values.numpy().astype(np.uint8)
+
+def _coverage_table(routes, E, K, batches, draws, seed):
+    """Distinct experts per layer in the union of b random sequences
+    (without replacement), averaged over layers: mean and 5-95% over
+    draws, per source, with the uniform formula beside it.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    rng, rows = np.random.default_rng(seed), []
+    for source, r in routes.items():
+        hit = np.zeros((len(r), r.shape[1], E), dtype=bool)
+        np.put_along_axis(hit, r.astype(np.int64), True, axis=2)
+        for b in batches:
+            if b > len(r):
+                continue
+            touched = [hit[rng.choice(len(r), b, replace=False)].any(0)
+                       .sum(-1).mean() for _ in range(draws)]
+            rows.append(dict(source=source, b=b, mean=np.mean(touched),
+                             lo=np.percentile(touched, 5),
+                             hi=np.percentile(touched, 95),
+                             uniform=d2l.moe_expert_coverage(E, K, b)))
+    return pd.DataFrame(rows)
+
+def _moe_compute(spec):
+    ids, docs = _moe_inputs(spec)
+    with d2l._quiet():
+        model = d2l.load_hf(spec['model'], _hw_revision(spec['model']),
+                            device_map='auto')[0].eval()
+    E, K = model.config.num_experts, model.config.num_experts_per_tok
+    n_layers = model.config.num_hidden_layers
+    routes = {s: _moe_routes(model, x, spec['micro_batch'])
+              for s, x in ids.items()}
+    del model
+    d2l.lm_free()
+    table = _coverage_table(routes, E, K, spec['batches'], spec['draws'],
+                            spec['seed'])
+    table.attrs.update(docs=docs, sources=dict(
+        prose='FineWeb-Edu validation split (ODC-By)',
+        code='held-out code text of sec_lm_scoring'))
+    return MoECoverage(table, E, K, n_layers, routes)
+
+def hw_moe_coverage(config='box'):
+    """The measured expert coverage of HW_WORKLOAD_CONFIGS[config]['moe']
+    (a MoECoverage): the committed four-card regeneration; no live check
+    (the model needs about 61 GB over several cards).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    spec = d2l.HW_WORKLOAD_CONFIGS[config]['moe']
+    return _hw_result('box-moe', lambda: _moe_compute(spec),
+                      dict(config=config, moe=spec),
+                      entry=f'coverage-{config}', empty=_moe_pending)
+
+def plot_coverage(cov, formula):
+    """Distinct experts per layer against batch: the measured mean with its
+    5-95% band per source, the uniform formula(E, K, b) as a dashed line;
+    prints measured over uniform at b = 8 and b = 64.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    t = cov.table
+    if len(t) == 0:
+        print('box-moe pending: the uniform formula only')
+        t = pd.DataFrame(dict(b=[1, 2, 4, 8, 16, 32, 64, 128, 256]))
+    b = np.array(sorted(set(t.b)), dtype=float)
+    X, Y = [b.tolist()], [[formula(cov.E, cov.K, x) for x in b]]
+    fmts, legend = ['k--'], ['uniform routing']
+    groups = list(t.groupby('source', sort=False)) if 'source' in t else []
+    for i, (source, g) in enumerate(groups):
+        X.append(g.b.tolist()), Y.append(g['mean'].tolist())
+        fmts.append(f'C{i}-o'), legend.append(f'measured, {source}')
+    d2l.plot(X, Y, xlabel='batch b (sequences)',
+             ylabel='experts touched per layer', legend=legend, fmts=fmts,
+             xscale='log', figsize=(5, 3.5))
+    ax = d2l.plt.gca()
+    for i, (source, g) in enumerate(groups):
+        ax.fill_between(g.b, g.lo, g.hi, color=f'C{i}', alpha=0.2, lw=0)
+    for b in (8, 64):
+        rows = [(s, g[g.b == b].iloc[0]) for s, g in groups
+                if (g.b == b).any()]
+        parts = [f'{s} {r["mean"] / r.uniform:.2f}' for s, r in rows]
+        if parts:
+            print(f'measured / uniform at b = {b}: ' + ', '.join(parts))
+
+_HW_IX_CHIPS = {'H100': 'H100 SXM', 'H200': 'H200 SXM', 'B200': 'B200',
+                'MI355X': 'MI355X'}
+
+class Snapshot(collections.namedtuple(
+        'Snapshot', ['table', 'model_cfg', 'dtype_bytes', 'kv_bytes',
+                     'user_tps', 'context', 'pending', 'model'])):
+    """An InferenceX snapshot of one model (its name model, its
+    configuration model_cfg): per chip (chip_specs names), tensor-parallel
+    degree, precision (bytes per weight and per KV entry) and measured
+    tokens/s per GPU at user_tps tokens/s per user. dtype_bytes and
+    kv_bytes are the formats of the chips the snapshot did not measure:
+    the (weights, KV) pair most of its chips ran.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    def __bool__(self):
+        return not self.pending
+
+_HW_IX_MODELS = {  # InferenceX model: (HW_SHAPES key, the name printed)
+    'deepseek-ai/DeepSeek-R1-0528': ('deepseek-r1-0528', 'DeepSeek-R1-0528')}
+
+_HW_IX_COLUMNS = ('model', 'hw', 'precision', 'kv_precision', 'spec_decoding',
+                  'isl', 'osl', 'tp', 'tps_per_gpu', 'tps_per_user')
+
+_HW_IX_FORMATS = {  # name: (bytes per value, the name the tables print)
+    'bf16': (2, 'bf16'), 'bfloat16': (2, 'bf16'), 'fp16': (2, 'fp16'),
+    'float16': (2, 'fp16'), 'fp8': (1, 'FP8'), 'fp8_e4m3': (1, 'FP8'),
+    'fp8_e4m3fn': (1, 'FP8'), 'fp8_e5m2': (1, 'FP8')}
+
+def _hw_ix_format(precision, where):
+    """(bytes per value, printed name) of an InferenceX precision that
+    ServingModel models (bf16 and fp16: 2, fp8: 1). Any other format (fp4,
+    nvfp4, mxfp4, int4, 'auto', ...) or a missing one raises a ValueError
+    naming it and the row (where), so no row is ever read as bf16.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    p = str(precision).strip().lower().replace('-', '_')
+    if pd.isna(precision) or p not in _HW_IX_FORMATS:
+        raise ValueError(f'{where}: precision {precision!r} is not one '
+                         'ServingModel models (bf16, fp16, fp8)')
+    return _HW_IX_FORMATS[p]
+
+def _hw_ix_label(dtype_bytes):
+    """The format name printed for a byte count with no recorded name.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    return 'FP8' if dtype_bytes == 1 else 'bf16'
+
+def _read_snapshot(path, slack=0.9):
+    """A Snapshot from an InferenceX snapshot.csv of one model (in
+    _HW_IX_MODELS): rows with speculative decoding dropped; the
+    interactivity point is the median tokens/s per user of the table's
+    chips (rows with data-parallel attention not compared); per chip, of its
+    rows within slack of that point, the one with the most tokens/s per GPU
+    (with its tensor-parallel degree, precision and attention layout).
+    Every row's weights and KV precision are read first (an unmodelled or
+    empty one raises, in a dropped row too). The chips the snapshot did
+    not measure get the (weights, KV) pair most of its chips ran (a tie:
+    the wider pair).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    df = pd.read_csv(path, dtype={'kv_precision': str})
+    missing = [c for c in _HW_IX_COLUMNS if c not in df]
+    if missing:
+        raise ValueError(f'snapshot has no column {", ".join(missing)}')
+    models = sorted(df.model.astype(str).unique())
+    if len(models) != 1 or models[0] not in _HW_IX_MODELS:
+        raise ValueError(f'snapshot rows are of {", ".join(models)}; one '
+                         f'model of {", ".join(_HW_IX_MODELS)} expected')
+    key, name = _HW_IX_MODELS[models[0]]
+    df['row'] = [f'snapshot row {i + 2} ({hw})' for i, hw in enumerate(df.hw)]
+    df['chip'] = df.hw.map(_HW_IX_CHIPS)
+    df['dtype_bytes'], df['weights_fmt'] = zip(*[
+        _hw_ix_format(p, w) for p, w in zip(df.precision, df.row)])
+    df['kv_bytes'], df['kv_fmt'] = zip(*[
+        _hw_ix_format(k, w + ', KV') for k, w in zip(df.kv_precision, df.row)])
+    spec = df.spec_decoding.fillna('').astype(str).str.strip().str.lower()
+    if (spec == '').any():
+        raise ValueError(f'{df.row[spec == ""].iloc[0]}: no spec_decoding')
+    df = df[spec == 'none']
+    if df.empty:
+        raise ValueError('no snapshot row without speculative decoding')
+    flags = {'true': True, 'false': False}
+    if 'dp_attention' not in df:
+        if d2l._hw_mla(d2l.HW_SHAPES[key]):  # 1 or tp cache copies
+            raise ValueError('an MLA snapshot needs a dp_attention column')
+        df['dp_attention'] = 'false'
+    dp = df.dp_attention.fillna('').astype(str).str.strip().str.lower()
+    if not dp.isin(list(flags)).all():
+        raise ValueError(f'{df.row[~dp.isin(list(flags))].iloc[0]}: '
+                         'dp_attention is true or false')
+    df['dp_attention'] = dp.map(flags)
+    # data-parallel attention replicates the attention weights on every
+    # chip, which ServingModel does not model: such rows are not compared
+    df = df[~df.dp_attention]
+    for c in ('isl', 'osl'):
+        if df[c].nunique() != 1:
+            raise ValueError(f'snapshot rows have several {c} values')
+    df = df[df.chip.notna()]  # the chips of the table only
+    if df.empty:
+        raise ValueError(f'no {", ".join(_HW_IX_CHIPS)} row')
+    u = float(df.tps_per_user.median())
+    ok = df[df.tps_per_user >= slack * u]
+    if ok.empty:
+        raise ValueError(f'no {", ".join(_HW_IX_CHIPS)} row within {slack} '
+                         f'of the median {u:.0f} tokens/s per user')
+    best = ok.loc[ok.groupby('chip', sort=False).tps_per_gpu.idxmax()]
+    pairs = collections.Counter(zip(best.dtype_bytes, best.kv_bytes))
+    w, kv = max(pairs, key=lambda p: (pairs[p], sum(p), p))
+    return Snapshot(best.reset_index(drop=True), d2l.HW_SHAPES[key], int(w),
+                    int(kv), u, int(df.isl.iloc[0] + df.osl.iloc[0] // 2),
+                    False, name)
+
+def inferencex_snapshot():
+    """The InferenceX snapshot (Apache-2.0, with LICENSE and NOTICE) once one
+    is registered, else a pending Snapshot with the default prediction
+    setting (dense 70B shape, FP8 weights and KV, 50 tokens/s per user,
+    2,048-token context). The snapshot built for it is DeepSeek-R1-0528
+    (InferenceX's official sweeps, FP8, no speculative decoding), registered
+    once uploaded.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    if not hw_registered('hw-inferencex-snapshot'):
+        return Snapshot(pd.DataFrame(columns=['chip', 'tp', 'tps_per_gpu']),
+                        d2l.HW_SHAPES['dense-70b'], 1, 1, 50.0, 2048, True,
+                        'dense 70B')
+    return _read_snapshot(os.path.join(_hw_static('hw-inferencex-snapshot'),
+                                       'snapshot.csv'))
+
+def _tps_at(sm, u, L):
+    """Tokens/s per GPU of a ServingModel when each user gets at least u
+    tokens/s at context L: at the largest batch whose step takes at most
+    1/u and fits (NaN when even b = 1 is slower or nothing fits).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    b_max = sm.max_batch(L)
+    if b_max < 1 or sm.decode_step(1, L) > 1 / u:
+        return math.nan
+    lo, hi = 1, b_max
+    while lo < hi:  # the step time grows with b: bisect
+        mid = (lo + hi + 1) // 2
+        if sm.decode_step(mid, L) <= 1 / u:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo / sm.decode_step(lo, L) / sm.n_chips
+
+def _kendall_tau(x, y):
+    """Kendall's tau of two equally long sequences (ties count zero).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    n, s = len(x), 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            s += np.sign(x[i] - x[j]) * np.sign(y[i] - y[j])
+    return s / (n * (n - 1) / 2) if n > 1 else math.nan
+
+def _pairs_agree(x, y):
+    """(k, n): of the n pairs, the k that x and y order the same way (a tie
+    in either never agrees).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    n, k = len(x), 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            k += np.sign(x[i] - x[j]) * np.sign(y[i] - y[j]) > 0
+    return int(k), n * (n - 1) // 2
+
+def rank_against(snap, specs, chips=('H100 SXM', 'H200 SXM', 'B200', 'MI355X',
+                                     'RTX 4090', 'Groq LPU'), default_tp=8):
+    """Datasheet predictions of tokens/s per GPU at the snapshot's
+    interactivity point for each chip, at its own tensor-parallel degree
+    and precision from the snapshot (else default_tp and the snapshot's
+    formats for unmeasured chips; the Groq row on the chips that hold the
+    weights). With a snapshot, the precision and InferenceX value beside
+    them, both ranks over the chips in the snapshot (ties share the best
+    rank), Kendall's tau and the pairs ordered alike; pending, predictions
+    only, no rank. A chip whose chips cannot hold the weights and one
+    sequence's cache gets no prediction, and a line names it. An MLA
+    configuration holds its cache on each of the tp chips (tensor
+    parallelism over heads) unless the row ran data-parallel attention; an
+    SRAM chip splits the layers, and holds it once.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    W = d2l.ServingModel(snap.model_cfg, specs.loc[chips[0]],
+                         dtype_bytes=snap.dtype_bytes).weight_bytes()
+    measured = snap.table.set_index('chip') if len(snap.table) else None
+    default = (snap.dtype_bytes, snap.kv_bytes, _hw_ix_label(snap.dtype_bytes)
+               + '/' + _hw_ix_label(snap.kv_bytes))
+    if measured is not None:  # the names of a chip that ran the default pair
+        m = measured[(measured.dtype_bytes == default[0])
+                     & (measured.kv_bytes == default[1])]
+        if len(m):
+            default = default[:2] + (f'{m.weights_fmt.iloc[0]}/'
+                                     f'{m.kv_fmt.iloc[0]}',)
+    rows, formats, unfit = {}, {}, []
+    for chip in chips:
+        row = specs.loc[chip]
+        (w, kv, formats[chip]), dp = default, False
+        if measured is not None and chip in measured.index:
+            tp, ix = int(measured.tp[chip]), float(measured.tps_per_gpu[chip])
+            r = measured.loc[chip]
+            w, kv, dp = int(r.dtype_bytes), int(r.kv_bytes), r.dp_attention
+            formats[chip] = f'{r.weights_fmt}/{r.kv_fmt}'
+        elif row.mem_type == 'SRAM':
+            tp, ix = d2l.sram_chips_needed(W, row.mem_gb * 1e9), math.nan
+            dp = True  # layers split over the chips, not heads
+        else:
+            tp, ix = default_tp, math.nan
+        copies = tp if d2l._hw_mla(snap.model_cfg) and not dp else 1
+        sm = d2l.ServingModel(snap.model_cfg, row, n_chips=tp, dtype_bytes=w,
+                              kv_bytes=kv, kv_copies=copies)
+        predicted = _tps_at(sm, snap.user_tps, snap.context)
+        rows[chip] = dict(tp=tp, predicted=predicted, inferencex=ix)
+        if sm.max_batch(snap.context) < 1:
+            unfit.append(chip)
+    t = pd.DataFrame(rows).T.astype(float)
+    if snap:  # a rank only for the chips the snapshot measured
+        ranked = t.inferencex.notna()
+        t['rank'] = t.predicted[ranked].rank(ascending=False, method='min')
+        t['ix_rank'] = t.inferencex.rank(ascending=False, method='min')
+        t.insert(0, 'precision', pd.Series(formats))
+    else:
+        t = t.drop(columns=['inferencex'])
+    show_table(t, digits=0, headers={
+        'precision': 'weights/KV', 'tp': 'chips',
+        'predicted': 'predicted tok/s/GPU',
+        'inferencex': 'InferenceX', 'rank': 'rank',
+        'ix_rank': 'InferenceX rank'})
+    both = (t.dropna(subset=['inferencex', 'predicted']) if snap
+            else t.iloc[:0])
+    if not snap:
+        fmt = _hw_ix_label(snap.dtype_bytes)
+        print('InferenceX snapshot not committed yet: predictions only')
+        print(f'({snap.model}, {fmt}, {snap.user_tps:.0f} tokens/s per user, '
+              f'context {snap.context:,})')
+    else:
+        print(f'InferenceX: {snap.model}, {snap.user_tps:.0f} tokens/s per '
+              f'user, context {snap.context:,}')
+    if snap and len(both) > 1:
+        x, y = both.predicted.tolist(), both.inferencex.tolist()
+        k, n = _pairs_agree(x, y)
+        print(f'Kendall tau over {len(both)} chips: {_kendall_tau(x, y):.2f}'
+              f' (ordered alike on {k} of {n} pairs)')
+    absent = [c for c in t.index if c not in both.index and c not in unfit]
+    if snap and absent:
+        print(textwrap.fill(
+            'predicted at the snapshot\'s most common precision, '
+            f'{default[2]}, not ranked (absent from it): ' + ', '.join(absent),
+            79))
+    if unfit:
+        print(textwrap.fill(
+            ', '.join(unfit) + ': no prediction (the weights and one '
+            'sequence\'s cache do not fit the chips)', 79))
+    for chip in t.index[specs.loc[t.index].mem_type == 'SRAM']:
+        compute = ('' if np.isfinite(specs.loc[chip].p16_tflops) else
+                   'its compute (no FLOP/s figure in the table) and ')
+        print(textwrap.fill(
+            f'{chip}: bandwidth bound only, from the SRAM bandwidth of '
+            f'{int(t.tp[chip])} chips; {compute}the hops between chips are '
+            'not modeled', 79))
+    return t
+
+def _hw_regen_check(name, config):
+    if not torch.cuda.is_available():
+        raise RuntimeError(f'{name} needs a CUDA GPU')
+    if (os.environ.get('D2L_HW_CONFIG') or 'box') != config:
+        raise ValueError(f'config {config!r} needs D2L_HW_CONFIG={config} '
+                         '(tools/hw_regen.py --config)')
+    _hw_check_hardware(name, config)
+
+def regen_workloads(config='box'):
+    """Driver of box-workloads: the grid of config (and on the box the
+    t1 grid too), the weight-value controls, a BenchLog record per point.
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    _hw_regen_check('box-workloads', config)
+    folder = _hw_regen_dir('box-workloads')
+    configs = ('box', 't1') if config == 'box' else (config,)
+    with d2l.BenchLog(os.path.join(folder, 'benchlog.jsonl'), 'torch',
+                      _HW_TIERS[config]) as log:
+        for name in configs:
+            grid = hw_workload_grid(name)
+            for rec in grid.to_dict('records'):
+                log.record(f'hw_{rec["workload"]}_bench', {k: rec[k] for k in (
+                    'model', 'b', 'L', 'n_layers', 'series')}, rec)
+            model_id, b, L = d2l.HW_WORKLOAD_CONFIGS[name]['control']
+            for rec in hw_weight_control(model_id, b, L).to_dict('records'):
+                log.record('hw_decode_bench', dict(model=model_id, b=b, L=L),
+                           rec)
+
+def regen_moe(config='box'):
+    """Driver of box-moe: the router recording of HW_WORKLOAD_CONFIGS
+    [config]['moe'] on every visible GPU (the box's four).
+
+    Defined in :numref:`sec_lm_workload_hardware`"""
+    _hw_regen_check('box-moe', config)
+    cov = hw_moe_coverage(config)
+    folder = _hw_regen_dir('box-moe')
+    with d2l.BenchLog(os.path.join(folder, 'benchlog.jsonl'), 'torch',
+                      _HW_TIERS[config]) as log:
+        for rec in cov.table.to_dict('records'):
+            log.record('moe router', {k: rec[k] for k in ('source', 'b')}, rec)
+
+d2l.DATA_HUB['lm-hw-tiers-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-tiers-v1.csv',
+    '039aaa0d909e4d22fe1a6be28dd7cb00f2b2f050')
+d2l.DATA_HUB['lm-hw-buildbox-storage-v4'] = (  # host buffers evicted from
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-storage-v4.tar',  # L3 before timing
+    '33ae190c07c7acda580114a1deb9837244e3013f')
+
+d2l.HW_STATIC['hw-tiers'] = ('lm-hw-tiers-v1', 'csv')
+d2l.HW_ARTIFACTS['box-storage'] = ('lm-hw-buildbox-storage-v4', 'tar')
+d2l.HW_CAMPAIGNS['node-storage'] = (
+    'lm-hw-node-storage-v1', 'tar', 'C-T3', 'one 8 x A100 40 GB node')
+
+d2l.HW_JOBS['box-storage'] = (
+    'regen_storage', lambda: dict(config='box'))
+d2l.HW_CONFIG_LOGS[('box-storage', 't3')] = 'node-storage'
+d2l._HW_TIERS['t3'] = 'T3'
+
+HW_OFFLOAD_CONFIG = {
+    'box': dict(d_model=2048, n_layers=16, n_heads=16, n_kv_heads=8,
+                head_dim=128, d_ff=5632, vocab=32768, seq_len=2048,
+                micro_seqs=2, chunk=2048, cpu_threads=8,
+                contention_threads=32, warmup=2, steps=5,
+                tokens=[2**k for k in range(10, 18)])}
+
+_HW_FIO = {'box': dict(file_gib=16, bs=[2**12, 2**14, 2**16, 2**18, 2**20,
+                                        2**22],
+                       rw=['read', 'randread'], qd=[[1, 1], [64, 4]],
+                       runtime=10, ramp=2)}
+
+_HW_OBJECT = {'box': dict(sizes=[2**16, 2**18, 2**20, 2**22, 2**24, 2**26],
+                          repeats=3, streams=8, stream_bytes=2**24)}
+
+_HW_PROBE_KEY = 'lm-fwedu-shards-100m-v1'  # the object-store probe's file
+
+_HW_SCRATCH = os.path.join('..', 'data', 'hw-scratch')  # fio's files
+
+_PCIE_GTS = {3: 8, 4: 16, 5: 32}  # GT/s per lane; 128b/130b encoding
+
+_HW_DIMMS = {'box': dict(channels=8, kind='DDR4', mt_s=3200, read=True)}
+
+def host_memory_bytes():
+    """Physical memory of this host in bytes.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+
+def host_gpu_count():
+    """GPUs on this host, whichever this process may use (nvidia-smi).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    return len(d2l._hw_smi('--query-gpu=index'))
+
+def pcie_ceiling(gen=4, lanes=16):
+    """Bytes per second one direction of a PCIe link carries: lanes x
+    GT/s x 128/130 (Gen 3 to 5 encoding) / 8 bits.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    return lanes * _PCIE_GTS[gen] * 1e9 * 128 / 130 / 8
+
+def _node_cpus(node):
+    """The CPUs of NUMA node `node` (its sysfs cpulist).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    with open(f'/sys/devices/system/node/node{node}/cpulist') as f:
+        cpus = set()
+        for part in f.read().strip().split(','):
+            a, _, b = part.partition('-')
+            cpus.update(range(int(a), int(b or a) + 1))
+    return cpus
+
+@contextlib.contextmanager
+def _numa_bind(node):
+    """Run the block on the CPUs of NUMA node `node` that this thread may
+    use (None, or none of the node's CPUs allowed: unchanged), so buffers
+    it allocates and first touches live on that node.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    cpus = set() if node is None else _node_cpus(node)
+    old = os.sched_getaffinity(0)
+    cpus &= old  # narrow a scheduler's pinning, never widen it
+    if not cpus:
+        yield
+        return
+    os.sched_setaffinity(0, cpus)
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, old)
+
+def _pcie_link():
+    """(generation, width) of this process's current GPU's link now
+    (nvidia-smi).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    uuid = d2l._hw_visible_uuids()[torch.cuda.current_device()]
+    row = d2l._hw_smi('--query-gpu=pcie.link.gen.current,'
+                      'pcie.link.width.current', '-i', uuid)
+    if not row:
+        return None, None
+    return tuple(int(x) if x.isdigit() else None for x in row[0][:2])
+
+_PCIE_GEN_OF_GTS = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}
+
+def _pcie_link_sysfs():
+    """(generation, width) of this process's current GPU's link read from
+    sysfs: no CUDA work, so reading it does not wake the link.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    uuid = d2l._hw_visible_uuids()[torch.cuda.current_device()]
+    row = d2l._hw_smi('--query-gpu=pci.bus_id', '-i', uuid)
+    if not row:
+        return None, None
+    bus = row[0][0].lower()[-12:]  # 00000000:81:00.0 -> 0000:81:00.0
+    folder = f'/sys/bus/pci/devices/{bus}'
+    try:
+        with open(f'{folder}/current_link_speed') as f:
+            gts = float(f.read().split()[0])
+        with open(f'{folder}/current_link_width') as f:
+            width = int(f.read().strip())
+    except (OSError, ValueError):
+        return None, None
+    return _PCIE_GEN_OF_GTS.get(gts), width
+
+def _pcie_at_rest(wait_s=20.0, poll_s=0.5):
+    """The link at rest: the lowest generation sysfs shows within wait_s
+    of polling (a link that just carried traffic needs a few seconds to
+    drop to its idle speed).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    best, end = _pcie_link_sysfs(), time.time() + wait_s
+    while best[0] is not None and best[0] > 1 and time.time() < end:
+        time.sleep(poll_s)
+        now = _pcie_link_sysfs()
+        if now[0] is not None and now[0] < best[0]:
+            best = now
+    return best
+
+def _pcie_under_load(seconds=1.0):
+    """The link's generation and width while pinned copies of 256 MiB keep
+    it busy (nvidia-smi during the copies).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import threading
+    host = torch.ones(2**28, dtype=torch.uint8, pin_memory=True)
+    gpu = torch.empty_like(host, device='cuda')
+    stop = threading.Event()
+
+    def copy():
+        with torch.cuda.stream(torch.cuda.Stream()):
+            while not stop.is_set():
+                gpu.copy_(host, non_blocking=True)
+                torch.cuda.current_stream().synchronize()
+    thread = threading.Thread(target=copy)
+    thread.start()
+    time.sleep(seconds / 2)
+    busy = _pcie_link()
+    stop.set()
+    thread.join()
+    return busy
+
+def _topo_relations(text):
+    """{(i, j): relation} between GPUs from `nvidia-smi topo -m` (PHB: the
+    two share a host bridge; NODE: different bridges of one NUMA node; SYS:
+    different sockets; NV#: NVLink).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    rows = {}
+    for line in re.sub(r'\x1b\[[0-9;]*m', '', text).splitlines():
+        cells = line.split()
+        if cells and re.fullmatch(r'GPU\d+', cells[0]):
+            i = int(cells[0][3:])
+            for j, rel in enumerate(cells[1:]):
+                if not re.fullmatch(r'X|PHB|PIX|PXB|NODE|SYS|NV\d+', rel):
+                    break
+                rows[(i, j)] = rel
+    return rows
+
+def _bridge_groups(n, relations):
+    """The groups of the four-card question: one card, a pair behind one
+    host bridge, a pair across bridges (when the topology has both), all
+    n cards.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    groups = [('one card', (0,))]
+    same = [j for j in range(1, n)
+            if relations.get((0, j)) in ('PHB', 'PIX', 'PXB')]
+    other = [j for j in range(1, n)
+             if relations.get((0, j)) in ('NODE', 'SYS')]
+    if same:
+        groups.append(('two cards, one host bridge', (0, same[0])))
+    if other:
+        groups.append(('two cards, two host bridges', (0, other[0])))
+    if n > 2:
+        groups.append((f'all {n} cards', tuple(range(n))))
+    return groups
+
+def _row(df, **match):
+    """Index of the first row of df whose columns equal match.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    hit = np.ones(len(df), dtype=bool)
+    for k, v in match.items():
+        hit &= (df[k] == v).to_numpy()
+    return int(np.flatnonzero(hit)[0])
+
+def _spread(df, col, i, default=0.0):
+    """Relative spread between a regeneration's processes of row i's col
+    (default when the processes agreed or there was one).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    s = df.attrs.get('spread', {}).get(col)
+    return s[i] if s else default
+
+def tier_table(log=None):
+    """The memory and storage tiers, one row each: datasheet bandwidth
+    (GB/s), latency (ns), capacity per node (GB), an ordinal cost rank (1 =
+    cheapest per byte), example device, source and date. Given a campaign
+    log, its measured columns are joined and shown too; while the log is
+    pending, one status line.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    tiers = d2l._hw_static('hw-tiers')
+    if isinstance(log, d2l.CampaignPending):
+        print(d2l.hw_status_line(log))
+        return tiers
+    if log is not None:
+        tiers = tiers.join(log['tiers'], on='tier')
+    show_tiers(tiers)
+    return tiers
+
+def parse_nvbandwidth(text):
+    """{test case: matrix of GB/s (rows: sources, columns: targets; NaN
+    where not measured), test case + '_sum': SUM line, test case + '_cv':
+    COEFFICIENT_OF_VARIATION line} from nvbandwidth's output.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    out, lines = {}, text.splitlines()
+    for k, line in enumerate(lines):
+        m = re.match(r'Running (\S+)\.$', line.strip())
+        if m:
+            rows = []
+            for row in lines[k + 3:]:  # after the title and the column row
+                if not row.strip():
+                    break
+                rows.append([float(v) if v != 'N/A' else np.nan
+                             for v in row.split()[1:]])
+            out[m.group(1)] = np.array(rows)
+        m = re.match(r'(SUM|COEFFICIENT_OF_VARIATION) (\S+) (\S+)', line)
+        if m:
+            suffix = '_sum' if m.group(1) == 'SUM' else '_cv'
+            out[m.group(2) + suffix] = float(m.group(3))
+    return out
+
+def parse_fio(json_text):
+    """One fio run (--output-format=json, --group_reporting): read GB/s,
+    IOPS, mean and p99 latency (us), block size, pattern, queue depth,
+    jobs, and drive_bytes, the bytes each physical drive read.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    doc = json.loads(json_text[json_text.index('{'):])
+    job = doc['jobs'][0]
+    opt, r = job['job options'], job['read']
+    to_bytes = {'k': 2**10, 'm': 2**20, 'g': 2**30}
+    bs = opt['bs'].lower()
+    drives = {d['name']: d['read_sectors'] * 512 for d in doc.get(
+        'disk_util', []) if re.fullmatch(r'nvme\d+n\d+|sd[a-z]+', d['name'])}
+    return dict(rw=opt['rw'], bs=int(bs[:-1]) * to_bytes[bs[-1]]
+                if bs[-1] in to_bytes else int(bs),
+                qd=int(opt.get('iodepth', 1)), jobs=int(opt.get('numjobs', 1)),
+                bw_gbs=r['bw_bytes'] / 1e9, iops=r['iops'],
+                lat_mean_us=r['lat_ns']['mean'] / 1e3,
+                lat_p99_us=r['clat_ns']['percentile']['99.000000'] / 1e3,
+                drive_bytes=drives)
+
+def parse_gdsio(text):
+    """The IoType lines of gdsio's output as a table: I/O type, transfer
+    type (GPUD: GPUDirect; CPU_GPU: through a bounce buffer; CPUONLY),
+    threads, I/O size (bytes), GiB/s and mean latency (us).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    pattern = (r'IoType: (\w+) XferType: (\w+) Threads: (\d+) .*?'
+               r'IOSize: (\d+)\(KiB\) Throughput: ([\d.]+) GiB/sec, '
+               r'Avg_Latency: ([\d.]+) usecs')
+    rows = [dict(io=m[0], xfer=m[1], threads=int(m[2]),
+                 io_size=int(m[3]) * 2**10, gib_s=float(m[4]),
+                 lat_us=float(m[5]))
+            for m in re.findall(pattern, text)]
+    return pd.DataFrame(rows)
+
+def _copies_per_timing(nbytes, target_s=5e-3, max_copies=50,
+                       nominal_bps=25e9):
+    """Back-to-back copies per timed round: enough for about target_s at a
+    nominal link rate plus 10 us per copy, at least 1, at most
+    max_copies.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    per_copy = 1e-5 + nbytes / nominal_bps
+    return int(min(max_copies, max(1, math.ceil(target_s / per_copy))))
+
+def _huge_pinned(nbytes):
+    """A pinned uint8 host tensor of nbytes in 2 MiB transparent huge pages
+    (an anonymous mapping, madvise(MADV_HUGEPAGE), first touched, then
+    registered with cudaHostRegister; unregistered when it is freed).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import mmap
+    import weakref
+    huge = 2**21
+    mm = mmap.mmap(-1, nbytes + huge,
+                   flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    mm.madvise(mmap.MADV_HUGEPAGE)
+    whole = torch.frombuffer(mm, dtype=torch.uint8)
+    skip = -whole.data_ptr() % huge  # start on a 2 MiB boundary
+    host = whole[skip:skip + nbytes]
+    host.fill_(1)  # touch every page, so the kernel maps it now
+    cudart = torch.cuda.cudart()
+    err = cudart.cudaHostRegister(host.data_ptr(), nbytes, 0)
+    if int(err) != 0:
+        raise RuntimeError(f'cudaHostRegister failed: {err}')
+    weakref.finalize(host, cudart.cudaHostUnregister, host.data_ptr())
+    return host
+
+def _huge_fraction(t):
+    """Fraction of host tensor t's bytes the kernel maps in huge pages
+    (AnonHugePages of its mapping in /proc/self/smaps).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    ptr = t.data_ptr()
+    with open('/proc/self/smaps') as f:
+        blocks = re.split(r'\n(?=[0-9a-f]+-[0-9a-f]+ )', f.read())
+    for block in blocks:
+        lo, hi = (int(x, 16) for x in block.split()[0].split('-'))
+        if lo <= ptr < hi:
+            m = re.search(r'AnonHugePages:\s+(\d+) kB', block)
+            return min(1.0, int(m.group(1)) * 1024 / t.numel()) if m else 0.0
+    return 0.0
+
+def _allowed_cpus():
+    """The CPUs this process may run on (every CPU where the OS cannot
+    say).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    affinity = getattr(os, 'sched_getaffinity', None)
+    return (sorted(affinity(0)) if affinity
+            else list(range(os.cpu_count() or 1)))
+
+def _llc_bytes():
+    """Total last-level cache of the CPUs this process may use: the highest
+    cache level sysfs lists for them (data or unified), each shared cache
+    counted once; 256 MiB if sysfs does not say.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    units = {'': 1, 'K': 2**10, 'M': 2**20, 'G': 2**30}
+    caches = {}
+    for cpu in _allowed_cpus():
+        base = f'/sys/devices/system/cpu/cpu{cpu}/cache'
+        try:
+            names = [n for n in os.listdir(base) if n.startswith('index')]
+        except OSError:
+            continue
+        for name in names:
+            def read(field):
+                with open(os.path.join(base, name, field)) as f:
+                    return f.read().strip()
+            try:
+                level, kind = int(read('level')), read('type')
+                key = read('shared_cpu_list')
+                m = re.fullmatch(r'(\d+)([KMG]?)', read('size'))
+                size = int(m[1]) * units[m[2]]
+            except (OSError, ValueError, TypeError):
+                continue
+            if kind != 'Instruction':
+                caches[(level, key)] = size
+    if not caches:
+        return 2**28
+    top = max(level for level, _ in caches)
+    return sum(size for (level, _), size in caches.items() if level == top)
+
+def _evict_cpu_caches():
+    """Write a fresh scratch array of twice the last-level cache, one slice
+    per CPU this process may use, each by a thread pinned to its CPU
+    (os.sched_setaffinity acts on the calling thread), so every core
+    complex streams twice its own cache whatever the scheduler would do,
+    and a buffer just filled is (very nearly) out of the CPU caches. The
+    copy engine's reads of lines still dirty in a cache are served via a
+    probe of that cache, slower than from DRAM, and how much of a fresh
+    buffer is cached depends on where the filling threads ran (run 4 of
+    the live-check record). The scratch is freed on return.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import threading
+    cpus = _allowed_cpus()
+    pin = getattr(os, 'sched_setaffinity', None)
+    scratch = torch.empty(2 * _llc_bytes() // 4, dtype=torch.float32)
+
+    def write(cpu, part):
+        if pin:
+            pin(0, {cpu})
+        torch.set_num_threads(1)  # this thread's fill_ runs inline
+        part.fill_(0.5)  # regular stores: zero_() may become a memset whose
+        # non-temporal stores bypass the cache and evict nothing
+    threads = torch.get_num_threads()
+    try:
+        workers = [threading.Thread(target=write, args=(cpu, part))
+                   for cpu, part in zip(cpus, scratch.chunk(len(cpus)))]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+    finally:
+        torch.set_num_threads(threads)
+
+def _h2d_rate(host, gpu, repeats=5):
+    """Pinned h2d GB/s of copies from host to gpu as hw_h2d_bench times
+    them (one warm-up round, median of the rest), on buffers given.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    copies = d2l._copies_per_timing(host.numel())
+    start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    ms = []
+    for _ in range(repeats + 1):
+        start.record()
+        for _ in range(copies):
+            gpu.copy_(host, non_blocking=True)
+        stop.record()
+        stop.synchronize()
+        ms.append(start.elapsed_time(stop) / copies)
+    return host.numel() / float(np.median(ms[1:])) / 1e6
+
+def _evict_check(nbytes=2**28, tol=0.02):
+    """Pinned h2d GB/s of one buffer of nbytes after each of two
+    independent rounds of filling it (dirty in the CPU caches) and
+    _evict_cpu_caches; raises when the two differ by more than tol (an
+    eviction that missed a core complex leaves dirty lines, which copy
+    slower). Returns dict(nbytes, gbs, spread).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    host, gpu = _copy_buffers(nbytes)
+    gbs = []
+    for _ in range(2):
+        host.fill_(1)
+        _evict_cpu_caches()
+        gbs.append(_h2d_rate(host, gpu))
+    spread = max(gbs) / min(gbs) - 1  # d2l binds abs to torch.abs
+    if spread > tol:
+        raise RuntimeError(f'two evictions disagree: {gbs[0]:.2f} vs '
+                           f'{gbs[1]:.2f} GB/s ({spread:.1%} > {tol:.0%})')
+    return dict(nbytes=nbytes, gbs=gbs, spread=spread)
+
+def _copy_buffers(nbytes, pinned=True, numa=None, device=None,
+                  huge_pages=False):
+    """(host, gpu) uint8 buffers of nbytes for hw_h2d_bench: the host one
+    pinned or pageable, allocated and first touched on NUMA node numa if
+    given, in 2 MiB pages if huge_pages (pinned only), and out of the CPU
+    caches (_evict_cpu_caches); the GPU one on device.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    if huge_pages and not pinned:
+        raise ValueError('2 MiB pages are measured pinned')
+    device = torch.device(device or 'cuda')
+    with _numa_bind(numa):
+        host = (_huge_pinned(nbytes) if huge_pages else
+                torch.ones(nbytes, dtype=torch.uint8, pin_memory=pinned))
+    gpu = torch.empty(nbytes, dtype=torch.uint8, device=device)
+    _evict_cpu_caches()
+    return host, gpu
+
+_H2D_MODES = {'pinned': dict(pinned=True),
+              'pinned-2M': dict(pinned=True, huge_pages=True),
+              'pageable': dict(pinned=False)}
+
+_H2D_PLATEAU_FROM = 2**28  # fit_h2d's plateau: the copies of 256 MiB and more
+
+def _h2d_plateau(r, direction, plateau_from=_H2D_PLATEAU_FROM):
+    """(median GB/s, relative noise) of a committed sweep's pinned copies
+    of at least plateau_from bytes in one direction (fit_h2d's beta, the
+    number the page quotes) and the largest _hw_noise of those copies;
+    None when the sweep has no such copy.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    rows = np.flatnonzero((r['mode'] == 'pinned').to_numpy()
+                          & (r.direction == direction).to_numpy()
+                          & (r.bytes >= plateau_from).to_numpy())
+    if not len(rows):
+        return None
+    return (float(np.median(r.gbs.iloc[rows])),
+            max(d2l._hw_noise(r, int(i), 'gbs') for i in rows))
+
+def _h2d_live(r, same):
+    """One standalone pinned copy of 256 MiB per direction. h2d is compared
+    with the committed plateau (the median of the sweep's copies of 256 MiB
+    and more), not with the sweep's own 256 MiB point: a 4 KiB-page pinned
+    buffer's rate depends on its allocation (23 to 26 GB/s at the same
+    size, set by the allocations before it, run 4 of the live-check record),
+    and the plateau pools three of them (author ruling 2026-11-29); with
+    the caches evicted the live 256 MiB copy is expected near the top of
+    the plateau's range. d2h is compared with its 256 MiB point. A
+    committed sweep without attrs['evicted'] timed buffers still in the
+    CPU caches: not comparable.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    if not r.attrs.get('evicted'):
+        return 'not comparable: run predates cache eviction'
+    plateau = _h2d_plateau(r, 'h2d')
+    if plateau is None:
+        return 'not comparable: no pinned h2d copies of 256 MiB or more'
+    i = _row(r, mode='pinned', direction='d2h', bytes=2**28)
+    pts = [('pinned h2d (plateau)', plateau[0],
+            d2l.hw_h2d_bench(2**28, True, 'h2d', repeats=5)['gbs'],
+            plateau[1]),
+           ('pinned d2h 256 MiB', r.gbs.iloc[i],
+            d2l.hw_h2d_bench(2**28, True, 'd2h', repeats=5)['gbs'],
+            d2l._hw_noise(r, i, 'gbs'))]
+    return d2l._hw_agreement(pts, same, 'GB/s')
+
+def hw_h2d_sweep(sizes, modes=('pinned', 'pinned-2M', 'pageable'),
+                 directions=('h2d', 'd2h')):
+    """hw_h2d_bench at every size (bytes) for each mode (pinned in 4 KiB
+    pages, pinned in 2 MiB pages, pageable) and direction, on this
+    process's first GPU; attrs hold the PCIe generation and width at rest
+    (sysfs, before the first copy) and under load (nvidia-smi), the
+    fraction of the 2 MiB-page buffer the kernel mapped in huge pages,
+    evicted=True (host buffers out of the CPU caches before timing) and
+    evict_check (_evict_check, run before the sweep).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    sizes, modes = [int(s) for s in sizes], list(modes)
+    directions = list(directions)
+
+    def compute():
+        idle = _pcie_at_rest()
+        check = _evict_check()
+        rows = [dict(mode=m, direction=d, bytes=s,
+                     **d2l.hw_h2d_bench(s, direction=d, **_H2D_MODES[m]))
+                for m in modes for d in directions for s in sizes]
+        df = d2l._hw_frame(rows)
+        busy = _pcie_under_load()
+        df.attrs.update(pcie_gen_idle=idle[0], pcie_width_idle=idle[1],
+                        pcie_gen=busy[0], pcie_width=busy[1], evicted=True,
+                        evict_check=check)
+        if 'pinned-2M' in modes:
+            probe = _huge_pinned(2**26)
+            df.attrs['huge_fraction'] = _huge_fraction(probe)
+        return df
+    return d2l._hw_result('box-storage', compute,
+                          dict(sizes=sizes, modes=modes,
+                               directions=directions), entry='h2d',
+                          live_check=_h2d_live, live_label='host link')
+
+def fit_h2d(h2d, alpha_below=2**20, plateau_from=_H2D_PLATEAU_FROM):
+    """Per (mode, direction) of a host-link sweep: alpha (s) from
+    fit_alpha_beta on the copies of at most alpha_below bytes, beta
+    (bytes/s) as the median rate of the copies of at least plateau_from
+    bytes with their range (beta_lo, beta_hi), and beta_fit, the slope of
+    one alpha-beta fit over every size (for comparison: these data are not
+    alpha-beta shaped).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    rows = {}
+    for (mode, d), g in h2d.groupby(['mode', 'direction'], sort=False):
+        s, t = g.bytes.to_numpy(float), g.ms.to_numpy() / 1e3
+        small, big = s <= alpha_below, s >= plateau_from
+        alpha, _, _ = d2l.fit_alpha_beta(s[small], t[small])
+        rate = s[big] / t[big]
+        rows[(mode, d)] = dict(alpha=alpha, beta=float(np.median(rate)),
+                               beta_lo=rate.min(), beta_hi=rate.max(),
+                               beta_fit=d2l.fit_alpha_beta(s, t)[1])
+    df = pd.DataFrame.from_dict(rows, orient='index')
+    df.attrs.update(alpha_below=int(alpha_below),
+                    plateau_from=int(plateau_from))
+    return df
+
+def _h2d_label(mode, d):
+    return {'pinned': 'pinned', 'pinned-2M': 'pinned, 2 MiB pages',
+            'pageable': 'pageable'}[mode] + f' {d}'
+
+def plot_h2d(h2d, links, pcie_gen=4, lanes=16):
+    """GB/s against bytes per copy for each mode and direction, with the
+    PCIe per-direction ceiling dashed; prints alpha and the plateau beta of
+    pinned h2d and d2h (the median, and the range over the plateau's
+    copies: not an interval), the 2 MiB-page plateaus, pageable h2d and the
+    link state at rest and during the sweep.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    ceiling = pcie_ceiling(pcie_gen, lanes) / 1e9
+    colors = {'pinned': 'C0', 'pinned-2M': 'C2', 'pageable': 'C1'}
+    X, Y, legend, fmts = [], [], [], []
+    for (mode, d), g in h2d.groupby(['mode', 'direction'], sort=False):
+        X.append(g.bytes.to_numpy())
+        Y.append(g.gbs.to_numpy())
+        legend.append(_h2d_label(mode, d))
+        fmts.append(colors.get(mode, 'C3') + ('-' if d == 'h2d' else ':'))
+    x = np.sort(h2d.bytes.unique())
+    X.append(x)
+    Y.append(np.full(len(x), ceiling))
+    legend.append(f'PCIe {pcie_gen}.0 x{lanes}, one direction')
+    d2l.plot(X, Y, 'bytes per copy', 'bandwidth (GB/s)', xscale='log',
+             fmts=fmts + ['k--'], figsize=(4.5, 3))
+    ax = d2l.plt.gca()
+    ax.set_xscale('log', base=2)
+    ax.legend(legend, fontsize=7, loc='upper left', bbox_to_anchor=(1, 1))
+    big = d2l._hw_bytes(links.attrs.get('plateau_from', int(x[-1])))
+
+    def line(mode, d):
+        r = links.loc[(mode, d)]
+        lo, hi = r.beta_lo / 1e9, r.beta_hi / 1e9
+        k = 1 if round(lo) == round(hi) else 0  # never 'range 15-15'
+        print(f'{mode} {d}: alpha {r.alpha * 1e6:.0f} us, beta '
+              f'{r.beta / 1e9:.0f} GB/s (range {lo:.{k}f}-{hi:.{k}f}), '
+              f'{r.beta / 1e9 / ceiling:.0%} of {ceiling:.1f}')
+    print(f'plateau beta: the median of the copies of {big} and more, and '
+          'their range')
+    line('pinned', 'h2d')
+    line('pinned', 'd2h')
+    if ('pinned-2M', 'h2d') in links.index:
+        h, b = (links.loc[('pinned-2M', d)].beta / 1e9
+                for d in ('h2d', 'd2h'))
+        print(f'pinned, 2 MiB pages: h2d {h:.0f} GB/s ({h / ceiling:.0%}), '
+              f'd2h {b:.0f} GB/s ({b / ceiling:.0%})')
+    line('pageable', 'h2d')
+    a = h2d.attrs
+    print(f"link: Gen {a.get('pcie_gen')} x{a.get('pcie_width')} during the "
+          f"sweep, Gen {a.get('pcie_gen_idle')} x{a.get('pcie_width_idle')} "
+          f"at rest")
+
+def _concurrent_once(bufs, devices, direction, copies):
+    """Aggregate GB/s of `copies` copies per device, all devices at once.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import threading
+    barrier, spans = threading.Barrier(len(devices)), {}
+
+    def work(i):
+        host, gpu = bufs[i]
+        src, dst = (host, gpu) if direction == 'h2d' else (gpu, host)
+        with torch.cuda.device(i), torch.cuda.stream(torch.cuda.Stream()):
+            dst.copy_(src, non_blocking=True)  # warm
+            torch.cuda.current_stream().synchronize()
+            barrier.wait()
+            t = time.perf_counter()
+            for _ in range(copies):
+                dst.copy_(src, non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+            spans[i] = (t, time.perf_counter())
+    threads = [threading.Thread(target=work, args=(i,)) for i in devices]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    wall = (max(b for _, b in spans.values())
+            - min(a for a, _ in spans.values()))
+    return len(devices) * copies * bufs[devices[0]][0].numel() / wall / 1e9
+
+def _nvbandwidth_cards():
+    """Per-card GB/s of nvbandwidth's copy-engine h2d and d2h tests (each
+    card alone), or None without the tool.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    exe = d2l.hw_bin('nvbandwidth')
+    if exe is None:
+        return None
+    run = d2l.hw_run([exe, '-b', '512', '-i', '5', '-t',
+                      'host_to_device_memcpy_ce', 'device_to_host_memcpy_ce'],
+                     timeout_s=600)
+    parsed = d2l.parse_nvbandwidth(run.stdout)
+    return {d: [float(x) for x in np.ravel(parsed[f'{d}_memcpy_ce'])]
+            for d in ('host_to_device', 'device_to_host')
+            if f'{d}_memcpy_ce' in parsed}
+
+def _concurrent_compute(nbytes=2**28, copies=8, repeats=5):
+    n = torch.cuda.device_count()
+    if n < 2:
+        raise RuntimeError('the four-card measurement needs every card')
+    topo = d2l.hw_run(['nvidia-smi', 'topo', '-m'], timeout_s=60).stdout
+    relations = _topo_relations(topo)
+    groups = _bridge_groups(n, relations)
+    bufs = {i: (torch.ones(nbytes, dtype=torch.uint8, pin_memory=True),
+                torch.empty(nbytes, dtype=torch.uint8, device=i))
+            for i in range(n)}
+    _evict_cpu_caches()
+    rows = []
+    for label, devices in groups:
+        for d in ('h2d', 'd2h'):
+            gbs = [_concurrent_once(bufs, devices, d, copies)
+                   for _ in range(repeats)]
+            med, mad = d2l._hw_stats(gbs)
+            rows.append(dict(group=label, n_cards=len(devices), direction=d,
+                             gbs=med, mad_gbs=mad))
+    df = d2l._hw_frame(rows)
+    df.attrs.update(nbytes=nbytes, evicted=True,
+                    nvbandwidth=_nvbandwidth_cards(),
+                    bridge_cards=_bridge_cards(n, relations))
+    return df
+
+def _bridge_cards(n, relations):
+    """Cards behind each host bridge, largest first: GPUs i and j share
+    one when `nvidia-smi topo -m` relates them by PHB, PIX or PXB.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    root = list(range(n))
+
+    def find(i):
+        while root[i] != i:
+            i = root[i]
+        return i
+    for (i, j), rel in relations.items():
+        if i < n and j < n and rel in ('PHB', 'PIX', 'PXB'):
+            root[find(i)] = find(j)
+    roots = [find(i) for i in range(n)]
+    return sorted((roots.count(r) for r in set(roots)), reverse=True)
+
+def _show_concurrent(agg):
+    one = {d: agg.gbs[(agg.n_cards == 1) & (agg.direction == d)].iloc[0]
+           for d in ('h2d', 'd2h')}
+    for label, g in agg.groupby('group', sort=False):
+        h, b = (g[g.direction == d].iloc[0] for d in ('h2d', 'd2h'))
+        k = int(h.n_cards)
+        ratio = '' if k == 1 else (f' ({h.gbs / (k * one["h2d"]):.0%} of '
+                                   f'{k} x one card)')
+        print(f'{label}: h2d {h.gbs:.0f}, d2h {b.gbs:.0f} GB/s{ratio}')
+    bridge = _per_bridge(agg)
+    if bridge:
+        print(bridge)
+    nvb = agg.attrs.get('nvbandwidth') or {}
+    rates = [f'{d} {np.median(nvb[k]):.0f}' for d, k in (
+        ('h2d', 'host_to_device'), ('d2h', 'device_to_host')) if nvb.get(k)]
+    if rates:
+        print(f"nvbandwidth, each card alone (copy engines, 512 MiB): "
+              f"{', '.join(rates)} GB/s")
+
+def _per_bridge(agg):
+    """One line: the h2d rate of the pair behind one host bridge as the
+    bridge's rate, and every card at once against the bridges times that
+    rate; None without both groups or unless every bridge holds two cards
+    (only then is the pair the whole bridge).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    h2d = agg[agg.direction == 'h2d'].set_index('group').gbs
+    all_n = agg[(agg.direction == 'h2d') & (agg.n_cards > 2)]
+    if 'two cards, one host bridge' not in h2d.index or all_n.empty:
+        return None
+    x, n = h2d['two cards, one host bridge'], int(all_n.n_cards.iloc[0])
+    # box-storage v1 predates the field; the box has two cards behind each
+    # of its two bridges (`nvidia-smi topo -m`, box-p2p's relation matrix)
+    cards = agg.attrs.get('bridge_cards') or [2] * (n // 2) + [1] * (n % 2)
+    if sum(cards) != n or set(cards) != {2}:
+        return None
+    total, bridges = float(all_n.gbs.iloc[0]), len(cards)
+    return (f'per host bridge: about {x:.0f} GB/s h2d (two cards behind it); '
+            f'all {n}: {total / (bridges * x):.0%} of {bridges} x {x:.0f}')
+
+def _concurrent_live(r, same):
+    """One card again, measured as the committed run measured it (eight
+    back-to-back copies of the same size, wall clock, median of five, host
+    buffer out of the CPU caches); not comparable with a committed run
+    that predates the eviction (no attrs['evicted']).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    if not r.attrs.get('evicted'):
+        return 'not comparable: run predates cache eviction'
+    i = _row(r, n_cards=1, direction='h2d')
+    nbytes = int(r.attrs.get('nbytes', 2**28))
+    bufs = {0: (torch.ones(nbytes, dtype=torch.uint8, pin_memory=True),
+                torch.empty(nbytes, dtype=torch.uint8, device=0))}
+    _evict_cpu_caches()
+    live, _ = d2l._hw_stats([_concurrent_once(bufs, (0,), 'h2d', 8)
+                             for _ in range(5)])
+    return d2l._hw_agreement([('one card h2d', r.gbs.iloc[i], live,
+                               r.mad_gbs.iloc[i] / r.gbs.iloc[i])], same,
+                             'GB/s')
+
+def hw_h2d_concurrent(config='box'):
+    """Pinned host-to-device and device-to-host copies on one card, on two
+    cards behind one host bridge and behind two, and on every card at
+    once: aggregate GB/s (it needs every card of the host; a normal run
+    shows the committed result and re-measures one card).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    return d2l._hw_result('box-storage', _concurrent_compute,
+                          dict(config=config), entry='concurrent',
+                          live_check=_concurrent_live,
+                          show=_show_concurrent, live_label='one card')
+
+@contextlib.contextmanager
+def _cpu_threads(n):
+    """Run the block with n intra-op CPU threads.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    old = torch.get_num_threads()
+    torch.set_num_threads(n)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(old)
+
+_HW_BIND = dict(OMP_PROC_BIND='spread', OMP_PLACES='cores')
+
+def _bound_call(fn, *args, threads=8, gpu=False):
+    """d2l.<fn>(*args) (JSON-able arguments and result) in a fresh Python
+    process with its OpenMP threads bound one per core (_HW_BIND; threads:
+    the team size it starts with), which sees this process's GPUs only if
+    gpu (pinned host buffers need the driver). The environment of OpenMP
+    is read once, when a process starts, so binding needs a new process.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    env = dict(os.environ, OMP_NUM_THREADS=str(int(threads)), **_HW_BIND)
+    if not gpu:
+        env['CUDA_VISIBLE_DEVICES'] = ''
+    root = os.path.dirname(os.path.dirname(os.path.abspath(d2l.__file__)))
+    env['PYTHONPATH'] = os.pathsep.join(
+        [root] + [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p])
+    code = ('import json, os, sys\n'  # the mask before libgomp pins this
+            'os.environ["D2L_BOUND_MASK"] = ",".join(map(str, sorted('
+            'os.sched_getaffinity(0))))\nfrom d2l import torch as d2l\n'
+            f'r = d2l.{fn}(*json.loads(sys.argv[1]))\n'
+            'print("\\n" + json.dumps(r))')
+    out = subprocess.run([sys.executable, '-c', code, json.dumps(args)],
+                         env=env, capture_output=True, text=True,
+                         timeout=3600)
+    if out.returncode != 0:
+        tail = out.stderr.strip().splitlines()[-1:] or ['no message']
+        raise RuntimeError(f'bound {fn} failed: {tail[0]}')
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+def _mask_cores(cpus):
+    """The CPUs of `cpus` grouped by physical core (SMT siblings
+    together), in order of their first CPU: OpenMP's places for
+    OMP_PLACES=cores under that mask.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    cpus, cores = set(cpus), []
+    for c in sorted(cpus):
+        try:
+            with open(f'/sys/devices/system/cpu/cpu{c}/topology/'
+                      'thread_siblings_list') as f:
+                text = f.read().strip()
+        except OSError:
+            text = str(c)
+        sib = set()
+        for part in text.split(','):
+            lo, _, hi = part.partition('-')
+            sib.update(range(int(lo), int(hi or lo) + 1))
+        core = sorted(sib & cpus) or [c]
+        if core not in cores:
+            cores.append(core)
+    return cores
+
+def _too_few_cpus(k):
+    """None if this process may run k threads one per core, else the
+    live line saying why not (a notebook kernel the scheduler pinned to
+    fewer cores cannot repeat a committed run of k bound threads).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    n = len(_mask_cores(os.sched_getaffinity(0)))
+    if n >= k:
+        return None
+    return (f'not comparable: {n} cores visible here, the committed run '
+            f'bound {k} threads one per core')
+
+def _storage_spread():
+    """box-storage's between-process spreads of its dict and scalar
+    results (entry 'spread', from v2 on), or {} for a result without it.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    path = d2l._hw_box_file('box-storage', d2l._hw_entry_file('spread'))
+    if path is None or not os.path.exists(path):
+        return {}
+    return d2l._hw_read(path)[0]
+
+def _stream_kernels(threads, nbytes, repeats=5):
+    """GB/s of the torch bench's kernels on host memory with `threads`
+    intra-op threads, three fp32 arrays a, b, c of nbytes each, bytes
+    counted as STREAM counts them (read plus written, no write-allocate
+    traffic): a summing read of b, the copy a = b and the triad
+    a = b + 3 c; with the relative MAD of each.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    n = nbytes // 4
+    a, b, c = (torch.ones(n) for _ in range(3))  # written: every page mapped
+    kernels = {'read': (lambda: b.sum(), 4 * n),
+               'copy': (lambda: a.copy_(b), 8 * n),
+               'triad': (lambda: torch.add(b, c, alpha=3.0, out=a), 12 * n)}
+    out = dict(threads=threads, nbytes=nbytes)
+    with _cpu_threads(threads):
+        for name, (fn, moved) in kernels.items():
+            fn()
+            t = []
+            for _ in range(repeats):
+                start = time.perf_counter()
+                fn()
+                t.append(time.perf_counter() - start)
+            med, mad = d2l._hw_stats(t)
+            out[name], out[name + '_mad'] = moved / med / 1e9, mad / med
+    return out
+
+def _stream_best(thread_counts, nbytes):
+    """Each torch-bench kernel's best rate over the thread counts (the
+    achievable rate: memory-bound kernels peak below all cores), with the
+    thread count that reached it.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    runs = [_stream_kernels(k, nbytes) for k in thread_counts]
+    out = dict(nbytes=nbytes, by_threads={str(r['threads']): {
+        k: r[k] for k in ('read', 'copy', 'triad')} for r in runs})
+    for k in ('read', 'copy', 'triad'):
+        best = max(runs, key=lambda r: r[k])
+        out[k], out[k + '_mad'] = best[k], best[k + '_mad']
+        out[k + '_threads'] = best['threads']
+    return out
+
+def _tier_spec(tier, column='bw_gbs'):
+    """A column of the tier table's row (the registered table).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    t = d2l._hw_static('hw-tiers').set_index('tier')
+    return float(t.loc[tier, column])
+
+def _dram_sheet(machine='box'):
+    """Host DRAM's datasheet bandwidth (GB/s: channels x MT/s x 8 bytes),
+    the channel count and the DIMM speed with how it is known, as the
+    table prints it ('DDR4-3200, read' once the configured speed has been
+    read, 'DDR4-3200, assumed' before). An assumed speed must give the tier
+    table's figure.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    d = _HW_DIMMS[machine]
+    gbs = d['channels'] * d['mt_s'] * 8 / 1e3
+    if not d['read'] and not math.isclose(gbs, _tier_spec('host_dram'),
+                                          rel_tol=1e-3):
+        raise ValueError(f"{gbs} GB/s is not the tier table's host DRAM")
+    how = 'read' if d['read'] else 'assumed'
+    return gbs, d['channels'], f"{d['kind']}-{d['mt_s']}, {how}"
+
+def _show_dram(r):
+    # The box's bench: hw_host_mem_bench reads box-storage only.
+    spec, channels, speed = _dram_sheet('box')
+    moved = r['triad'] * 4 / 3  # with the read that allocates a's line
+    print(f"host DRAM, torch bench: read {r['read']:.0f}, copy "
+          f"{r['copy']:.0f}, triad {r['triad']:.0f} GB/s "
+          f"(triad at {int(r['triad_threads'])} threads)")
+    print(f"{channels} x {speed}: {spec:.1f} GB/s; triad "
+          f"{r['triad'] / spec:.0%}, with write-allocate {moved:.0f} "
+          f"({moved / spec:.0%})")
+
+def parse_stream(text):
+    """The kernel table of a STREAM run (stream.c 5.10): each kernel's best
+    rate (copy, scale, add, triad; GB/s, bytes counted as STREAM counts
+    them), the array size (elements), the thread count and whether the
+    run validated.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    rates = {m[0].lower(): float(m[1]) / 1e3 for m in re.findall(
+        r'^(Copy|Scale|Add|Triad):\s+([\d.]+)', text, re.M)}
+    if len(rates) != 4:
+        raise ValueError('not a STREAM kernel table')
+    size = re.search(r'Array size = (\d+)', text)
+    threads = re.search(r'Number of Threads counted = (\d+)', text)
+    return dict(rates, elements=int(size[1]) if size else None,
+                threads=int(threads[1]) if threads else 1,
+                validates='Solution Validates' in text)
+
+def _dram_live_config(r):
+    """(threads, nbytes) the host DRAM live check measures: a configuration
+    of the committed bench r, its best triad thread count (one of the
+    counts it ran) on its array size.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    by = r['by_threads']
+    threads = max(by, key=lambda k: by[k]['triad'])
+    return int(threads), int(r['nbytes'])
+
+def hw_host_mem_bench(threads=(8, 16, 32), nbytes=2**31):
+    """The torch bench on host memory: read, copy and triad (GB/s, bytes
+    counted as STREAM counts them), arrays of nbytes (2 GiB, 16 times the
+    L3 cache), the best of the thread counts for each kernel, measured in
+    a process of its own with bound threads (_bound_call); the live check
+    repeats the bench, bound, at the committed triad's thread count on the
+    committed array size (_dram_live_config) and compares the triad, its
+    noise the larger of the MAD and the spread between processes.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    threads = [int(k) for k in threads]
+
+    def live(r, same):
+        k, n = _dram_live_config(r)
+        if _too_few_cpus(k):
+            return _too_few_cpus(k)
+        x = _bound_call('_stream_kernels', k, n, threads=k)
+        spread = _storage_spread().get('dram_by_threads', {}).get(str(k), 0)
+        return d2l._hw_agreement([('triad', r['by_threads'][str(k)]['triad'],
+                                   x['triad'], max(r['triad_mad'], spread))],
+                                 same, 'GB/s')
+    return d2l._hw_result('box-storage',
+                          lambda: _bound_call('_stream_best', threads, nbytes,
+                                              threads=max(threads)),
+                          dict(threads=threads, nbytes=nbytes,
+                               bind=_HW_BIND), entry='dram',
+                          live_check=live, show=_show_dram,
+                          live_label='host DRAM')
+
+def _scratch(nbytes, free_gb):
+    """A path in the scratch folder for a file of nbytes, or None when the
+    disk has less than free_gb GB free.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    os.makedirs(_HW_SCRATCH, exist_ok=True)
+    if shutil.disk_usage(_HW_SCRATCH).free < free_gb * 1e9:
+        return None
+    return os.path.join(_HW_SCRATCH,
+                        f'fio-{nbytes >> 20}m-{os.getpid()}.dat')
+
+def _fio_cmd(path, size, rw, bs, qd=1, jobs=1, runtime=10, ramp=2):
+    """fio's command for one run on a file of size bytes: each job its own
+    slice of the file, O_DIRECT through io_uring, JSON out (runtime None:
+    one pass over the slices).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    part = size // jobs
+    cmd = [d2l.hw_bin('fio'), '--name=bench', f'--filename={path}',
+           f'--size={part}', f'--offset_increment={part}', f'--rw={rw}',
+           f'--bs={bs}', f'--iodepth={qd}', f'--numjobs={jobs}',
+           '--ioengine=io_uring', '--direct=1', '--group_reporting',
+           '--output-format=json']
+    if runtime:
+        cmd += ['--time_based', f'--runtime={runtime}', f'--ramp_time={ramp}']
+    return cmd
+
+def _fio_runs(path, size, points, runtime, ramp):
+    """Write the file once, then one fio run per (rw, bs, qd, jobs) point:
+    rows of parse_fio plus the number of drives that served the reads and
+    the share of the bytes the less busy one read (0.5 when RAID 1 splits
+    reads evenly).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    run = d2l.hw_run(_fio_cmd(path, size, 'write', 2**20, 32, 1, None, None),
+                     timeout_s=900)
+    if run.refused:
+        raise RuntimeError(f'fio write: {run.refused}: {run.stderr[-500:]}')
+    rows = []
+    for rw, bs, qd, jobs in points:
+        run = d2l.hw_run(_fio_cmd(path, size, rw, bs, qd, jobs, runtime,
+                                  ramp), timeout_s=runtime + ramp + 120)
+        if run.refused:
+            raise RuntimeError(f'fio: {run.refused}: {run.stderr[-500:]}')
+        r = d2l.parse_fio(run.stdout)
+        drives = r.pop('drive_bytes')
+        total = sum(drives.values())
+        r['mirror_share'] = (min(drives.values()) / total
+                             if len(drives) > 1 and total else math.nan)
+        r['n_drives'] = len(drives)
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+def _fio_compute(spec):
+    size = spec['file_gib'] * 2**30
+    if d2l.hw_bin('fio') is None:
+        raise RuntimeError('fio is not built: run tools/build_hw_tools.sh')
+    path = _scratch(size, free_gb=40)
+    if path is None:
+        raise RuntimeError('less than 40 GB free for the 16 GiB fio file')
+    points = [(rw, bs, qd, jobs) for rw in spec['rw']
+              for qd, jobs in spec['qd'] for bs in spec['bs']]
+    try:
+        return _fio_runs(path, size, points, spec['runtime'], spec['ramp'])
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+def _fio_best(fio):
+    """The drives' bandwidth row: the sequential read at depth with the
+    highest rate (every display and tiers.json use this one).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    deep = fio[(fio.rw == 'read') & (fio.qd > 1)]
+    return deep.loc[deep.bw_gbs.idxmax()]
+
+def _fio_latency(fio):
+    """The drives' latency row: one 4 KiB random read at a time (QD 1, one
+    job), the time one request takes, not queueing.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    one = fio[(fio.rw == 'randread') & (fio.qd == 1) & (fio.jobs == 1)]
+    return one.loc[one.bs.idxmin()]
+
+def _fio_knee(fio):
+    """(beta in bytes/s, IOPS, knee block size beta / IOPS): the best
+    sequential read at depth, random reads of the smallest block at
+    depth.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    beta = _fio_best(fio).bw_gbs * 1e9
+    deep = fio[(fio.rw == 'randread') & (fio.qd > 1)]
+    iops = deep[deep.bs == deep.bs.min()].iops.max()
+    return beta, iops, beta / iops
+
+def _show_fio(fio):
+    sheet = _tier_spec('nvme')
+    beta, iops, knee = _fio_knee(fio)
+    _, axes = d2l.plt.subplots(1, 2, figsize=(7, 2.8))
+    d2l.plt.subplots_adjust(wspace=0.4)
+    for ax, col, label in ((axes[0], 'bw_gbs', 'bandwidth (GB/s)'),
+                           (axes[1], 'iops', 'reads per second')):
+        X, Y, legend, fmts = [], [], [], []
+        for (rw, qd, jobs), g in fio.groupby(['rw', 'qd', 'jobs'],
+                                             sort=False):
+            X.append(g.bs.to_numpy())
+            Y.append(g[col].to_numpy())
+            legend.append(f'{rw}, QD {qd}' + (f' x {jobs} jobs' if jobs > 1
+                                              else ''))
+            fmts.append(('C0' if rw == 'read' else 'C1')
+                        + ('-' if qd > 1 else '--'))
+        d2l.plot(X, Y, 'block size (bytes)', label, xscale='log',
+                 yscale='log', fmts=fmts, axes=ax)
+        ax.set_xscale('log', base=2)
+        ax.axvline(knee, color='k', ls=':', lw=1)
+    best = _fio_best(fio)
+    n = int(best['n_drives']) if best.get('n_drives', 0) > 0 else 1
+    axes[0].axhline(n * sheet, color='k', ls='--', lw=1)
+    axes[1].legend(axes[0].get_lines(), legend + [
+        'knee beta / IOPS', f'datasheet, {n} drive' + ('s' if n > 1 else '')],
+        fontsize=7, loc='upper left', bbox_to_anchor=(1.02, 1))
+    share = best.bw_gbs / (n * sheet)
+    print(f'sequential read, {d2l._hw_bytes(int(best.bs))} at QD {best.qd} '
+          f'x {best.jobs}: {best.bw_gbs:.1f} GB/s, {share:.0%} of {n} x '
+          f'{sheet:.2f} (RAID 1)')
+    print(f'RAID 1: the less busy drive read {best.mirror_share:.0%} of the '
+          f'bytes')
+    print(f'knee: beta / IOPS = {beta / 1e9:.1f} GB/s / {iops / 1e3:.0f}K '
+          f'reads/s = {_size(knee)}')
+
+def _fio_live(r, same):
+    if d2l.hw_bin('fio') is None:
+        return 'skipped: fio is not built (tools/build_hw_tools.sh)'
+    size = 2**31
+    path = _scratch(size, free_gb=10)
+    if path is None:
+        return 'skipped: less than 10 GB of disk free'
+    picks = [('read', 2**20, 64, 4), ('randread', 2**12, 64, 4)]
+    try:
+        live = _fio_runs(path, size, picks, runtime=10, ramp=2)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+    pts = []
+    for (rw, bs, qd, jobs), x in zip(picks, live.bw_gbs):
+        i = _row(r, rw=rw, bs=bs, qd=qd, jobs=jobs)
+        pts.append((f'{rw} {d2l._hw_bytes(bs)}', r.bw_gbs.iloc[i], x,
+                    _spread(r, 'bw_gbs', i)))
+    return d2l._hw_agreement(pts, same, 'GB/s')
+
+def hw_fio_sweep(config='box'):
+    """fio on a 16 GiB file of this machine's drives (O_DIRECT, io_uring):
+    sequential and random reads at block sizes 4 KiB to 4 MiB and queue
+    depths 1 and 64 x 4 jobs, with each drive's share of the bytes; the
+    live check reads a 2 GiB file at two points (skipped without fio or
+    with less than 10 GB free).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    spec = _HW_FIO[config]
+    return d2l._hw_result('box-storage', lambda: _fio_compute(spec),
+                          dict(config=config, **spec), entry='fio',
+                          live_check=_fio_live, show=_show_fio,
+                          live_label='fio')
+
+def _range_get(url, offset, nbytes, timeout=120):
+    """(seconds to the first byte, seconds to the last) of one range GET.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import urllib.request
+    req = urllib.request.Request(url, headers={
+        'Range': f'bytes={offset}-{offset + nbytes - 1}',
+        'User-Agent': 'd2l-bench'})
+    t = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        r.read(1)
+        first = time.perf_counter() - t
+        n = 1 + len(r.read())
+    if n != nbytes:
+        raise IOError(f'range GET returned {n} bytes, not {nbytes}')
+    return first, time.perf_counter() - t
+
+def _parallel_gets(url, streams, nbytes, offset=0):
+    """Aggregate bytes/s of `streams` concurrent range GETs of nbytes.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(streams) as ex:
+        t = time.perf_counter()
+        list(ex.map(lambda i: _range_get(url, offset + i * nbytes, nbytes),
+                    range(streams)))
+        return streams * nbytes / (time.perf_counter() - t)
+
+def _object_size(url):
+    """Bytes of the object at url (a HEAD request).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import urllib.request
+    req = urllib.request.Request(url, method='HEAD',
+                                 headers={'User-Agent': 'd2l-bench'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return int(r.headers['Content-Length'])
+
+def _object_compute(spec):
+    url = d2l.DATA_HUB[_HW_PROBE_KEY][0]
+    size, reps = _object_size(url), spec['repeats']
+    _range_get(url, 0, 2**16)  # warm the resolver and the CDN
+    rows = []
+    for rep in range(reps):  # each repeat reads elsewhere in the object
+        for s in spec['sizes']:
+            first, total = _range_get(url, rep * (size - s) // reps, s)
+            rows.append(dict(stream='single', bytes=s, rep=rep,
+                             first_s=first, seconds=total))
+        n, b = spec['streams'], spec['stream_bytes']
+        bps = _parallel_gets(url, n, b,
+                             offset=rep * (size - n * b) // reps)
+        rows.append(dict(stream=f'{n} streams', bytes=n * b, rep=rep,
+                         first_s=math.nan, seconds=n * b / bps))
+    df = pd.DataFrame(rows)
+    df.attrs['streams'] = spec['streams']
+    return df
+
+def object_fit(obj):
+    """From an object-store table: alpha (s) and beta (bytes/s) fitted to
+    the single stream, its median time to the first byte (s) and the
+    aggregate bytes/s of the concurrent streams.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    one, many = obj[obj.stream == 'single'], obj[obj.stream != 'single']
+    alpha, beta, _ = d2l.fit_alpha_beta(one.bytes, one.seconds)
+    return dict(alpha=alpha, beta=beta, first_s=float(one.first_s.median()),
+                beta_streams=float(np.median(many.bytes / many.seconds)),
+                streams=obj.attrs['streams'])
+
+def _show_object(obj):
+    a = object_fit(obj)
+    print(f"first byte: {a['first_s'] * 1e3:.0f} ms measured, alpha "
+          f"{a['alpha'] * 1e3:.0f} ms fitted")
+    print(f"bandwidth: {a['beta'] / 1e6:.0f} MB/s one stream, "
+          f"{a['beta_streams'] / 1e6:.0f} MB/s over {a['streams']} streams")
+
+def _object_live(r, same):
+    url = d2l.DATA_HUB[_HW_PROBE_KEY][0]
+    _range_get(url, 0, 2**16)
+    pts = []
+    for s in (2**16, 2**24):
+        t = r[(r.stream == 'single') & (r.bytes == s)].seconds.median()
+        live = _range_get(url, 0, s)[1]
+        pts.append((d2l._hw_bytes(s), s / t / 1e6, s / live / 1e6, 0.2))
+    return d2l._hw_agreement(pts, same, 'MB/s', floor=0.5)
+
+def hw_object_store(config='box'):
+    """Range GETs of 64 KiB to 64 MiB from the book's object store, one
+    stream (three repeats), and eight concurrent 16 MiB streams: the time
+    to the first byte of each (object_fit fits alpha and beta).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    spec = _HW_OBJECT[config]
+    return d2l._hw_result('box-storage', lambda: _object_compute(spec),
+                          dict(config=config, **spec), entry='object',
+                          live_check=_object_live, show=_show_object,
+                          live_label='object store')
+
+def _gpu_tiers(micro):
+    """This box's GPU tiers from sec_lm_accelerator_design's committed
+    box-microbench result (a dict of its entries): rows (tier, GB/s, ns)
+    for shared memory (the L1 read kernel; the latency of a working set
+    that fits L1), L2 (the best read that fits it) and GDDR (the median
+    read of at least eight times L2).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    ladder, lat, smem = micro['ladder'], micro['latency'], micro['smem']
+    l2 = ladder.attrs['l2_bytes']
+    read = ladder[ladder.kind == 'read']
+    l1 = lat.attrs.get('l1_bytes') or 2**17
+    return [('smem', smem['tbs'] * 1e3,
+             lat[lat.bytes <= l1 // 2].ns_per_load.median()),
+            ('l2', read[read.bytes <= l2].gbs.max(),
+             lat[(lat.bytes > l1) & (lat.bytes <= l2 // 2)]
+             .ns_per_load.median()),
+            ('gddr', read[read.bytes >= 8 * l2].gbs.median(),
+             lat[lat.bytes >= 2 * l2].ns_per_load.median())]
+
+def tier_measurements(links, agg, dram, fio, obj, gpu_tiers=True):
+    """The measured bandwidth (GB/s) and latency (ns) of each tier of the
+    tier table this machine has: the GPU's shared memory, L2 and GDDR
+    (sec_lm_accelerator_design's committed result, when it exists), the
+    pinned host link (plateau beta and fitted alpha; all cards at once as
+    pcie_host_all), host DRAM (the torch bench's read), the drives (best
+    sequential read at depth; one 4 KiB random read at a time) and the
+    object store (one stream; time to the first byte). attrs: the number
+    of cards and of drives. gpu_tiers=False leaves out the GPU rows (the
+    regeneration stores this machine's storage measurements only).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    rows = []
+    if gpu_tiers:
+        try:
+            with d2l._quiet():
+                rows = _gpu_tiers(d2l.hw_box_log('box-microbench'))
+        except (KeyError, TypeError):  # not committed (or pending) yet
+            rows = []
+    pin = links.loc[('pinned', 'h2d')]
+    every = agg[agg.direction == 'h2d'].sort_values('n_cards').iloc[-1]
+    best, one, o = _fio_best(fio), _fio_latency(fio), object_fit(obj)
+    rows += [('pcie_host', pin.beta / 1e9, pin.alpha * 1e9),
+             ('pcie_host_all', every.gbs, math.nan),
+             ('host_dram', dram['read'], math.nan),
+             ('nvme', best.bw_gbs, one.lat_mean_us * 1e3),
+             ('object_store', o['beta'] / 1e9, o['first_s'] * 1e9)]
+    df = pd.DataFrame(rows, columns=['tier', 'measured_bw_gbs',
+                                     'measured_latency_ns']).set_index('tier')
+    df.attrs.update(n_cards=int(every.n_cards),
+                    n_drives=int(best.get('n_drives', 1) or 1))
+    return df
+
+def plot_tiers(tiers, measured, machine='box'):
+    """Datasheet bandwidth and latency of each tier (bars on log axes, as
+    in fig_bandwidth_ladder and fig_latency_ladder) with this machine's
+    measurements (dots); returns the rows where a datasheet figure states
+    what was measured: datasheet, measured, their ratio and a note (the
+    host links of all cards are drawn against n x the ceiling, not
+    compared; RAID 1's pair against n x one drive; host DRAM's read
+    against the channels' peak of `machine`, whose DIMM speed the note
+    says is assumed or configured).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    t = tiers.set_index('tier')
+    k, n = measured.attrs.get('n_cards', 1), measured.attrs.get('n_drives', 1)
+    dram, _, dram_note = _dram_sheet(machine)
+    spec = dict(t.bw_gbs, pcie_host_all=k * t.bw_gbs['pcie_host'],
+                nvme=n * t.bw_gbs['nvme'],  # the drives this machine reads
+                host_dram=dram)
+    names = dict(t.name, pcie_host_all=f'host links, {k} cards')
+    if n > 1:
+        names['nvme'] = f"{t.name['nvme']}, {n} in RAID 1"
+    rows = dict(names, host_dram=f"{names['host_dram']}, read (torch bench)")
+    lat = dict(t.latency_ns, pcie_host_all=math.nan)
+    at = list(t.index).index('pcie_host') + 1
+    order = list(t.index[:at]) + ['pcie_host_all'] + list(t.index[at:])
+    y = np.arange(len(order))[::-1]
+    _, axes = d2l.plt.subplots(1, 2, figsize=(7, 3.6), sharey=True)
+    for ax, sheet, col, label in (
+            (axes[0], spec, 'measured_bw_gbs', 'bandwidth (GB/s)'),
+            (axes[1], lat, 'measured_latency_ns', 'latency (ns)')):
+        ax.barh(y, [sheet[r] for r in order], color='C0', alpha=0.5,
+                label='datasheet or ladder')
+        ax.plot([measured[col].get(r, math.nan) for r in order], y, 'o',
+                color='C1', label='measured here')
+        ax.set_xscale('log')
+        ax.set_xlabel(label)
+    axes[0].set_yticks(y, [names[r] for r in order], fontsize=8)
+    axes[1].legend(fontsize=8, loc='upper left', bbox_to_anchor=(1.02, 1))
+    df = pd.DataFrame([(rows[r], spec[r], measured.measured_bw_gbs[r],
+                        dram_note if r == 'host_dram' else '')
+                       for r in ('gddr', 'host_dram', 'pcie_host', 'nvme')
+                       if r in measured.index and np.isfinite(spec[r])],
+                      columns=['tier', 'datasheet', 'measured', 'note'])
+    df.insert(3, 'fraction', df.measured / df.datasheet)
+    return df.set_index('tier')
+
+def _seconds(t):
+    """0.000012 -> '12 us', 0.07 -> '70 ms' (NaN -> '-').
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    if not np.isfinite(t):
+        return '-'
+    for unit, scale in (('s', 1), ('ms', 1e-3), ('us', 1e-6), ('ns', 1e-9)):
+        if t >= scale:
+            return f'{d2l._hw_sig(t / scale)} {unit}'
+    return f'{t:.1e} s'
+
+def _size(n, digits=2):
+    """Bytes as the prose quotes them: '230 KB', '38 MB' (NaN -> '-').
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    if not np.isfinite(n):
+        return '-'
+    for unit, scale in (('PB', 1e15), ('TB', 1e12), ('GB', 1e9), ('MB', 1e6),
+                        ('KB', 1e3)):
+        if n >= scale:
+            return f'{d2l._hw_sig(n / scale, digits)} {unit}'
+    return f'{n:.0f} B'
+
+def show_tiers(tiers):
+    """Print the tier table: bandwidth, latency, capacity per node and cost
+    rank per tier (the example devices, sources and dates stay in the
+    frame), and the measured columns when the frame has them.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    cols = {'GB/s': [_tier_num(b) for b in tiers.bw_gbs],
+            'latency': [_seconds(x * 1e-9) for x in tiers.latency_ns],
+            'per node': [_size(c * 1e9, 3) for c in tiers.capacity_gb_node],
+            'cost': [f'{c:.0f}' if np.isfinite(c) else '-'
+                     for c in tiers.cost_rank]}
+    if 'measured_bw_gbs' in tiers:
+        cols['measured GB/s'] = [_tier_num(b) for b in tiers.measured_bw_gbs]
+    d2l.show_table(pd.DataFrame(cols, index=list(tiers.name)))
+
+def _tier_num(x):
+    """A table number at three significant digits, '-' when absent.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    return d2l._hw_sig(x, 3) if np.isfinite(x) else '-'
+
+def _flops_only_chip(p_eff):
+    """A chip_specs-like row whose memory never binds: FLOP/s p_eff.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    return pd.Series(dict(p16_tflops=p_eff / 1e12, p8_tflops=np.nan,
+                          mem_bw_tbs=np.inf, mem_gb=np.inf))
+
+def prefix_words(n, n_max=None):
+    """A crossover prefix length as the table prints it: 'any' (from one
+    token), 'never' (inf; 'never within' the n_max-token context when
+    given), else the count at two significant digits.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    if not np.isfinite(n):
+        return 'never' + (f' within {n_max:,}' if n_max else '')
+    return 'any' if n <= 1 else f'{d2l._hw_sig(n)} tokens'
+
+def shard_rule(links, fio, obj):
+    """alpha, beta and s_90 = 9 alpha beta (the read size that gets 90% of
+    the bandwidth) for the pinned host link, the drives (one reader at
+    queue depth 1, a request taking 1 / IOPS) and the object store (one
+    stream); prints them and returns the table (seconds, bytes/s,
+    bytes).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    one = fio[(fio.rw == 'read') & (fio.qd == 1) & (fio.jobs == 1)]
+    a_nvme, b_nvme, _ = d2l.fit_alpha_beta(one.bs, 1 / one.iops)
+    pin, o = links.loc[('pinned', 'h2d')], object_fit(obj)
+    df = pd.DataFrame(
+        [('host link, pinned', pin.alpha, pin.beta),
+         ('NVMe, one reader', a_nvme, b_nvme),
+         ('object store, one stream', o['alpha'], o['beta'])],
+        columns=['tier', 'alpha', 'beta']).set_index('tier')
+    df['s_90'] = 9 * df.alpha * df.beta
+    d2l.show_table(pd.DataFrame({
+        'alpha': [_seconds(a) for a in df.alpha],
+        'beta (GB/s)': [d2l._hw_sig(b / 1e9) for b in df.beta],
+        's_90': [_size(s) for s in df.s_90]}, index=df.index))
+    return df
+
+class _CPUAdam:
+    """fp32 master weights, gradients and AdamW moments in pinned host
+    memory for tensors shaped like `shapes` (initialized from `init`, else
+    zero), bf16 gradient and weight buffers in pinned memory, `slots` sets
+    of them (an offloaded step writes one set while the update of the step
+    before still reads the other), one fused AdamW per tensor, so a tensor
+    can be updated as soon as its gradient arrives.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    def __init__(self, shapes, init=None, lr=1e-5, slots=1):
+        self.master = [(init[i].detach().float().cpu() if init is not None
+                        else torch.zeros(s)).pin_memory()
+                       for i, s in enumerate(shapes)]
+        self.g16, self.w16 = ([[torch.zeros(s, dtype=torch.bfloat16,
+                                            pin_memory=True) for s in shapes]
+                               for _ in range(slots)] for _ in range(2))
+        for m in self.master:
+            m.grad = torch.zeros_like(m)
+        self.opts = [torch.optim.AdamW([m], lr=lr, fused=True)
+                     for m in self.master]
+
+    def update(self, i, slot=0):
+        """Tensor i: bf16 gradient of `slot` in, AdamW step, bf16 weights
+        out into `slot`."""
+        self.master[i].grad.copy_(self.g16[slot][i])
+        self.opts[i].step()
+        self.w16[slot][i].copy_(self.master[i])
+
+def _adam_seconds(n_params, threads, repeats=5, size=2**22):
+    """Seconds per parameter of _CPUAdam.update over n_params parameters
+    in tensors of `size` (after one warm-up pass).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    n = max(1, n_params // size)
+    adam = _CPUAdam([(size,)] * n)
+    with _cpu_threads(threads):
+        t = []
+        for _ in range(repeats + 1):
+            start = time.perf_counter()
+            for i in range(n):
+                adam.update(i)
+            t.append(time.perf_counter() - start)
+    return float(np.median(t[1:])) / (n * size)
+
+def hw_cpu_adam_bench(threads=8, n_params=10**8):
+    """s_adam: seconds per parameter of the CPU update of an offloaded
+    step (bf16 gradient in, fused AdamW in fp32, bf16 weights out) on
+    `threads` cores, bound one per core in a process of its own
+    (_bound_call); the live check repeats it as the committed run ran it
+    (the stored configuration is this call's: _hw_result checks that
+    before the live check runs), its noise the larger of 5% and the
+    spread between the committed processes.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    def live(r, same):
+        if _too_few_cpus(threads):
+            return _too_few_cpus(threads)
+        x = _bound_call('_adam_seconds', n_params, threads, threads=threads,
+                        gpu=True)
+        noise = max(0.05, _storage_spread().get('cpu-adam', 0.0))
+        return d2l._hw_agreement([('AdamW', r * 1e9, x * 1e9, noise)], same,
+                                 'ns per parameter')
+    return d2l._hw_result('box-storage',
+                          lambda: _bound_call('_adam_seconds', n_params,
+                                              threads, threads=threads,
+                                              gpu=True),
+                          dict(threads=threads, n_params=n_params,
+                               bind=_HW_BIND),
+                          entry='cpu-adam', live_check=live,
+                          live_label='CPU AdamW')
+
+def _offload_model(c, seed=0):
+    """The run's Qwen3-style model: random bf16 weights on the GPU.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import transformers
+    cfg = transformers.Qwen3Config(
+        hidden_size=c['d_model'], num_hidden_layers=c['n_layers'],
+        num_attention_heads=c['n_heads'], num_key_value_heads=c['n_kv_heads'],
+        head_dim=c['head_dim'], intermediate_size=c['d_ff'],
+        vocab_size=c['vocab'], tie_word_embeddings=True,
+        max_position_embeddings=2 * c['seq_len'])
+    torch.manual_seed(seed)
+    with d2l._quiet(), torch.device('cuda'):
+        model = transformers.AutoModelForCausalLM.from_config(
+            cfg, dtype=torch.bfloat16, attn_implementation='sdpa')
+    return model.train()
+
+class _Offloader:
+    """The delayed parameter update of ZeRO-Offload for `model` (see the
+    text above): hooks send gradients down into the step's slot on the last
+    micro-batch, a CPU thread (`threads` intra-op threads) updates each
+    tensor as it lands and sends its weights up into the slot's staging
+    copy; apply() at a step's start installs the update of two steps
+    back. pin: the CPUs the worker runs on (the update team's first
+    place, where OpenMP's spread binding expects its master), or None.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    def __init__(self, model, threads, pin=None):
+        import queue
+        import threading
+        self.params = list(model.parameters())
+        self.adam = _CPUAdam([p.shape for p in self.params], self.params,
+                             slots=2)
+        self.stage = [[torch.empty_like(p) for p in self.params]
+                      for _ in range(2)]
+        self.down, self.up = torch.cuda.Stream(), torch.cuda.Stream()
+        self.queue, self.pending = queue.Queue(), []
+        self.last, self.n, self.threads = False, 0, threads
+        self.pin = pin
+        self.update_s = []  # the worker's seconds per step's update
+        self.index = {id(p): i for i, p in enumerate(self.params)}
+        self.hooks = [p.register_post_accumulate_grad_hook(self._hook)
+                      for p in self.params]
+        self.worker = threading.Thread(target=self._work, daemon=True)
+        self.worker.start()
+
+    def _hook(self, p):
+        if not self.last:  # accumulate until the step's last micro-batch
+            return
+        i, g = self.index[id(p)], p.grad
+        self.down.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.down):
+            self.adam.g16[self.slot][i].copy_(g, non_blocking=True)
+            landed = torch.cuda.Event()
+            landed.record()
+        g.record_stream(self.down)  # keep it until the copy is done
+        self.queue.put(('grad', i, landed))
+
+    def _work(self):
+        if self.pin:  # this thread only (Linux: pid 0 is the caller)
+            os.sched_setaffinity(0, self.pin)
+        slot, start = 0, None
+        while True:
+            item = self.queue.get()
+            if item is None:
+                return
+            kind = item[0]
+            if kind == 'slot':  # a step's update begins: its slot, threads
+                slot, start = item[1], None
+                torch.set_num_threads(item[2])
+            elif kind == 'done':
+                if start is not None:
+                    self.update_s.append(time.perf_counter() - start)
+                item[1].set()
+            else:
+                _, i, landed = item
+                landed.synchronize()
+                start = start or time.perf_counter()
+                self.adam.update(i, slot)
+                with torch.cuda.stream(self.up):
+                    self.stage[slot][i].copy_(self.adam.w16[slot][i],
+                                              non_blocking=True)
+
+    def begin(self):
+        """Before the step's last micro-batch: its gradients go down."""
+        import threading
+        self.slot, self.last = self.n % 2, True
+        self.done, self.n = threading.Event(), self.n + 1
+        self.queue.put(('slot', self.slot, self.threads))
+
+    def end(self):
+        self.last = False
+        self.queue.put(('done', self.done))
+        self.pending.append((self.done, self.slot))
+
+    def apply(self):
+        """At a step's start: install the update of two steps back."""
+        if len(self.pending) < 2:
+            return
+        done, slot = self.pending.pop(0)
+        done.wait()
+        torch.cuda.current_stream().wait_stream(self.up)
+        with torch.no_grad():
+            torch._foreach_copy_(self.params, self.stage[slot])
+
+    def drain(self):
+        for done, _ in self.pending:
+            done.wait()
+        self.pending.clear()
+        torch.cuda.synchronize()
+
+    def close(self):
+        self.drain()
+        self.queue.put(None)
+        self.worker.join()
+        for h in self.hooks:
+            h.remove()
+
+def _micro_shape(tokens, c):
+    """(sequences, length, micro-batches) of a step of `tokens` tokens:
+    micro-batches of micro_seqs sequences of seq_len, or one shorter
+    sequence below seq_len tokens.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    length = min(c['seq_len'], tokens)
+    seqs = max(1, min(c['micro_seqs'], tokens // length))
+    return seqs, length, max(1, tokens // (seqs * length))
+
+def _offload_steps(model, off, tokens, c, steps, warmup):
+    """Medians over the timed steps of `tokens` tokens: seconds per step,
+    the GPU's busy seconds (CUDA events from the first kernel to the last
+    backward) and, offloaded (off given), the worker's update seconds.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    seqs, length, n_micro = _micro_shape(tokens, c)
+    ids = torch.randint(c['vocab'], (seqs, length + 1), device='cuda')
+    first, last = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    times, busy = [], []
+    for _ in range(warmup + steps):
+        torch.cuda.synchronize()
+        t = time.perf_counter()
+        if off:
+            off.apply()
+        first.record()
+        for k in range(n_micro):
+            if off and k == n_micro - 1:
+                off.begin()
+            hidden = model.model(input_ids=ids[:, :-1]).last_hidden_state
+            loss, n = d2l.chunked_lm_loss(hidden, model.lm_head.weight,
+                                          ids[:, 1:], chunk=c['chunk'])
+            (loss / n).backward()
+        last.record()
+        if off:
+            off.end()
+        model.zero_grad(set_to_none=True)
+        torch.cuda.synchronize()
+        times.append(time.perf_counter() - t)
+        busy.append(first.elapsed_time(last) / 1e3)
+    update = math.nan
+    if off:
+        off.drain()
+        update = float(np.median(off.update_s[-steps:]))
+    return dict(seconds=float(np.median(times[warmup:])),
+                gpu_s=float(np.median(busy[warmup:])), update_s=update)
+
+def _transfer_seconds(off, repeats=5):
+    """2N bytes down and 2N bytes up at once (the link alone).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    t = []
+    for _ in range(repeats + 1):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        with torch.cuda.stream(off.down):
+            for i, p in enumerate(off.params):
+                off.adam.g16[0][i].copy_(p.detach(), non_blocking=True)
+        with torch.cuda.stream(off.up):
+            for i, p in enumerate(off.params):
+                off.stage[0][i].copy_(off.adam.w16[0][i], non_blocking=True)
+        torch.cuda.synchronize()
+        t.append(time.perf_counter() - start)
+    return float(np.median(t[1:]))
+
+def _cpu_seconds(off, threads, repeats=3):
+    """The CPU update of every tensor, alone (on the worker's CPUs, if it
+    is pinned: the team's master where spread binding expects it).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    t, old = [], os.sched_getaffinity(0)
+    if off.pin:
+        os.sched_setaffinity(0, off.pin)
+    with _cpu_threads(threads):
+        for _ in range(repeats + 1):
+            start = time.perf_counter()
+            for i in range(len(off.params)):
+                off.adam.update(i)
+            t.append(time.perf_counter() - start)
+    os.sched_setaffinity(0, old)
+    return float(np.median(t[1:]))
+
+def _offload_compute(c, tokens=None, arms=('compute', 'offload',
+                                           'offload-32'),
+                     alone=True, steps=None, pin=None):
+    torch.cuda.reset_peak_memory_stats()
+    model = _offload_model(c)
+    off = _Offloader(model, c['cpu_threads'], pin)
+    threads = {'offload': c['cpu_threads'],
+               'offload-32': c['contention_threads']}
+    N = sum(p.numel() for p in off.params)
+    rows, grid = [], tokens or c['tokens']
+    try:
+        for arm in [a for a in threads if a in arms]:  # untimed: the
+            # optimizer state and first faults of the arms timed below
+            off.threads = threads[arm]
+            _offload_steps(model, off, grid[0], c, 1, c['warmup'])
+        for T in grid:
+            for arm in arms:
+                off.threads = threads.get(arm, c['cpu_threads'])
+                r = _offload_steps(model, off if arm in threads else None,
+                                   T, c, steps or c['steps'], c['warmup'])
+                rows.append(dict(tokens=T, arm=arm, **r))
+        if alone:  # each once, independent of the tokens per step
+            rows.append(dict(tokens=0, arm='transfer',
+                             seconds=_transfer_seconds(off)))
+            rows.append(dict(tokens=0, arm='cpu', seconds=_cpu_seconds(
+                off, c['cpu_threads'])))
+    finally:
+        off.close()
+    df = d2l._hw_frame(rows)
+    df.attrs.update(N=N, peak_gib=torch.cuda.max_memory_allocated() / 2**30,
+                    cpu_threads=c['cpu_threads'],
+                    contention_threads=c['contention_threads'])
+    del model, off
+    torch.cuda.empty_cache()
+    return df
+
+def _gpu_numa_node(index=0):
+    """The NUMA node of visible GPU index (sysfs numa_node of its PCI
+    function), or None when the kernel does not say (-1, no file).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    p = torch.cuda.get_device_properties(index)
+    bus = f'{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0'
+    try:
+        with open(f'/sys/bus/pci/devices/{bus}/numa_node') as f:
+            node = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    return node if node >= 0 else None
+
+def _offload_node():
+    """Where the offloaded run's child goes: on a host of several NUMA
+    nodes, GPU 0's node, so the update's threads and the pinned master,
+    moment and staging buffers (first touched by the main thread) share
+    it; None on a host of one node (nothing changes there).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    if len(_numa_nodes()) < 2:
+        return None
+    node = _gpu_numa_node(0)
+    if node is None or not _node_cpus(node) & os.sched_getaffinity(0):
+        return None  # the kernel does not say, or no CPU of it allowed
+    return node
+
+def _offload_records(c, tokens=None, arms=('compute', 'offload',
+                                           'offload-32'), alone=True):
+    """_offload_compute as JSON (rows, attrs), for _bound_call. In the
+    bound child, OpenMP has pinned the main thread to the first place,
+    the CPUs where the update team's master (the worker thread) belongs:
+    the worker is pinned there, and the main thread, which launches the
+    kernels and waits on the GPU, moves to the last core, which a spread
+    team of fewer threads than cores leaves free.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    mask = os.environ.get('D2L_BOUND_MASK')
+    cores = _mask_cores(map(int, mask.split(',')) if mask
+                        else os.sched_getaffinity(0))
+    pin = None
+    if len(cores) > c['cpu_threads']:
+        pin = cores[0]
+        os.sched_setaffinity(0, cores[-1])
+    df = _offload_compute(c, tokens, list(arms), alone, pin=pin)
+    return dict(rows=df.to_dict('records'), attrs=d2l._jsonable(df.attrs))
+
+def _offload_bound(c, tokens=None, arms=('compute', 'offload',
+                                         'offload-32'), alone=True):
+    """The offloaded run in a process of its own with the CPU update's
+    OpenMP threads bound one per core and the main thread on a core of its
+    own (_bound_call, _offload_records). Left to the OS, the update's
+    threads land two to a core in some runs, and the step at 1,024 tokens
+    then takes 0.45 s instead of 0.36. On a host of several NUMA nodes the
+    child starts on GPU 0's node (_offload_node; recorded as
+    attrs['numa_node']): spread binding alone would put the update's
+    threads on every node while the main thread, pinned to the first
+    place, first touches the pinned buffers on node 0. A node of fewer
+    cores than an arm's threads (offload-32 on a node of 16 or 24 cores)
+    runs them two to a core; attrs['numa_cores'] records the node's
+    cores.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()  # the child needs the card's memory
+    node = _offload_node()
+    with _numa_bind(node):  # the child inherits the node's CPUs
+        r = _bound_call('_offload_records', c, tokens, list(arms), alone,
+                        threads=c['cpu_threads'], gpu=True)
+    df = pd.DataFrame(r['rows'])
+    df.attrs.update(r['attrs'])  # the child's GPU (_hw_frame), N, peak
+    if node is not None:  # and how many cores the child had there
+        df.attrs['numa_node'] = node
+        df.attrs['numa_cores'] = len(_mask_cores(
+            _node_cpus(node) & os.sched_getaffinity(0)))
+    return df
+
+def _offload_live(r, same, c):
+    """The offloaded run's live check: the offload arm at the smallest and
+    the largest token count of the committed configuration c, with its
+    steps, warm-up and threads, bound as the committed run was (the
+    update's threads and one core for the main thread), on GPU 0's NUMA
+    node where the host has several (_offload_node).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    with _numa_bind(_offload_node()):  # the CPUs the child would get
+        few = _too_few_cpus(c['cpu_threads'] + 1)
+    if few:
+        return few
+    picks = [min(c['tokens']), max(c['tokens'])]
+    live = _offload_bound(c, picks, arms=('offload',), alone=False)
+    pts = []
+    for T, s in zip(live.tokens, live.seconds):
+        i = _row(r, tokens=T, arm='offload')
+        pts.append((f'{T:,} tokens', r.seconds.iloc[i] * 1e3, s * 1e3,
+                    _spread(r, 'seconds', i, 0.05)))
+    return d2l._hw_agreement(pts, same, 'ms per step')
+
+def hw_offload_run(config='box'):
+    """The toy offloaded run of HW_OFFLOAD_CONFIG[config]: seconds per step
+    (and the GPU's busy seconds, the worker's update seconds) against
+    tokens per step for the arms compute, offload and offload-32, the
+    transfer-only and CPU-only times (rows with tokens 0), the parameter
+    count N and the peak GPU memory (attrs); the live check repeats the
+    smallest and largest token counts, offloaded, with the committed
+    steps (_offload_live). Both run in a process of their own with bound
+    threads (_offload_bound).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    c = HW_OFFLOAD_CONFIG[config]
+    return d2l._hw_result('box-storage', lambda: _offload_bound(c),
+                          dict(config=config, bind=_HW_BIND, **c),
+                          entry='offload',
+                          live_check=lambda r, same: _offload_live(r, same,
+                                                                   c),
+                          live_label='offloaded run')
+
+def offload_prediction(run):
+    """The toy's own threshold: the run's training rate (6 N T over the
+    compute-only step at the most tokens), its link-alone time, the CPU
+    update's time in the run (the worker's median over the offloaded
+    steps; t_cpu_alone: measured alone), T_link and T_cpu at that rate and
+    the predicted crossover max(t_link, t_cpu) / (compute seconds per
+    token).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    alone = run[run.tokens == 0].set_index('arm').seconds
+    comp = run[run.arm == 'compute'].sort_values('tokens').iloc[-1]
+    per_token = comp.seconds / comp.tokens
+    t_link = float(alone['transfer'])
+    t_cpu = float(run[run.arm == 'offload'].update_s.median())
+    return dict(p_train=6 * run.attrs['N'] / per_token, t_link=t_link,
+                t_cpu=t_cpu, t_cpu_alone=float(alone['cpu']),
+                T_link=t_link / per_token, T_cpu=t_cpu / per_token,
+                predicted=max(t_link, t_cpu) / per_token)
+
+def offload_crossover(run, arm='offload'):
+    """The measured crossover (tokens per step) of an offloaded arm: the
+    corner T0 of the least-squares fit of log step time by
+    log(a max(1, T / T0)), a stalled level a that turns into a line through
+    the origin at T0.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    off = run[run.arm == arm].sort_values('tokens')
+    T, y = off.tokens.to_numpy(float), np.log(off.seconds.to_numpy())
+    best = (math.inf, math.nan)
+    for T0 in np.geomspace(T[0] / 2, T[-1] * 2, 2000):
+        shape = np.log(np.maximum(1, T / T0))
+        log_a = np.mean(y - shape)
+        best = min(best, (float(np.sum((y - shape - log_a)**2)), T0))
+    return best[1]
+
+def plot_offload(run):
+    """Step time against tokens per step (log-log): offloaded on the
+    optimizer's threads and on 32, compute only, the link alone and the CPU
+    update in the run (flat), and the toy's own thresholds; prints its
+    training rate and times, the predicted and measured crossover, the
+    excess over compute only above it and the GPU's busy time beside the
+    optimizer's threads and beside 32.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    pred = offload_prediction(run)
+    comp = run[run.arm == 'compute'].sort_values('tokens')
+    T = comp.tokens.to_numpy()
+    series = [run[run.arm == a].sort_values('tokens').seconds.to_numpy()
+              for a in ('offload', 'offload-32')]
+    d2l.plot([T] * 5, series + [comp.seconds.to_numpy(),
+                                np.full(len(T), pred['t_link']),
+                                np.full(len(T), pred['t_cpu'])],
+             'tokens per step', 'seconds per step', xscale='log',
+             yscale='log', fmts=('C1-o', 'C3-.', 'C0-', 'k--', 'k:'),
+             figsize=(4.5, 3))
+    ax = d2l.plt.gca()
+    for x, ls in ((pred['T_link'], '-.'), (pred['T_cpu'], '--')):
+        ax.axvline(x, color='C2', ls=ls, lw=1)
+    k = run.attrs.get('contention_threads', 32)
+    ax.legend([f"offloaded, {run.attrs.get('cpu_threads')} CPU threads",
+               f'offloaded, {k} CPU threads', 'compute only',
+               'link alone (2N each way)', 'CPU update in the run',
+               'T_link of the run', 'T_cpu of the run'],
+              fontsize=7, loc='upper left', bbox_to_anchor=(1, 1))
+    measured = offload_crossover(run)
+    over = run[(run.arm == 'offload') & (run.tokens >= 2 * measured)]
+    base = comp.set_index('tokens').seconds
+    excess = np.median(over.seconds.to_numpy()
+                       - base[over.tokens].to_numpy()) if len(over) else 0.0
+    print(f"the run trains at {pred['p_train'] / 1e12:.0f} TFLOP/s; the link "
+          f"alone takes {pred['t_link']:.2f} s per step")
+    print(f"CPU update: {pred['t_cpu_alone']:.2f} s alone, {pred['t_cpu']:.2f}"
+          f" s during the offloaded steps")
+    ratio = measured / pred['predicted']
+    print(f"crossover: predicted {d2l._hw_sig(pred['predicted'])}, measured "
+          f"{d2l._hw_sig(measured)} tokens ({ratio:.1f}x)")
+    print(f'above 2x the crossover the offloaded step exceeds compute only '
+          f'by {excess:.2f} s')
+    at = int(T[T >= measured][0]) if (T >= measured).any() else int(T[-1])
+    busy = run[run.tokens == at].set_index('arm').gpu_s
+    print(f'GPU busy at {at:,} tokens: {busy["compute"]:.2f} s alone, '
+          f'{busy["offload"]:.2f} s ({run.attrs.get("cpu_threads")} CPU '
+          f'threads), {busy["offload-32"]:.2f} s ({k})')
+
+def _odirect_read(path, nbytes, chunk=2**23):
+    """(seconds, bytes) to read the first nbytes of path with O_DIRECT (the
+    page cache neither serves nor keeps it) in chunk-sized requests.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    import mmap
+    buf = mmap.mmap(-1, chunk)  # page aligned, as O_DIRECT requires
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    try:
+        t, done = time.perf_counter(), 0
+        while done < nbytes:
+            n = os.preadv(fd, [buf], done)
+            if n <= 0:
+                break
+            done += n
+        return time.perf_counter() - t, done
+    finally:
+        os.close(fd)
+        buf.close()
+
+def _loader_rate(shards, tokens, seq_len=2048, batch=16):
+    """Tokens per second PackedStream delivers on one core.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    stream = d2l.PackedStream(shards, seq_len, batch)
+    n = max(1, tokens // (seq_len * batch))
+    with _cpu_threads(1):
+        stream.batch(0)
+        t = time.perf_counter()
+        for s in range(1, n + 1):
+            stream.batch(s % stream.steps_per_epoch)
+        return n * seq_len * batch / (time.perf_counter() - t)
+
+def _shard_compute(shards, tokens, repeats=3):
+    path = shards._path(0, 'bin')
+    want = min(int(tokens) * shards.dtype.itemsize, os.path.getsize(path))
+    want -= want % 4096
+    reads = [_odirect_read(path, want) for _ in range(repeats)]
+    seconds = float(np.median([t for t, _ in reads]))
+    return dict(bytes=reads[0][1], drive_bps=reads[0][1] / seconds,
+                loader_tps=_loader_rate(shards, tokens),
+                itemsize=shards.dtype.itemsize)
+
+def _show_shard(r):
+    print(f"O_DIRECT read of the shard ({r['bytes'] / 1e6:.0f} MB, 8 MiB "
+          f"requests): {r['drive_bps'] / 1e9:.1f} GB/s")
+    print(f"PackedStream on one core: {r['loader_tps'] / 1e6:.0f}M tokens/s "
+          f"(windows of 2,048 tokens, {r['itemsize']} bytes each)")
+
+def hw_shard_read(shards, tokens=2**26):
+    """The read side of data loading: the first tokens of the first shard
+    read with O_DIRECT (bytes/s), and the tokens/s PackedStream delivers
+    from it on one core; the live check uses 2^24 tokens.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    def live(r, same):
+        x = _shard_compute(shards, 2**24, repeats=1)
+        return d2l._hw_agreement(
+            [('drive', r['drive_bps'] / 1e9, x['drive_bps'] / 1e9, 0.1),
+             ('loader', r['loader_tps'] / 1e9, x['loader_tps'] / 1e9, 0.1)],
+            same, 'G per s')
+    return d2l._hw_result('box-storage',
+                          lambda: _shard_compute(shards, tokens),
+                          dict(layout=d2l._layout_hash(shards),
+                               tokens=int(tokens)),
+                          entry='shard-read', live_check=live,
+                          show=_show_shard, live_label='shards')
+
+_HW_NODE_STORAGE = {'t3': dict(
+    fio=dict(_HW_FIO['box']), object=dict(_HW_OBJECT['box']),
+    offload=dict(HW_OFFLOAD_CONFIG['box']),
+    raw=dict(nvbandwidth=('host_to_device_memcpy_ce',
+                          'device_to_host_memcpy_ce'),
+             gdsio=dict(threads=4, size='4g', io='1m', xfer=(0, 2)),
+             shared_fio=dict(file_gib=16, bs=2**20, qd=32, jobs=4,
+                             runtime=10, ramp=2),
+             timeout_s=900))}
+
+def _storage_config(config):
+    """The campaign tables of config (_HW_NODE_STORAGE), added to the
+    page's _HW_FIO, _HW_OBJECT and HW_OFFLOAD_CONFIG for this run; None for
+    the box.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    spec = _HW_NODE_STORAGE.get(config)
+    if spec is not None:
+        _HW_FIO[config], _HW_OBJECT[config] = spec['fio'], spec['object']
+        HW_OFFLOAD_CONFIG[config] = spec['offload']
+    return spec
+
+def _numa_nodes():
+    """The host's NUMA node numbers (sysfs; [0] without it).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    root = '/sys/devices/system/node'
+    names = os.listdir(root) if os.path.isdir(root) else []
+    return sorted(int(n[4:]) for n in names
+                  if re.fullmatch(r'node\d+', n)) or [0]
+
+def _node_storage_raw(spec, folder):
+    """Campaign C-T3's raw tool outputs in folder/raw: nvbandwidth per NUMA
+    node (CPU and memory bound to it), gdsio reads through GPUDirect and
+    through a bounce buffer, fio on the shared file system; the names of
+    the runs that could not run, with the reason, in raw/skipped.json.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    raw, skipped = os.path.join(folder, 'raw'), {}
+    os.makedirs(raw, exist_ok=True)
+
+    def run(name, cmd):
+        r = d2l.hw_run(cmd, timeout_s=spec['timeout_s'], record=True)
+        if r.refused:
+            skipped[name] = r.refused
+        with open(os.path.join(raw, f'{name}.txt'), 'w') as f:
+            f.write(d2l._hw_scrub(r.stdout))
+    nvb, numactl = d2l.hw_bin('nvbandwidth'), shutil.which('numactl')
+    for node in _numa_nodes():
+        name = f'nvbandwidth-numa{node}'
+        if nvb and numactl:
+            run(name, [numactl, f'--cpunodebind={node}', f'--membind={node}',
+                       nvb, '-t', *spec['nvbandwidth']])
+        else:
+            skipped[name] = 'no nvbandwidth or numactl'
+    gds, g = d2l.hw_bin('gdsio'), spec['gdsio']
+    path = os.path.join(_HW_SCRATCH, 'gdsio')
+    if gds:
+        os.makedirs(path, exist_ok=True)
+        base = [gds, '-D', path, '-d', 0, '-w', g['threads'], '-s',
+                g['size'], '-i', g['io']]
+        try:
+            run('gdsio-write', base + ['-x', 0, '-I', 1])  # the files
+            for x in g['xfer']:
+                run(f'gdsio-read-x{x}', base + ['-x', x, '-I', 0])
+        finally:
+            shutil.rmtree(path, ignore_errors=True)
+    else:
+        skipped['gdsio'] = 'no gdsio (GPUDirect Storage tools)'
+    shared, f = os.environ.get('D2L_HW_SHARED_FS'), spec['shared_fio']
+    if shared and os.path.isdir(shared) and d2l.hw_bin('fio'):
+        file = os.path.join(shared, f'd2l-fio-{os.getpid()}.dat')
+        try:
+            run('fio-shared', _fio_cmd(file, f['file_gib'] << 30, 'read',
+                                       f['bs'], f['qd'], f['jobs'],
+                                       f['runtime'], f['ramp']))
+        finally:
+            if os.path.exists(file):
+                os.remove(file)
+    else:
+        skipped['fio-shared'] = ('no fio' if shared and os.path.isdir(shared)
+                                 else 'D2L_HW_SHARED_FS is not a folder')
+    with open(os.path.join(raw, 'skipped.json'), 'w') as fh:
+        json.dump(skipped, fh, indent=1)
+    return skipped
+
+_NVB_CASES = {'host_to_device_memcpy_ce': 'h2d',
+              'device_to_host_memcpy_ce': 'd2h'}
+
+def _node_storage_entry(raw):
+    """The entry 'node' from the raw tool outputs in folder raw
+    (_node_storage_raw): 'numa' (one row per NUMA node and direction: the
+    host-copy SUM over the GPUs and each GPU's GB/s), 'gds' (gdsio's read
+    lines through GPUDirect and through the bounce buffer: GiB/s, mean
+    latency), 'shared_fs' (fio's read on the shared file system, None when
+    it did not run) and 'skipped' ({run: reason}).
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    def text(name):
+        path = os.path.join(raw, f'{name}.txt')
+        if not os.path.exists(path):
+            return ''
+        with open(path, errors='replace') as f:
+            return f.read()
+    with open(os.path.join(raw, 'skipped.json')) as f:
+        skipped = json.load(f)
+    rows = []
+    nodes = sorted(int(m.group(1)) for m in (
+        re.fullmatch(r'nvbandwidth-numa(\d+)\.txt', n)
+        for n in os.listdir(raw)) if m)
+    for node in nodes:
+        parsed = parse_nvbandwidth(text(f'nvbandwidth-numa{node}'))
+        for case, direction in _NVB_CASES.items():
+            if case in parsed and parsed[case].size:
+                rows.append(dict(numa=node, direction=direction,
+                                 sum_gbs=parsed.get(f'{case}_sum', np.nan),
+                                 gpu_gbs=parsed[case][0].tolist()))
+    numa = pd.DataFrame(rows, columns=['numa', 'direction', 'sum_gbs',
+                                       'gpu_gbs'])
+    gds = [parse_gdsio(text(f'gdsio-read-x{x}')).assign(run=f'x{x}')
+           for x in (0, 2)]
+    gds = pd.concat([g for g in gds if len(g)] or [pd.DataFrame(
+        columns=['io', 'xfer', 'threads', 'io_size', 'gib_s', 'lat_us',
+                 'run'])], ignore_index=True)
+    gds = gds[gds.io == 'READ'].reset_index(drop=True)
+    shared = None
+    if 'fio-shared' not in skipped and text('fio-shared').strip():
+        try:
+            shared = parse_fio(text('fio-shared'))
+        except (ValueError, KeyError, IndexError) as e:
+            skipped['fio-shared'] = f'unparsed fio output ({e!r})'
+    return dict(numa=numa, gds=gds, shared_fs=shared, skipped=skipped)
+
+def show_node_storage(log):
+    """The node campaign's raw tools in a few lines: per NUMA node and
+    direction the host-copy sum over the GPUs and its slowest and fastest
+    GPU (GB/s), gdsio's read through GPUDirect against the bounce buffer
+    (GiB/s, mean latency), the shared file system's read, and what did not
+    run; one status line while the log is pending.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    if isinstance(log, d2l.CampaignPending):
+        print(d2l.hw_status_line(log))
+        return
+    node = log.get('node')
+    if node is None:
+        print('node-storage: no node entry in this log')
+        return
+    numa = node['numa']
+    if len(numa):
+        d2l.show_table(pd.DataFrame({
+            'NUMA': numa.numa, 'copy': numa.direction,
+            'sum GB/s': numa.sum_gbs,
+            'GPU min': [min(g) for g in numa.gpu_gbs],
+            'GPU max': [max(g) for g in numa.gpu_gbs]}), digits=1,
+            width=79)
+    for r in node['gds'].itertuples():
+        print(f'gdsio read {r.xfer}: {r.gib_s:.2f} GiB/s, '
+              f'{r.lat_us:.0f} us mean ({r.threads} threads, '
+              f'{r.io_size >> 10} KiB)')
+    if node['shared_fs']:
+        f = node['shared_fs']
+        print(f"shared file system: {f['bw_gbs']:.2f} GB/s read "
+              f"(bs {f['bs'] >> 10} KiB, qd {f['qd']} x {f['jobs']})")
+    for run, why in node['skipped'].items():
+        print(f'not run: {run} ({why})')
+
+def _storage_check(config):
+    if not torch.cuda.is_available():
+        raise RuntimeError('box-storage needs a CUDA GPU')
+    if (os.environ.get('D2L_HW_CONFIG') or 'box') != config:
+        raise ValueError(f'config {config!r} needs D2L_HW_CONFIG={config} '
+                         '(tools/hw_regen.py --config)')
+    d2l._hw_check_hardware('box-storage', config)  # t3: 8 x A100 40 GB
+
+def _tiers_json(links, fio, obj, repeats=10):
+    """tiers.json records (blueprint schema): measured tiers only. Host
+    links: the plateau beta with its range over the large copies and
+    alpha, `repeats` timings per point; drives: bandwidth of the best
+    sequential read at depth, latency of one 4 KiB random read at a time
+    (not queueing time); object store: one stream, time to the first
+    byte.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    n_proc = max(1, int(fio.attrs.get('n_proc', 1)))
+    recs = []
+    for (mode, d), r in links.iterrows():
+        recs.append(dict(tier=f'{d}_{mode}', bw_gbs=r.beta / 1e9,
+                         bw_ci95=None, bw_range=[r.beta_lo / 1e9,
+                                                 r.beta_hi / 1e9],
+                         latency_us=r.alpha * 1e6, latency_p99_us=None,
+                         n_repeats=repeats * n_proc, tool='torch',
+                         note='beta: median of the copies of 256 MiB and '
+                              'more; alpha: fit_alpha_beta up to 1 MiB'))
+    best, one = _fio_best(fio), _fio_latency(fio)
+    recs.append(dict(tier='nvme_seq_read', bw_gbs=float(best.bw_gbs),
+                     bw_ci95=None, latency_us=float(one.lat_mean_us),
+                     latency_p99_us=float(one.lat_p99_us), n_repeats=n_proc,
+                     tool='fio', note=f'bandwidth: bs {int(best.bs)}, qd '
+                     f'{best.qd} x {best.jobs}; latency: 4 KiB random reads '
+                     f'at qd 1; O_DIRECT, RAID 1 of {int(best.n_drives)}'))
+    o = object_fit(obj)
+    recs.append(dict(tier='object_store', bw_gbs=o['beta'] / 1e9,
+                     bw_ci95=None, latency_us=o['first_s'] * 1e6,
+                     latency_p99_us=None,
+                     n_repeats=int((obj.stream == 'single').sum()),
+                     tool='urllib range GET', note='public internet'))
+    return recs
+
+def regen_storage(config='box'):
+    """Driver of box-storage: the memory-tiers page's calls on the full
+    configuration, the measured tiers (entry and tiers.json), and a
+    BenchLog record per measured point; a campaign configuration adds its
+    tables first and its raw tool outputs in the first process.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    _storage_check(config)
+    node = _storage_config(config)
+    folder = d2l._hw_regen_dir('box-storage')
+    os.makedirs(folder, exist_ok=True)
+    with d2l.BenchLog(os.path.join(folder, 'benchlog.jsonl'), 'torch',
+                      d2l._HW_TIERS[config]) as log:
+        h2d = hw_h2d_sweep(sizes=2**np.arange(12, 31),
+                           modes=('pinned', 'pinned-2M', 'pageable'),
+                           directions=('h2d', 'd2h'))
+        agg = hw_h2d_concurrent(config)
+        dram = hw_host_mem_bench(threads=(8, 16, 32))
+        fio = hw_fio_sweep(config)
+        obj = hw_object_store(config)
+        s_adam = hw_cpu_adam_bench(threads=8)
+        run = hw_offload_run(config)
+        read = hw_shard_read(d2l.fwedu_shards('100m'), tokens=2**26)
+        links = fit_h2d(h2d, alpha_below=2**20, plateau_from=2**28)
+        measured = tier_measurements(links, agg, dram, fio, obj,
+                                     gpu_tiers=False)
+        d2l._hw_result('box-storage', lambda: measured, {}, entry='tiers')
+        with open(os.path.join(folder, 'tiers.json'), 'w') as f:
+            json.dump(_tiers_json(links, fio, obj), f, indent=1)
+        for cmd, df in (('hw_h2d_bench', h2d), ('concurrent copies', agg),
+                        ('fio', fio), ('range GET', obj),
+                        ('offloaded step', run)):
+            for rec in df.to_dict('records'):
+                log.record(cmd, {k: rec[k] for k in (
+                    'mode', 'direction', 'bytes', 'group', 'rw', 'bs', 'qd',
+                    'jobs', 'stream', 'tokens', 'arm') if k in rec}, rec)
+        for cmd, rec in (('stream kernels', dram), ('cpu adamw',
+                                                dict(s_adam=s_adam)),
+                         ('shard read', read)):
+            log.record(cmd, {}, rec)
+    proc = os.environ.get('D2L_HW_PROC')
+    if node is not None and proc in (None, '0'):  # the run's top folder
+        _node_storage_raw(node['raw'], os.path.dirname(folder) if proc
+                          else folder)
+
+def regen_storage_prepare(folder, n):
+    """Before tools/hw_regen.py combines processes proc0..proc{n-1}: the
+    entry 'spread' in every process folder (identical, so the combination
+    keeps it), the relative spread (max - min) / median between the
+    processes of the CPU AdamW time and of host DRAM's read, copy and
+    triad (and the triad at each thread count): the noise their live
+    checks compare against, which a dict or a number cannot carry.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    def parts(entry):
+        return [d2l._hw_read(os.path.join(folder, f'proc{i}',
+                                          d2l._hw_entry_file(entry)))
+                for i in range(n)]
+    rel = lambda xs: float(np.ptp(xs) / np.abs(np.median(xs)))
+    dram, adam = parts('dram'), parts('cpu-adam')
+    rs = [r for r, _ in dram]
+    spread = dict(
+        dram={k: rel([r[k] for r in rs]) for k in ('read', 'copy', 'triad')},
+        dram_by_threads={k: rel([r['by_threads'][k]['triad'] for r in rs])
+                         for k in rs[0]['by_threads']},
+        **{'cpu-adam': rel([r for r, _ in adam])})
+    for i, (_, meta) in enumerate(dram):
+        d2l._hw_write(os.path.join(folder, f'proc{i}',
+                                   d2l._hw_entry_file('spread')),
+                      spread, dict(meta, entry='spread', config={}))
+
+def regen_storage_finish(folder):
+    """After tools/hw_regen.py combined the processes: a campaign run's raw
+    tool outputs (folder/raw, written by _node_storage_raw) parsed into the
+    entry node.json.gz, its meta the tiers entry's; nothing for the box.
+
+    Defined in :numref:`sec_lm_memory_tiers`"""
+    raw = os.path.join(folder, 'raw')
+    if not os.path.exists(os.path.join(raw, 'skipped.json')):
+        return None
+    _, meta = d2l._hw_read(os.path.join(folder, 'tiers.json.gz'))
+    entry = _node_storage_entry(raw)
+    d2l._hw_write(os.path.join(folder, 'node.json.gz'), entry,
+                  dict(meta, entry='node', config=_HW_NODE_STORAGE[
+                      meta['run']]['raw']))
+    return entry
+
+d2l.DATA_HUB['lm-hw-links-v2'] = (
+    d2l.LM_DATA_URL + 'lm-hw-links-v2.csv',
+    '25dd72b975f488deb4cbd54c7607d75d6135fd91')
+d2l.DATA_HUB['lm-hw-buildbox-p2p-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-p2p-v1.tar',
+    '13c738ab7da15972f3c38badbe0393f6d63b204f')
+
+d2l.HW_STATIC['hw-links'] = ('lm-hw-links-v2', 'csv')
+d2l.HW_ARTIFACTS['box-p2p'] = ('lm-hw-buildbox-p2p-v1', 'tar')
+d2l.HW_CAMPAIGNS['node-p2p'] = (
+    'lm-hw-node-p2p-v1', 'tar', 'C-T3', 'one 8 x A100 40 GB node')
+d2l.HW_CAMPAIGNS['t2pair-p2p'] = (
+    'lm-hw-t2pair-p2p-v1', 'tar', 'C-T2pair',
+    'two A100 40 GB with an NVLink bridge')
+
+d2l.HW_JOBS['box-p2p'] = (
+    'regen_p2p', lambda: dict(config='box'))
+d2l.HW_CONFIG_LOGS[('box-p2p', 't3')] = 'node-p2p'
+d2l.HW_CONFIG_LOGS[('box-p2p', 't2pair')] = 't2pair-p2p'
+
+_HW_P2P = {
+    'box': dict(series=[
+        ('all_reduce', 'pairs', 'default', ''),
+        ('all_reduce', 'all', 'default', ''),
+        ('alltoall', 'pairs', 'default', ''),
+        ('alltoall', 'all', 'default', ''),
+        ('all_gather', 'all', 'default', ''),
+        ('reduce_scatter', 'all', 'default', ''),
+        ('all_reduce', 'pairs', 'Ring', ''),
+        ('all_reduce', 'all', 'Ring', '')],
+        max_bytes=2**28, iters=20, warmup=5, copy_engine=True,
+        patterns=True, alpha_below=2**16, plateau_from=2**22),
+    't3': dict(series=[
+        (op, place, 'default', '') for op in ('all_reduce', 'alltoall')
+        for place in ('pairs', 4, 'all')] + [
+        ('all_gather', 'all', 'default', ''),
+        ('reduce_scatter', 'all', 'default', ''),
+        ('all_reduce', 'all', 'Ring', ''),
+        ('all_reduce', 'all', 'Tree', ''),
+        ('all_reduce', 'all', 'default', 'NCCL_P2P_DISABLE=1'),
+        ('alltoall', 'all', 'default', 'NCCL_P2P_DISABLE=1')],
+        max_bytes=2**32, iters=50, warmup=10, copy_engine=False,
+        patterns=False, alpha_below=2**16, plateau_from=2**28),
+    't2pair': dict(series=[
+        ('all_reduce', 'pairs', 'default', ''),
+        ('alltoall', 'pairs', 'default', ''),
+        ('all_reduce', 'pairs', 'default', 'NCCL_P2P_DISABLE=1'),
+        ('alltoall', 'pairs', 'default', 'NCCL_P2P_DISABLE=1'),
+        ('all_reduce', 'pairs', 'default',
+         'NCCL_P2P_DISABLE=1 NCCL_SHM_USE_CUDA_MEMCPY=1')],
+        max_bytes=2**32, iters=50, warmup=10, copy_engine=False,
+        patterns=False, alpha_below=2**16, plateau_from=2**28)}
+
+_HW_P2P_TIMEOUTS = dict(p2p_test=300, capture=60, info=120)  # seconds
+
+_HW_CAPTURES = {
+    'topo': ['nvidia-smi', 'topo', '-m'],
+    'topo-p2p': ['nvidia-smi', 'topo', '-p2p', 'r'],
+    'numactl': ['numactl', '-H'],
+    'lspci': ['lspci', '-tv'],
+    'pcie': ['nvidia-smi', '--query-gpu=index,pci.bus_id,pcie.link.gen.max,'
+             'pcie.link.width.max', '--format=csv']}
+
+_HW_SAMPLES = {  # name: (file in tools/lm_data/hw/samples, source)
+    'nvswitch-node': ('doc_nvswitch_node_topo_m.txt',
+                      'https://github.com/NVIDIA/nccl-tests/issues/149'),
+    'bridged-workstation': ('doc_bridged_pair_topo_m.txt',
+                          'https://github.com/jax-ml/jax/issues/11478')}
+
+_HW_SAMPLE_DIR = os.path.join('..', 'tools', 'lm_data', 'hw', 'samples')
+
+def _hw_scrub(text):
+    """text without this host's name, IPv4 addresses or home paths.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    import platform
+    host = platform.node()
+    for name in {host, host.split('.')[0]} - {''}:
+        text = re.sub(rf'(?<![A-Za-z.-]){re.escape(name)}(?![\w.-])',
+                      '<host>', text)
+    text = re.sub(r'\b\d{1,3}(\.\d{1,3}){3}\b', '<ip>', text)
+    return re.sub(r'/home/[^/\s]+', '<path>', text)
+
+def _hw_capture_now(name):
+    """Text of capture `name` taken now (a sample: read from the repository),
+    or None where the command or file is missing or the command refused.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    if name in _HW_SAMPLES:
+        path = os.path.join(_HW_SAMPLE_DIR, _HW_SAMPLES[name][0])
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+    cmd = _HW_CAPTURES[name]
+    if shutil.which(cmd[0]) is None:
+        return None
+    run = d2l.hw_run(cmd, timeout_s=_HW_P2P_TIMEOUTS['capture'])
+    return None if run.refused else _hw_scrub(run.stdout)
+
+def _hw_capture_all():
+    """Every capture and sample (the box result's captures entry).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    return {name: _hw_capture_now(name) or ''
+            for name in (*_HW_CAPTURES, *_HW_SAMPLES)}
+
+def hw_capture(name):
+    """The text of a machine capture ('topo', 'topo-p2p', 'numactl',
+    'lspci', 'pcie'), taken now, or of a published sample
+    ('nvswitch-node', 'bridged-workstation'). Without the command (and for a
+    sample) the committed text of the box result is returned, with a
+    one-line note for a missing command.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    if name not in _HW_CAPTURES and name not in _HW_SAMPLES:
+        raise KeyError(f'unknown capture {name!r}')
+    if name in _HW_CAPTURES:
+        text = _hw_capture_now(name)
+        if text:
+            return text
+    elif 'box-p2p' in d2l._hw_regenerating():
+        return _hw_capture_now(name)
+    stored = d2l.hw_box_log('box-p2p', 'captures')
+    if name in _HW_CAPTURES:
+        print(f'{_HW_CAPTURES[name][0]} is not available here: the box\'s '
+              'committed capture')
+    return stored.get(name, '') if isinstance(stored, dict) else ''
+
+TopoMatrix = collections.namedtuple(
+    'TopoMatrix', ['labels', 'link', 'cpu_affinity', 'numa_affinity',
+                   'legend'])
+
+_TOPO_CELL = re.compile(r'X|OK|CNS|GNS|TNS|NS|U|SOC|SYS|NODE|PHB|PXB|PIX|'
+                        r'NV\d+')
+
+def parse_topo_matrix(text):
+    """The matrix of `nvidia-smi topo -m` or `topo -p2p r|w|n` as a
+    TopoMatrix: labels (GPU0..., NIC0... or mlx5_0...), link[i][j] (the
+    cell: X, NV12, PHB, NODE, SYS, ...; OK, CNS, ... for -p2p), cpu_affinity
+    and numa_affinity per label (None where the row has none) and the
+    legend ({code: meaning}). ANSI escapes and carriage returns are
+    stripped; labels are read from the row heads, so a header whose names
+    run together still parses.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    text = re.sub(r'\x1b\[[0-9;]*m', '', text).replace('\r', '')
+    rows = []
+    for line in text.splitlines():
+        cells = line.split()
+        if (len(cells) > 1 and not cells[0].endswith(':')
+                and _TOPO_CELL.fullmatch(cells[1])
+                and not _TOPO_CELL.fullmatch(cells[0])):
+            rows.append(cells)
+    if not rows:
+        raise ValueError('no topology rows found')
+    labels, n = [r[0] for r in rows], len(rows)
+    link, cpu, numa = [], [], []
+    for r in rows:
+        cells = r[1:1 + n]
+        if len(cells) != n or not all(_TOPO_CELL.fullmatch(c) for c in cells):
+            raise ValueError(f'row {r[0]} does not have {n} link cells')
+        link.append(cells)
+        rest = r[1 + n:]
+        cpu.append(rest[0] if rest else None)
+        numa.append(rest[1] if len(rest) > 1 and rest[1] != 'N/A' else None)
+    legend = {}
+    for line in text.split('Legend:', 1)[-1].splitlines():
+        m = re.match(r'\s+(\S+)\s+=\s+(.*\S)', line)
+        if m:
+            legend[m.group(1)] = m.group(2)
+    return TopoMatrix(labels, link, cpu, numa, legend)
+
+def parse_p2p(text):
+    """The matrices of cuda-samples' p2pBandwidthLatencyTest keyed by their
+    titles ('Unidirectional P2P=Disabled Bandwidth Matrix (GB/s)', ...;
+    the two blocks under a latency title get the suffix ' GPU' and ' CPU'),
+    each an n x n array.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    out, lines, i = {}, text.splitlines(), 0
+    is_row = lambda l: bool(l.split()) and l.split()[0].isdigit()
+    while i < len(lines):
+        title = lines[i].strip()
+        i += 1
+        if not title.endswith(('Matrix (GB/s)', 'Matrix (us)')):
+            continue
+        while i < len(lines):
+            head = lines[i].split()
+            if head and head[0] in ('D\\D', 'GPU', 'CPU'):
+                rows, i = [], i + 1
+                while i < len(lines) and is_row(lines[i]):
+                    rows.append([float(x) for x in lines[i].split()[1:]])
+                    i += 1
+                key = title if head[0] == 'D\\D' else f'{title} {head[0]}'
+                out[key] = np.array(rows)
+                if head[0] in ('D\\D', 'CPU'):
+                    break
+            elif lines[i].strip().endswith(('(GB/s)', '(us)')):
+                break
+            else:
+                i += 1
+    return out
+
+_NCCL_COLUMNS = ('size', 'count', 'dtype', 'redop', 'root', 'oop_us',
+                 'oop_algbw', 'oop_busbw', 'oop_wrong', 'ip_us', 'ip_algbw',
+                 'ip_busbw', 'ip_wrong')
+
+def parse_nccl_tests(text):
+    """The table of one nccl-tests run (v2.21/v2.22 column layout: size,
+    count, type, redop, root, then time, algbw, busbw and #wrong out of
+    place and in place) as a DataFrame with the columns _NCCL_COLUMNS;
+    '#' lines are skipped, #wrong is NaN when the run did not check
+    (-c 0). attrs: avg_busbw (GB/s) and the tool version. Another layout
+    raises ValueError.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    head = [l.split() for l in text.splitlines() if l.startswith('#')]
+    if not any('out-of-place' in h and 'in-place' in h for h in head) or \
+            not any(h[1:6] == ['size', 'count', 'type', 'redop', 'root']
+                    for h in head):
+        raise ValueError('not the nccl-tests v2.21/v2.22 column layout')
+    num = lambda x: float('nan') if x == 'N/A' else float(x)
+    rows = []
+    for line in text.splitlines():
+        cells = line.split()
+        if line.startswith('#') or len(cells) != 13 or not cells[0].isdigit():
+            continue
+        rows.append([int(cells[0]), int(cells[1]), cells[2], cells[3],
+                     int(cells[4]), *map(num, cells[5:13])])
+    df = pd.DataFrame(rows, columns=list(_NCCL_COLUMNS))
+    m = re.search(r'Avg bus bandwidth\s*:\s*([\d.]+)', text)
+    v = re.search(r'nccl-tests version (\S+)', text)
+    df.attrs.update(avg_busbw=float(m.group(1)) if m else None,
+                    version=v.group(1) if v else None)
+    return df
+
+def _link_name(row):
+    """'PCIe Gen 4 x16', 'NVLink 3 (A100 SXM)', ...
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    if row['link'] == 'PCIe':
+        return f"PCIe {row['generation']} x{int(row['lanes'])}"
+    return f"{row['link']} {row['generation']}"
+
+def links_table(show=True):
+    """The link classes of a server (the sourced table) with GB/s per
+    direction and both directions together, the PCIe rows computed (lanes x
+    GT/s x 128/130 / 8 for Gen 3 to 5, raw for Gen 6), indexed by name;
+    printed (name and the two rates) when show.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    df = d2l._hw_static('hw-links').copy()
+    pcie = df['link'] == 'PCIe'
+    coded = np.where(df['encoding'] == '128b/130b', 128 / 130, 1.0)
+    df.loc[pcie, 'gbs_per_dir'] = (df.lanes * df.rate_gts / 8 * coded)[pcie]
+    df.loc[pcie, 'gbs_bidir'] = 2 * df.loc[pcie, 'gbs_per_dir']
+    df.index = [_link_name(r) for _, r in df.iterrows()]
+    if show:
+        d2l.show_table(df[['gbs_per_dir', 'gbs_bidir']],
+                       digits={'gbs_per_dir': 1, 'gbs_bidir': 0}, width=79,
+                       headers={'gbs_per_dir': 'GB/s per direction',
+                                'gbs_bidir': 'both directions'})
+    return df
+
+_TOPO_LEVELS = (('PCIe switch', {'PIX', 'PXB'}),
+                ('host bridge', {'PIX', 'PXB', 'PHB'}),
+                ('CPU', {'PIX', 'PXB', 'PHB', 'NODE'}))
+
+def _topo_components(n, close):
+    """Groups of 0..n-1 joined by the pairs (i, j) with close(i, j).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    parent = list(range(n))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for i in range(n):
+        for j in range(i + 1, n):
+            if close(i, j):
+                parent[root(i)] = root(j)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(root(i), []).append(i)
+    return sorted(groups.values())
+
+def topo_graph(topo, links, nvlink='NVLink 3 (A100 SXM)',
+               bridge='NVLink bridge 3 (A100 PCIe)', pcie='PCIe Gen 4 x16'):
+    """A networkx graph of the machine that `topo` (parse_topo_matrix of
+    `nvidia-smi topo -m`) describes: device nodes (GPUs, NICs); PCIe
+    switch, host bridge and CPU nodes inferred from the relation codes; an
+    NVSwitch node when every GPU pair is NVLinked (row nvlink of `hw-links`),
+    else NVLink bridges between the pairs (row bridge). Edge attributes:
+    link (the links_table row) and gbs (GB/s per direction, NaN where no
+    datasheet gives one).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    import networkx as nx
+    lab, rel, n = topo.labels, topo.link, len(topo.labels)
+    gpus = [i for i in range(n) if lab[i].startswith('GPU')]
+    pcie_gbs = float(links.loc[pcie, 'gbs_per_dir'])
+    G = nx.Graph()
+    G.add_nodes_from(lab)
+    nv_pairs = [(i, j) for i in gpus for j in gpus
+                if i < j and rel[i][j].startswith('NV')]
+    fabric = len(gpus) > 1 and len(nv_pairs) == len(gpus) * (
+        len(gpus) - 1) // 2
+    row = links.loc[nvlink if fabric else bridge]
+    per_link = float(row.gbs_per_dir / row.lanes)  # GB/s per NVLink, one way
+    for i, j in nv_pairs:
+        lanes = int(rel[i][j][2:])
+        if fabric:  # every pair NVLinked: each GPU's links go to NVSwitch
+            G.add_edge(lab[i], 'NVSwitch', link=row.name,
+                       gbs=lanes * per_link)
+            G.add_edge(lab[j], 'NVSwitch', link=row.name,
+                       gbs=lanes * per_link)
+        else:
+            G.add_edge(lab[i], lab[j], link=row.name, gbs=lanes * per_link)
+    below = {i: lab[i] for i in range(n)}  # the node each device hangs from
+    for name, codes in _TOPO_LEVELS:
+        groups = _topo_components(n, lambda i, j: rel[i][j] in codes)
+        for gi, grp in enumerate(groups):
+            if len(grp) == 1 and name != 'CPU':
+                continue
+            numa = next((topo.numa_affinity[i] for i in grp
+                         if topo.numa_affinity[i] is not None), gi)
+            node = f'CPU {numa}' if name == 'CPU' else f'{name} {gi}'
+            for top in sorted({below[i] for i in grp}):
+                host = name == 'CPU' and top.startswith('host bridge')
+                G.add_edge(top, node, link='host fabric' if host else pcie,
+                           gbs=float('nan') if host else pcie_gbs)
+            for i in grp:
+                below[i] = node
+    cpus = sorted({below[i] for i in range(n)})
+    for a, b in zip(cpus, cpus[1:]):
+        G.add_edge(a, b, link='inter-socket', gbs=float('nan'))
+    return G
+
+def show_edges(G):
+    """The graph's edges as a table: from, to, link class, GB/s per
+    direction (empty where no datasheet gives one).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    rows = [dict(a=a, b=b, link=d['link'], gbs=d['gbs'])
+            for a, b, d in G.edges(data=True)]
+    d2l.show_table(pd.DataFrame(rows), digits={'gbs': 1}, width=79,
+                   headers={'a': 'from', 'b': 'to',
+                            'gbs': 'GB/s per direction'})
+
+def _pair_counts(topo):
+    """'28 NV12' style counts of the relation of every GPU pair.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    gpus = [i for i, l in enumerate(topo.labels) if l.startswith('GPU')]
+    counts = {}
+    for a in gpus:
+        for b in gpus:
+            if a < b:
+                c = topo.link[a][b]
+                counts[c] = counts.get(c, 0) + 1
+    return ', '.join(f'{v} {k}' for k, v in sorted(
+        counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+def show_topo(topo, p2p=None, samples=()):
+    """The GPU rows of a topology matrix beside the P2P read matrix (if
+    given), one line on CPU and NUMA affinity, and one line per
+    published sample (an hw_capture name): its GPUs, NICs and the
+    relation of every GPU pair.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    gpus = [i for i, l in enumerate(topo.labels) if l.startswith('GPU')]
+    names = [topo.labels[i] for i in gpus]
+    w = max(5, *(len(topo.link[i][j]) + 1 for i in gpus for j in gpus))
+    pw = 4 if p2p is None else max(4, *(len(c) + 1 for r in p2p.link
+                                        for c in r))
+    fmt = lambda cells, width: ''.join(f'{c:>{width}}' for c in cells)
+    gap = '' if p2p is None else '   '
+    print(f'{"":5}{"link (topo -m)":>{w * len(gpus)}}' + (
+        '' if p2p is None else f'{gap}{"P2P read":>{pw * len(gpus)}}'))
+    print(f'{"":5}{fmt(names, w)}' + (
+        '' if p2p is None else gap + fmt([n[3:] for n in names], pw)))
+    for i in gpus:
+        right = '' if p2p is None else gap + fmt(
+            [p2p.link[i][j] for j in gpus], pw)
+        print(f'{topo.labels[i]:5}{fmt([topo.link[i][j] for j in gpus], w)}'
+              + right)
+    cpu = {topo.cpu_affinity[i] for i in gpus}
+    numa = {topo.numa_affinity[i] for i in gpus}
+    if len(cpu) == 1 and len(numa) == 1:
+        print(f'every GPU: CPUs {cpu.pop()}, NUMA node {numa.pop()}')
+    else:
+        print('NUMA node: ' + ', '.join(
+            f'{topo.labels[i]} {topo.numa_affinity[i]}' for i in gpus))
+    if samples:
+        print('published samples (GitHub issues), not measured here:')
+    for name in samples:
+        s = parse_topo_matrix(hw_capture(name))
+        n_gpu = sum(l.startswith('GPU') for l in s.labels)
+        nics = len(s.labels) - n_gpu
+        print(f'  {name}: {n_gpu} GPUs' + (f', {nics} NICs' if nics else '')
+              + '; GPU pairs ' + _pair_counts(s))
+
+def _smi_relations():
+    """relation(i, j) between this process's GPUs i and j (torch indices),
+    read from `nvidia-smi topo -m` through the GPUs' UUIDs.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    topo = parse_topo_matrix(_hw_capture_now('topo') or '')
+    smi = {u: int(i) for i, u in d2l._hw_smi('--query-gpu=index,uuid')}
+    index = [topo.labels.index(f'GPU{smi[u]}')
+             for u in d2l._hw_visible_uuids()]
+    return lambda i, j: topo.link[index[i]][index[j]]
+
+def _placements(rel, n):
+    """{path: GPUs}: GPU 0 with its first partner in each relation class
+    (PHB, NODE, NV12, ...) and, with more than two GPUs, 'all'.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    out = {}
+    for j in range(1, n):
+        out.setdefault(rel(0, j), (0, j))
+    if n > 2:
+        out['all'] = tuple(range(n))
+    return out
+
+_NEAR = ('NV', 'PIX', 'PXB', 'PHB')  # relations below one host bridge
+
+def _bridge_pairs(rel, n):
+    """The groups of GPUs behind one host bridge (or closer), and the
+    concurrent copy patterns: two pairs each behind its own bridge, two
+    pairs across the bridges (both sources behind one bridge, both
+    targets behind the other) and one card sending to two.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    groups = _topo_components(n, lambda i, j: rel(i, j).startswith(_NEAR))
+    pats = {}
+    if len(groups) >= 2 and len(groups[0]) >= 2 and len(groups[1]) >= 2:
+        (a, b), (c, d) = groups[0][:2], groups[1][:2]
+        pats['two pairs, one bridge each'] = [(a, b), (c, d)]
+        pats['two pairs across the bridges'] = [(a, c), (b, d)]
+        pats['one card to two'] = [(a, b), (a, c)]
+    return [tuple(g) for g in groups], pats
+
+def _sync_pair(i, j):
+    torch.cuda.synchronize(i)
+    torch.cuda.synchronize(j)
+
+def _copies_for(seconds, target_s=0.05):
+    """Back-to-back copies that fill about target_s, one taking seconds.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    return max(1, int(target_s / max(seconds, 1e-9)))
+
+def _staged_copy_s(i, j, nbytes, copies=None, repeats=5):
+    """(median, MAD) seconds per copy_ of nbytes from GPU i to GPU j (wall
+    clock, both cards synchronized); copies per round from a timed warm-up
+    copy unless given.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    src = torch.ones(nbytes, dtype=torch.uint8, device=i)
+    dst = torch.empty(nbytes, dtype=torch.uint8, device=j)
+    dst.copy_(src)  # warm: the first copy sets up the staging path
+    _sync_pair(i, j)
+    t = time.perf_counter()
+    dst.copy_(src)
+    _sync_pair(i, j)
+    copies = copies or _copies_for(time.perf_counter() - t)
+    times = []
+    for _ in range(repeats):
+        t = time.perf_counter()
+        for _ in range(copies):
+            dst.copy_(src)
+        _sync_pair(i, j)
+        times.append((time.perf_counter() - t) / copies)
+    return d2l._hw_stats(times)
+
+def _concurrent_staged(flows, repeats=5, target_s=0.05):
+    """(median, MAD) seconds per round of the flows (src, dst, nbytes)
+    copying at once, each from its own stream and thread: the wall time
+    from the first start to the last finish over the round's back-to-back
+    copies (their number from one timed warm-up round).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    import threading
+    bufs = [(torch.ones(n, dtype=torch.uint8, device=i),
+             torch.empty(n, dtype=torch.uint8, device=j))
+            for i, j, n in flows]
+
+    def once(copies):
+        barrier, spans = threading.Barrier(len(flows)), [None] * len(flows)
+
+        def work(f):
+            (i, j, _), (src, dst) = flows[f], bufs[f]
+            with torch.cuda.device(i), torch.cuda.stream(
+                    torch.cuda.Stream(i)):
+                dst.copy_(src)
+                _sync_pair(i, j)
+                barrier.wait()
+                t = time.perf_counter()
+                for _ in range(copies):
+                    dst.copy_(src)
+                _sync_pair(i, j)
+                spans[f] = (t, time.perf_counter())
+        threads = [threading.Thread(target=work, args=(f,))
+                   for f in range(len(flows))]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        return (max(b for _, b in spans) - min(a for a, _ in spans)) / copies
+    copies = _copies_for(once(1), target_s)
+    return d2l._hw_stats([once(copies) for _ in range(repeats)])
+
+def _concurrent_gbs(pairs, nbytes):
+    """(median, MAD) aggregate GB/s of the pairs (src, dst) copying nbytes
+    each at once.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    s, mad = _concurrent_staged([(a, b, nbytes) for a, b in pairs])
+    gbs = len(pairs) * nbytes / s / 1e9
+    return gbs, gbs * mad / s
+
+def _p2p_test():
+    """(parsed matrices, raw text) of p2pBandwidthLatencyTest, or ({}, '')
+    without the binary.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    exe = d2l.hw_bin('p2pBandwidthLatencyTest')
+    if exe is None:
+        return {}, ''
+    run = d2l.hw_run([exe], timeout_s=_HW_P2P_TIMEOUTS['p2p_test'])
+    return (parse_p2p(run.stdout) if not run.refused else {},
+            _hw_scrub(run.stdout))
+
+def _gpu_matrix_compute(nbytes, lat_bytes=4):
+    n = torch.cuda.device_count()
+    if n < 2:
+        raise RuntimeError('the GPU matrix needs two GPUs or more')
+    rel = _smi_relations()
+    gbs, mad = np.full((n, n), np.nan), np.full((n, n), np.nan)
+    lat = np.full((n, n), np.nan)
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                t, m = _staged_copy_s(i, j, nbytes)
+                gbs[i, j], mad[i, j] = nbytes / t / 1e9, m / t
+                lat[i, j] = _staged_copy_s(i, j, lat_bytes, 100)[0] * 1e6
+    groups, pats = _bridge_pairs(rel, n)
+    conc = pd.DataFrame([
+        dict(pattern=k, pairs=', '.join(f'{a}->{b}' for a, b in v),
+             gbs=s[0], mad_gbs=s[1])
+        for k, v in pats.items() for s in [_concurrent_gbs(v, nbytes)]])
+    peer = np.array([[int(i != j and torch.cuda.can_device_access_peer(i, j))
+                      for j in range(n)] for i in range(n)])
+    p2p, raw = _p2p_test()
+    return dict(gbs=gbs, mad_rel=mad, lat_us=lat, peer=peer,
+                relation=[[rel(i, j) if i != j else 'X' for j in range(n)]
+                          for i in range(n)],
+                groups=groups, concurrent=conc, p2p_test=p2p,
+                p2p_test_raw=raw, nbytes=nbytes, lat_bytes=lat_bytes)
+
+def _offdiag(m):
+    m = np.asarray(m, dtype=float)
+    return m[~np.eye(len(m), dtype=bool)]
+
+def _by_relation(r):
+    """{relation: median GB/s} of the copies of a GPU matrix.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    rel, gbs = np.array(r['relation']), np.asarray(r['gbs'], dtype=float)
+    off = ~np.eye(len(gbs), dtype=bool)
+    return {c: float(np.median(gbs[off & (rel == c)]))
+            for c in sorted(set(rel[off]))}
+
+def _show_gpu_matrix(r):
+    lat = _offdiag(r['lat_us'])
+    peer = 'refused' if not _offdiag(r['peer']).any() else 'available'
+    print(f"peer access between the GPUs: {peer}")
+    print(f"{d2l._hw_bytes(r['nbytes'])} copies GPU to GPU, median: "
+          + ', '.join(f'{c} pairs {v:.1f} GB/s'
+                      for c, v in _by_relation(r).items()))
+    print(f"{r['lat_bytes']} B copies: {lat.min():.0f}-{lat.max():.0f} us")
+    for _, c in r['concurrent'].iterrows():
+        print(f'{c.pattern} ({c.pairs}): {c.gbs:.0f} GB/s together')
+    test = r['p2p_test'].get('Unidirectional P2P=Disabled Bandwidth Matrix '
+                             '(GB/s)')
+    if test is not None:
+        t = _offdiag(test)
+        print(f'p2pBandwidthLatencyTest (P2P disabled): {t.min():.0f}-'
+              f'{t.max():.0f} GB/s')
+
+def plot_gpu_matrix(mat):
+    """The GB/s of the copies between every ordered pair of GPUs as a heat
+    map, each cell labelled with its rate and the pair's relation
+    (nvidia-smi topo -m); the diagonal is empty.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    gbs = np.asarray(mat['gbs'], dtype=float)
+    n = len(gbs)
+    d2l.use_svg_display()
+    fig, ax = d2l.plt.subplots(figsize=(3.6, 2.8))
+    im = ax.imshow(np.ma.masked_invalid(gbs), cmap='Reds', vmin=0,
+                   vmax=2 * np.nanmax(gbs))  # mid tones: black labels read
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                ax.text(j, i, f"{gbs[i, j]:.1f}\n{mat['relation'][i][j]}",
+                        ha='center', va='center', fontsize=9,
+                        color='black')
+    ax.set_xticks(range(n))
+    ax.set_yticks(range(n))
+    ax.set_xlabel('to GPU')
+    ax.set_ylabel('from GPU')
+    fig.colorbar(im, ax=ax, label='GB/s')
+
+def _gpu_matrix_live(r, same):
+    n = torch.cuda.device_count()
+    if n < 2:
+        return 'needs two GPUs: the committed box run is shown'
+    rel = _smi_relations()
+    pairs = [(0, 1)] + [(0, j) for j in range(2, n)
+                        if rel(0, j) != rel(0, 1)][:1]
+    pairs = [(i, j) for i, j in pairs if max(i, j) < len(r['relation'])
+             and rel(i, j) == r['relation'][i][j]]
+    if not pairs:
+        return 'no pair of the committed relation classes here'
+    nbytes = int(r['nbytes'])
+    pts = []
+    for i, j in pairs:
+        t = _staged_copy_s(i, j, nbytes)[0]
+        pts.append((f'{i}->{j}', r['gbs'][i][j], nbytes / t / 1e9,
+                    r['mad_rel'][i][j]))
+    return d2l._hw_agreement(pts, same, 'GB/s')
+
+def hw_gpu_matrix(nbytes=2**28):
+    """GB/s of nbytes copies and microseconds of 4-byte copies between
+    every ordered pair of GPUs (copy_ between devices; without peer access
+    the driver stages them through host memory), the concurrent pairs, the
+    bridge groups and p2pBandwidthLatencyTest's matrices. It needs every
+    GPU of the host; a normal run shows the committed box result and
+    re-measures two pairs.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    return d2l._hw_result('box-p2p', lambda: _gpu_matrix_compute(nbytes),
+                          dict(nbytes=nbytes), entry='gpu-matrix',
+                          live_check=_gpu_matrix_live,
+                          show=_show_gpu_matrix, live_label='two pairs')
+
+def _pattern_flows(groups, pattern, S):
+    """The flows (src, dst, bytes) of pattern on S bytes per GPU, the ring
+    in the groups' order (as tree_link_loads routes them).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    gpus = [i for grp in groups for i in grp]
+    k = len(gpus)
+    if pattern == 'alltoall':
+        return [(i, j, S // k) for i in gpus for j in gpus if i != j]
+    return [(i, j, 2 * (k - 1) * S // k)
+            for i, j in zip(gpus, gpus[1:] + gpus[:1])]
+
+def _patterns_compute(S):
+    n = torch.cuda.device_count()
+    groups, _ = _bridge_pairs(_smi_relations(), n)
+    rows = []
+    for p in ('alltoall', 'allreduce'):
+        flows = _pattern_flows(groups, p, S)
+        s, mad = _concurrent_staged(flows)
+        rows.append(dict(pattern=p, flows=len(flows), bytes=flows[0][2],
+                         seconds=s, mad_rel=mad / s,
+                         gbs=sum(f[2] for f in flows) / s / 1e9))
+    return pd.DataFrame(rows).set_index('pattern')
+
+def _patterns_live(r, same):
+    n = torch.cuda.device_count()
+    groups, _ = _bridge_pairs(_smi_relations(), n) if n > 1 else ([], {})
+    if sum(map(len, groups)) != int(r.flows['allreduce']):
+        return 'needs the committed run\'s GPUs: the box run is shown'
+    flows = _pattern_flows(groups, 'alltoall', int(r.attrs['S']))
+    s = _concurrent_staged(flows)[0]
+    return d2l._hw_agreement([('all-to-all', r.seconds['alltoall'] * 1e3,
+                               s * 1e3, r.mad_rel['alltoall'])], same, 'ms')
+
+def hw_staged_patterns(S=2**28):
+    """The two patterns of derivation D2 on S bytes per GPU as concurrent
+    staged copies (copy_ between devices, one thread and stream per flow):
+    the all-to-all (k (k - 1) flows of S / k) and the ring all-reduce (k
+    flows of 2 (k - 1) S / k, in the order of the bridge groups). A table
+    by pattern: flows, bytes per flow, seconds per round, its relative
+    MAD and the aggregate GB/s. It needs every GPU of the host; a normal
+    run shows the committed box result and re-runs the all-to-all.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    def compute():
+        out = _patterns_compute(S)
+        out.attrs['S'] = S
+        return out
+    return d2l._hw_result('box-p2p', compute, dict(S=S), entry='patterns',
+                          live_check=_patterns_live, live_label='all-to-all')
+
+def _gpu_env(gpus, env=''):
+    """The environment of a child process on this process's GPUs `gpus`
+    (by UUID) with the variables of env ('A=1 B=2').
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    uuids = d2l._hw_visible_uuids()
+    out = dict(CUDA_VISIBLE_DEVICES=','.join(uuids[i] for i in gpus),
+               NCCL_DEBUG='WARN')
+    out.update(kv.split('=', 1) for kv in env.split())
+    return out
+
+def _sweep_timeout(max_bytes, iters, warmup, min_rate=0.5e9):
+    """Five times the expected seconds of a sweep up to max_bytes (sizes
+    doubling, so their sum is about 2 max_bytes, at min_rate bytes/s,
+    plus a few seconds of setup), at least 60 s.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    expected = 5 + (iters + warmup) * 2 * max_bytes / min_rate
+    return max(60.0, 5 * expected)
+
+_TORCH_SWEEP = '''
+import json, os, sys, time, torch, torch.distributed as dist
+op, sizes, iters, warmup, backend = (sys.argv[1], json.loads(sys.argv[2]),
+                                     int(sys.argv[3]), int(sys.argv[4]),
+                                     sys.argv[5])
+k = int(os.environ['WORLD_SIZE'])
+if backend == 'nccl':
+    dev = torch.device('cuda', int(os.environ['LOCAL_RANK']))
+    torch.cuda.set_device(dev)
+    dist.init_process_group(backend, device_id=dev)
+else:
+    dev = torch.device('cpu')
+    dist.init_process_group(backend)
+sync = torch.cuda.synchronize if backend == 'nccl' else (lambda: None)
+if backend == 'gloo':  # settle: the first barrier, then 200 calls
+    dist.barrier()
+    x = torch.ones(max(sizes[0] // 4 // k, 1) * k)
+    for _ in range(200):
+        dist.all_reduce(x)
+for size in sizes:
+    n = max(size // 4 // k, 1) * k  # float32 elements, a multiple of k
+    x, y = torch.ones(n, device=dev), torch.empty(n, device=dev)
+    part = torch.empty(n // k, device=dev)
+    run = {'all_reduce': lambda: dist.all_reduce(x),
+           'all_gather': lambda: dist.all_gather_into_tensor(y, part),
+           'reduce_scatter': lambda: dist.reduce_scatter_tensor(part, x),
+           'alltoall': lambda: dist.all_to_all_single(y, x)}[op]
+    for _ in range(warmup):
+        run()
+    sync()
+    dist.barrier()
+    t = time.perf_counter()
+    for _ in range(iters):
+        run()
+    sync()
+    t = torch.tensor([(time.perf_counter() - t) / iters], device=dev)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    if dist.get_rank() == 0:
+        print(json.dumps(dict(size=4 * n, time_us=t.item() * 1e6)),
+              flush=True)
+dist.destroy_process_group()
+'''
+
+def _kill_workers(script):
+    """SIGKILL every process of this user running script: torchrun starts
+    its workers in sessions of their own, so killing torchrun's process
+    group at a timeout leaves them running.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    import signal
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                args = f.read().split(b'\0')
+            if script.encode() in args and os.stat(f'/proc/{pid}').st_uid \
+                    == os.getuid():
+                os.kill(int(pid), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+def _torchrun_sweep(op, k, sizes, iters, warmup, env, timeout_s,
+                    backend='nccl'):
+    """(rows, HWRun) of the torch.distributed sweep in k torchrun
+    processes: d2l.torchrun's command line through hw_run, so that it has
+    a timeout of its own; the workers' output goes to files (--redirects
+    3), and a timeout kills them too. backend 'gloo' runs CPU ranks in
+    sec_lm_networks' _gloo_env, with env added on top (_GLOO_PIN, first in
+    the script, pins those ranks). A gloo group's first barrier slows its
+    next 50-100 small all-reduces about twofold on four ranks of the build
+    box (a pause does not help; two ranks show none), and the sweep's first
+    barrier sits between the first size's warm-up and its timed calls, so
+    the gloo path takes that barrier and 200 all-reduces of the first size
+    before the sweep.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    if backend == 'gloo':
+        env = dict(d2l._gloo_env(), **env)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'sweep.py')
+        with open(path, 'w') as f:
+            f.write(d2l._GLOO_PIN + _TORCH_SWEEP)
+        launcher = os.path.join(os.path.dirname(sys.executable), 'torchrun')
+        try:
+            run = d2l.hw_run(
+                [launcher, '--standalone', f'--nproc-per-node={k}',
+                 '--log-dir', tmp, '--redirects', '3', path, op,
+                 json.dumps(list(sizes)), iters, warmup, backend],
+                timeout_s=timeout_s, env=env)
+        finally:
+            _kill_workers(path)
+        logs = glob.glob(os.path.join(tmp, '*', 'attempt_0', '0',
+                                      'stdout.log'))
+        lines = open(logs[0]).read().splitlines() if logs else []
+    return [json.loads(l) for l in lines if l.startswith('{')], run
+
+def _rows_from_times(rows, op, k):
+    """nccl-tests columns from (size, time_us) rows (out of place only).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    df = pd.DataFrame(rows, columns=['size', 'time_us'])
+    out = pd.DataFrame({c: np.nan for c in _NCCL_COLUMNS}, index=df.index)
+    out['size'], out['count'] = df['size'], df['size'] // 4
+    out['dtype'], out['redop'], out['root'] = 'float', 'sum', -1
+    out['oop_us'] = df.time_us
+    out['oop_algbw'] = df['size'] / df.time_us / 1e3
+    out['oop_busbw'] = out.oop_algbw * d2l.nccl_busbw_factor(op, k)
+    return out
+
+def nccl_sweep(op, gpus, env='', max_bytes=2**28, timeout_s=None,
+               min_bytes=8, iters=20, warmup=5, algo='default'):
+    """One sweep of the collective op ('all_reduce', 'all_gather',
+    'reduce_scatter', 'alltoall') on this process's GPUs `gpus`, message
+    sizes min_bytes to max_bytes in factors of 2: nccl-tests' table
+    (parse_nccl_tests columns), or the torch.distributed fallback's with
+    the same columns. env adds variables ('NCCL_P2P_DISABLE=1'); algo
+    other than 'default' sets NCCL_ALGO. attrs: tool, cmd, env, raw output
+    and refused (why) for a run that timed out or failed, whose table is
+    empty.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    timeout_s = timeout_s or _sweep_timeout(max_bytes, iters, warmup)
+    if algo != 'default':
+        env = f'{env} NCCL_ALGO={algo}'.strip()
+    child = _gpu_env(gpus, env)
+    k, exe = len(gpus), d2l.hw_bin(f'{op}_perf')
+    if exe is not None:
+        cmd = [exe, '-b', min_bytes, '-e', max_bytes, '-f', 2, '-g', k,
+               '-w', warmup, '-n', iters, '-c', 0]
+        run = d2l.hw_run(cmd, timeout_s=timeout_s,
+                         env=d2l._nccl_tests_env(child))
+        df = (parse_nccl_tests(run.stdout) if not run.refused
+              else pd.DataFrame(columns=list(_NCCL_COLUMNS)))
+        tool = f"nccl-tests {df.attrs.get('version')}"
+    else:
+        sizes = [int(min_bytes * 2**i) for i in range(
+            int(round(math.log2(max_bytes / min_bytes))) + 1)]
+        rows, run = _torchrun_sweep(op, k, sizes, iters, warmup, child,
+                                    timeout_s)
+        df, tool = _rows_from_times(rows, op, k), 'torch.distributed'
+    df.attrs.update(tool=tool, env=env, refused=run.refused,
+                    cmd=' '.join(os.path.basename(str(c)) for c in run.cmd),
+                    raw=_hw_scrub(run.stdout))
+    return df
+
+def _nccl_info(gpus):
+    """NCCL's account of one small all-reduce on gpus (NCCL_DEBUG=INFO):
+    its version and the transports between the cards ('SHM/direct/direct',
+    'P2P/CUMEM', ...), with the transport lines, scrubbed.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    exe = d2l.hw_bin('all_reduce_perf')
+    if exe is None:
+        return dict(version='.'.join(map(str, torch.cuda.nccl.version())),
+                    transports=[], lines=[])
+    env = dict(_gpu_env(gpus), NCCL_DEBUG='INFO')
+    run = d2l.hw_run([exe, '-b', 8, '-e', 8, '-g', len(gpus), '-n', 1,
+                      '-w', 1, '-c', 0], timeout_s=_HW_P2P_TIMEOUTS['info'],
+                     env=d2l._nccl_tests_env(env))
+    lines = [_hw_scrub(l[l.index('NCCL INFO'):])  # no host:pid:tid prefix
+             for l in run.stdout.splitlines()
+             if 'NCCL INFO' in l and (' via ' in l or 'NCCL version' in l)]
+    ver = next((re.search(r'NCCL version (\S+)', l).group(1) for l in lines
+                if 'NCCL version' in l), None)
+    via = sorted({l.split(' via ')[1].strip() for l in lines if ' via ' in l})
+    return dict(version=ver, transports=via, lines=lines[:40])
+
+def _write_raw(name, text):
+    """Keep a tool's raw output with a box-p2p regeneration (raw/<name>.txt
+    in its folder); nothing outside one.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    if 'box-p2p' not in d2l._hw_regenerating():
+        return
+    folder = os.path.join(d2l._hw_regen_dir('box-p2p'), 'raw')
+    os.makedirs(folder, exist_ok=True)
+    safe = re.sub(r'[^A-Za-z0-9_.=-]+', '_', name)
+    with open(os.path.join(folder, f'{safe}.txt'), 'w') as f:
+        f.write(text)
+
+def _p2p_check(config):
+    if (os.environ.get('D2L_HW_CONFIG') or 'box') != config:
+        raise ValueError(f'config {config!r} needs D2L_HW_CONFIG={config} '
+                         '(tools/hw_regen.py --config)')
+    if config != 'box':  # the campaign's GPUs, count and link
+        d2l._hw_check_hardware('box-p2p', config)
+        return
+    n = torch.cuda.device_count()
+    if n < 2:
+        raise RuntimeError(f'box-p2p needs 2 GPUs, not {n}')
+    host = len(d2l._hw_smi('--query-gpu=index'))
+    if n != host:
+        raise RuntimeError(f'the box result needs every GPU of the host '
+                           f'({host}), not {n}: lock them all')
+
+def _nccl_compute(config):
+    spec, n = _HW_P2P[config], torch.cuda.device_count()
+    places = _placements(_smi_relations(), n)
+    frames = []
+    for op, place, algo, env in spec['series']:
+        if place == 'pairs':
+            todo = {p: g for p, g in places.items() if p != 'all'}
+        elif place == 'all':
+            todo = {'all': tuple(range(n))}
+        else:
+            todo = {f'first {place}': tuple(range(place))}
+        for path, gpus in todo.items():
+            df = nccl_sweep(op, gpus, env=env, algo=algo,
+                            max_bytes=spec['max_bytes'], iters=spec['iters'],
+                            warmup=spec['warmup'])
+            _write_raw(f'{op}-g{len(gpus)}-{path}-{algo}'
+                       + (f'-{env}' if env else ''), df.attrs['raw'])
+            frames.append(df.assign(op=op, g=len(gpus), path=path,
+                                    algo=algo, env=env,
+                                    gpus=','.join(map(str, gpus))))
+    out = pd.concat(frames, ignore_index=True)
+    info = {path: _nccl_info(gpus) for path, gpus in places.items()}
+    out.attrs.update(tool=frames[0].attrs['tool'], info=info,
+                     nccl=next(iter(info.values()))['version'],
+                     max_bytes=spec['max_bytes'],
+                     alpha_below=spec['alpha_below'],
+                     plateau_from=spec['plateau_from'])
+    return out
+
+def _show_nccl(nccl):
+    via = sorted({t for i in nccl.attrs.get('info', {}).values()
+                  for t in i['transports']})
+    version = str(nccl.attrs.get('nccl')).split('+')[0]  # no '+cuda12.9'
+    print(f"{nccl.attrs.get('tool')}, NCCL {version}; transport between "
+          f"the cards: {', '.join(via) or 'not recorded'}")
+
+def busbw_at(nccl, op, path='all', size=None, algo='default', env=''):
+    """Bus bandwidth (GB/s) of one row of a sweep table: op on placement
+    path at message size (bytes; None: the largest).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    size = int(nccl['size'].max()) if size is None else size
+    return _busbw_at(nccl, op, path, size, algo, env)[0]
+
+def _busbw_at(nccl, op, path, size, algo='default', env=''):
+    """(busbw GB/s, relative spread between processes) of one row.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    hit = ((nccl.op == op) & (nccl.path == path) & (nccl.algo == algo)
+           & (nccl.env == env) & (nccl['size'] == size))
+    i = int(np.flatnonzero(hit.to_numpy())[0])
+    return float(nccl.oop_busbw.iloc[i]), d2l._spread(nccl, 'oop_busbw', i,
+                                                      0.05)
+
+def _nccl_live(r, same):
+    n = torch.cuda.device_count()
+    if n < 2:
+        return 'needs two GPUs: the committed box run is shown'
+    places, size = _placements(_smi_relations(), n), int(r.attrs['max_bytes'])
+    pts = []
+    for path in (next(iter(places)), 'all'):
+        if path not in places or path not in set(r.path):
+            continue
+        gpus = places[path]
+        if len(gpus) != int(r.g[r.path == path].iloc[0]):
+            continue  # another machine: not the committed placement
+        live = nccl_sweep('all_reduce', gpus, max_bytes=size)
+        if live.empty:
+            return f"all_reduce g = {len(gpus)}: {live.attrs['refused']}"
+        committed, noise = _busbw_at(r, 'all_reduce', path, size)
+        pts.append((f'g = {len(gpus)} {path}', committed,
+                    float(live.oop_busbw.iloc[-1]), noise))
+    return (d2l._hw_agreement(pts, same, 'GB/s busbw') if pts else
+            'no placement of the committed run on this machine')
+
+def nccl_sweeps(config='box'):
+    """The NCCL sweeps of one configuration of _HW_P2P (the box: all-reduce
+    and all-to-all on a pair behind one host bridge, a pair across the two
+    bridges and all cards; all-gather and reduce-scatter on all cards;
+    all-reduce with NCCL_ALGO=Ring), with NCCL's transports. One long
+    table: op, g, path, algo, env, gpus and nccl-tests' columns. It needs
+    every GPU of the host; a normal run shows the committed box result and
+    re-runs the all-reduce on one pair and on all cards.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    spec = _HW_P2P[config]
+    return d2l._hw_result('box-p2p', lambda: _nccl_compute(config),
+                          dict(config=config, series=spec['series'],
+                               max_bytes=spec['max_bytes'],
+                               iters=spec['iters'], warmup=spec['warmup']),
+                          entry='nccl', live_check=_nccl_live,
+                          show=_show_nccl, live_label='all-reduce')
+
+def _host_link_beta(log):
+    """The pinned host-to-device plateau (bytes/s) of sec_lm_memory_tiers'
+    committed host-link sweep, or None while it is absent.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    h2d = log.get('h2d') if isinstance(log, dict) else None
+    if h2d is None or h2d.empty:
+        return None
+    return float(d2l.fit_h2d(h2d).loc[('pinned', 'h2d'), 'beta'])
+
+_OP_NAME = {'all_reduce': 'all-reduce', 'alltoall': 'all-to-all',
+            'all_gather': 'all-gather', 'reduce_scatter': 'reduce-scatter'}
+
+def plot_nccl(nccl, host_link=None):
+    """Bus bandwidth against message size, NCCL's default algorithm: the
+    all-reduce on every placement and the all-to-all on all cards; dashed,
+    one pinned host-to-device copy (host_link: sec_lm_memory_tiers'
+    committed result, a line saying so while it is absent).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    d = nccl[(nccl.algo == 'default') & (nccl.env == '') & (nccl['size'] > 0)]
+    X, Y, legend = [], [], []
+    for op in ('all_reduce', 'alltoall'):
+        for (path, g), s in d[d.op == op].groupby(['path', 'g'], sort=False):
+            if op != 'all_reduce' and path != 'all':
+                continue
+            X.append(s['size'].to_numpy())  # busbw from the times: the
+            Y.append(s['size'].to_numpy() / s.oop_us.to_numpy() / 1e3
+                     * d2l.nccl_busbw_factor(op, g))  # printed 0.00 is 0
+            legend.append(f"{_OP_NAME[op]}, g = {g}"
+                          + ('' if path == 'all' else f', {path}'))
+    beta = _host_link_beta(host_link)
+    if beta is None:
+        print('pinned host copy: sec_lm_memory_tiers\' result is not '
+              'committed yet')
+    else:
+        X.append(np.array([X[0][0], X[0][-1]]))
+        Y.append(np.array([beta, beta]) / 1e9)
+        legend.append('pinned host copy')
+    d2l.plot(X, Y, xlabel='message size (bytes)',
+             ylabel='bus bandwidth (GB/s)', legend=legend, xscale='log',
+             yscale='log', figsize=(5, 2.8), legend_loc='outside',
+             fmts=('-', 'm-', 'g-', 'r-.', 'k--'))
+
+def _ring_steps(op, k):
+    """Messages each GPU sends in a ring (direct for all-to-all).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    return 2 * (k - 1) if op.replace('_', '') == 'allreduce' else k - 1
+
+def _two_regimes(s, t, alpha_below, plateau_from):
+    """(alpha, B): alpha (s) from fit_alpha_beta on the messages of at most
+    alpha_below bytes, B (bytes/s, algorithm bandwidth) the median rate of
+    the messages of at least plateau_from bytes.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    small, big = s <= alpha_below, s >= plateau_from
+    if small.sum() < 2 or not big.any():
+        raise ValueError(f'a sweep needs two sizes up to {alpha_below} B '
+                         f'and one from {plateau_from} B')
+    alpha = d2l.fit_alpha_beta(s[small], t[small])[0]
+    return alpha, float(np.median(s[big] / t[big]))
+
+def _t_interval(est, x, level=0.95):
+    """(lo, hi): est plus and minus Student t times the standard error of
+    the per-process estimates x; NaN with fewer than two.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    x = np.asarray(x, dtype=float)
+    if len(x) < 2:
+        return float('nan'), float('nan')
+    from scipy import stats
+    half = (stats.t.ppf((1 + level) / 2, len(x) - 1) * x.std(ddof=1)
+            / math.sqrt(len(x)))
+    return float(est - half), float(est + half)
+
+def fit_collectives(nccl, algo='default', env='', alpha_below=None,
+                    plateau_from=None):
+    """alpha (s) and beta (bytes/s per link, bus-bandwidth convention) per
+    (op, g, path) of a sweep table (nccl_sweeps), of a campaign log
+    holding one ('nccl'), or for a pending campaign log an empty table
+    whose attrs['status'] is the log's status line. Two regimes: alpha
+    from the messages up to alpha_below bytes, beta from those of
+    plateau_from bytes and more (None: the sweep's configuration, else 64
+    KiB and 4 MiB); 95% intervals over the regeneration's processes;
+    n_half (message bytes), alpha_step, beta_fit, resid_rel, n_points.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    if isinstance(nccl, d2l.CampaignPending):
+        out = d2l._hw_pending(nccl.name)
+        out.attrs['status'] = d2l.hw_status_line(nccl)
+        return out
+    if isinstance(nccl, dict):
+        nccl = nccl['nccl']
+    if nccl.empty:
+        return d2l._hw_pending('nccl')
+    alpha_below = alpha_below or nccl.attrs.get('alpha_below', 2**16)
+    plateau_from = plateau_from or nccl.attrs.get('plateau_from', 2**22)
+    procs = np.asarray(nccl.attrs.get('proc_us', []), dtype=float)
+    keep = ((nccl.algo == algo) & (nccl.env == env)
+            & (nccl['size'] > 0)).to_numpy()
+    rows = {}
+    for (op, g, path), x in nccl[keep].groupby(['op', 'g', 'path'],
+                                               sort=False):
+        s, t = x['size'].to_numpy(float), x.oop_us.to_numpy() / 1e6
+        phi = d2l.nccl_busbw_factor(op, int(g))
+        alpha, B = _two_regimes(s, t, alpha_below, plateau_from)
+        pos = nccl.index.get_indexer(x.index)
+        per = [_two_regimes(s, p[pos] / 1e6, alpha_below, plateau_from)
+               for p in procs]
+        a_lo, a_hi = _t_interval(alpha, [a for a, _ in per])
+        b_lo, b_hi = _t_interval(phi * B, [phi * b for _, b in per])
+        rows[(op, int(g), path)] = dict(
+            alpha=alpha, alpha_lo=a_lo, alpha_hi=a_hi, beta=phi * B,
+            beta_lo=b_lo, beta_hi=b_hi,
+            beta_fit=phi * d2l.fit_alpha_beta(s, t)[1], n_half=alpha * B,
+            alpha_step=alpha / _ring_steps(op, int(g)),
+            resid_rel=float(np.median(np.abs(t - alpha - s / B) / t)),
+            n_points=len(s), algo=algo, env=env)
+    out = pd.DataFrame.from_dict(rows, orient='index')
+    out.index = pd.MultiIndex.from_tuples(out.index, names=['op', 'g', 'path'])
+    out = out.sort_index()
+    out.attrs.update(tool=nccl.attrs.get('tool'), nccl=nccl.attrs.get('nccl'),
+                     alpha_below=int(alpha_below),
+                     plateau_from=int(plateau_from),
+                     n_proc=len(procs) or nccl.attrs.get('n_proc', 1))
+    return out
+
+def show_fits(ab, max_rows=10):
+    """The fits as the text reads them: op, g, path, alpha (us), beta
+    (GB/s) with its 95% interval over the processes ('-' with one), n_1/2
+    (KiB), and the NODE and PHB two-card all-reduce compared in one
+    sentence when both were fitted; for a pending log its status line.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    if ab.empty:
+        print(ab.attrs.get('status') or ab.attrs.get('label', 'no fits'))
+        return
+    ci = lambda lo, hi: ('-' if np.isnan(lo) else
+                         f'{lo / 1e9:.2f}-{hi / 1e9:.2f}')
+    show = pd.DataFrame({
+        'op': [_OP_NAME.get(i[0], i[0]) for i in ab.index],
+        'g': [i[1] for i in ab.index],
+        'path': [i[2] for i in ab.index],
+        'alpha (us)': ab.alpha.to_numpy() * 1e6,
+        'beta (GB/s)': ab.beta.to_numpy() / 1e9,
+        '95% interval': [ci(lo, hi) for lo, hi in zip(ab.beta_lo,
+                                                      ab.beta_hi)],
+        'n_1/2 (KiB)': ab.n_half.to_numpy() / 2**10})
+    d2l.show_table(show, digits={'alpha (us)': 0, 'beta (GB/s)': 2,
+                                 'n_1/2 (KiB)': 0}, max_rows=max_rows,
+                   width=79)
+    pairs = _pair_paths_line(ab)
+    if pairs:
+        _say(pairs)  # collectives-lib's wrapper, at 79 columns
+
+def _pair_paths_line(ab):
+    """The two-card all-reduce across the host bridges (NODE) and behind
+    one (PHB) in one sentence: both betas, their ratio, and whether their
+    95% intervals are disjoint; None unless the fits hold both pairs.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    keys = [('all_reduce', 2, path) for path in ('NODE', 'PHB')]
+    if not all(k in ab.index for k in keys):
+        return None
+    node, phb = (ab.loc[k] for k in keys)
+    if np.isnan([node.beta_lo, phb.beta_lo]).any():
+        apart = 'no intervals (one process)'
+    elif node.beta_lo > phb.beta_hi or phb.beta_lo > node.beta_hi:
+        apart = 'intervals disjoint'
+    else:
+        apart = 'intervals overlap'
+    return (f'two-card all-reduce: across the host bridges (NODE) '
+            f'{node.beta / 1e9:.1f} GB/s, behind one bridge (PHB) '
+            f'{phb.beta / 1e9:.1f} GB/s ({node.beta / phb.beta:.1f}x; '
+            f'{apart})')
+
+_A2A_OP = {'alltoall': 'all_to_all'}  # alpha_beta.json's operation names
+
+def _transport(info):
+    """'shm', 'p2p', 'nvls' or 'net' from an _nccl_info record.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    via = ' '.join((info or {}).get('transports', []))
+    for key, name in (('NVLS', 'nvls'), ('P2P', 'p2p'), ('NET', 'net'),
+                      ('SHM', 'shm')):
+        if key in via:
+            return name
+    return None
+
+def _p2p_off(env):
+    return 'NCCL_P2P_DISABLE=1' in (env or '').split()
+
+def _record_link(gpus, mat, env=''):
+    """alpha_beta.json's link of a placement (GPU indices of the GPU
+    matrix mat): 'nvlink' when every pair is NVLinked, 'pcie_p2p' when the
+    driver grants peer access between every pair, else
+    'pcie_host_staged', which is also the link whenever env sets
+    NCCL_P2P_DISABLE=1.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    pairs = [(i, j) for i in gpus for j in gpus if i != j]
+    if _p2p_off(env):
+        return 'pcie_host_staged'
+    if all(str(mat['relation'][i][j]).startswith('NV') for i, j in pairs):
+        return 'nvlink'
+    if all(mat['peer'][i][j] for i, j in pairs):
+        return 'pcie_p2p'
+    return 'pcie_host_staged'
+
+def alpha_beta_records(ab, links, info=None, scope='intra_node'):
+    """The rows of alpha_beta.json (01_interfaces schema plus proto,
+    transport, path and env): alpha_s, beta_Bps per link (bus-bandwidth
+    convention), 95% intervals (None with one process), n_half_bytes,
+    resid_rel, n_points. links: {path: link} (_record_link); info ({path:
+    _nccl_info record}) gives each path's transport, 'shm' where the env
+    disables peer-to-peer.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    info, recs = info or {}, []
+    num = lambda x: None if np.isnan(x) else float(x)
+    for (op, g, path), r in ab.iterrows():
+        recs.append(dict(
+            scope=scope, link=links[path], op=_A2A_OP.get(op, op), g=int(g),
+            algo=None if r.algo == 'default' else r.algo, proto=None,
+            transport='shm' if _p2p_off(r.env) else _transport(
+                info.get(path) or info.get('all')),
+            path=path, env=r.env or None, alpha_s=float(r.alpha),
+            beta_Bps=float(r.beta),
+            alpha_ci95=[num(r.alpha_lo), num(r.alpha_hi)],
+            beta_ci95=[num(r.beta_lo), num(r.beta_hi)],
+            n_half_bytes=float(r.n_half), resid_rel=float(r.resid_rel),
+            n_points=int(r.n_points)))
+    return recs
+
+def box_alpha_beta(op='all_reduce', g=None, path=None, algo=None):
+    """One row of the box's committed alpha_beta.json (sec_lm_server_paths):
+    by default the all-reduce on the most GPUs with NCCL's default
+    algorithm. The record's fields plus 'alpha' (s) and 'beta' (bytes/s
+    per link). A g with several placements needs path (ValueError).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    file = d2l._hw_box_file('box-p2p', 'alpha_beta.json')
+    if file is None or not os.path.exists(file):
+        raise KeyError('box-p2p has no alpha_beta.json yet')
+    with open(file, encoding='utf-8') as f:
+        recs = json.load(f)
+    op = _A2A_OP.get(op, op)
+    hits = [r for r in recs if r['op'] == op and r['algo'] == algo
+            and r.get('env') is None and (g is None or r['g'] == g)
+            and (path is None or r.get('path') == path)]
+    if not hits:
+        raise KeyError(f'no alpha-beta row for {op}, g = {g}, {path}')
+    top = max(r['g'] for r in hits)
+    hits = [r for r in hits if r['g'] == top]
+    if len(hits) > 1:
+        raise ValueError(f'{op} at g = {top} has the placements '
+                         f'{sorted(r.get("path") for r in hits)}: pass path')
+    return dict(hits[0], alpha=hits[0]['alpha_s'], beta=hits[0]['beta_Bps'])
+
+_KNOB = 'NCCL_SHM_USE_CUDA_MEMCPY=1'
+
+def _knob_busbw(gpus, nbytes, env):
+    """busbw (GB/s) of one all-reduce of nbytes on gpus with env; None and
+    the reason when the run was refused.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    df = nccl_sweep('all_reduce', gpus, env=env, min_bytes=nbytes,
+                    max_bytes=nbytes, timeout_s=60)
+    return (None, df.attrs['refused']) if df.empty else (
+        float(df.oop_busbw.iloc[-1]), df.attrs['raw'])
+
+def _copy_engine_compute(nbytes, repeats=3):
+    places = _placements(_smi_relations(), torch.cuda.device_count())
+    rows = []
+    for path, gpus in places.items():
+        if path == 'all':
+            continue
+        arms = {'default': [], 'knob': []}
+        for _ in range(repeats):
+            for arm, env in (('default', ''), ('knob', _KNOB)):
+                busbw, raw = _knob_busbw(gpus, nbytes, env)
+                if busbw is None:
+                    raise RuntimeError(f'copy-engine {path} {arm}: {raw}')
+                _write_raw(f'copy-engine-{path}-{arm}', raw)
+                arms[arm].append(busbw)
+        st = {arm: d2l._hw_stats(v) for arm, v in arms.items()}
+        rows.append(dict(path=path, gpus=','.join(map(str, gpus)),
+                         default=st['default'][0], knob=st['knob'][0],
+                         mad_default=st['default'][1] / st['default'][0],
+                         mad_knob=st['knob'][1] / st['knob'][0]))
+    out = pd.DataFrame(rows).set_index('path')
+    out.attrs['nbytes'] = nbytes
+    return out
+
+def _show_copy_engine(r):
+    print(f"{d2l._hw_bytes(r.attrs['nbytes'])} all-reduce busbw, default "
+          f"and with {_KNOB}:")
+    for path, x in r.iterrows():
+        print(f"  {path} pair (GPUs {x.gpus.replace(',', ' and ')}): "
+              f"{x.default:.1f} and {x.knob:.1f} GB/s "
+              f"({x.knob / x.default:.1f}x)")
+
+def _copy_engine_live(r, same):
+    path, x = next(iter(r.iterrows()))
+    gpus = tuple(int(i) for i in x.gpus.split(','))
+    if torch.cuda.device_count() <= max(gpus):
+        return f'needs GPUs {gpus[0]} and {gpus[1]}: the box run is shown'
+    if _smi_relations()(*gpus) != path:
+        return f'GPUs {gpus[0]} and {gpus[1]} are not {path} here'
+    pts = []
+    for arm, env in (('default', ''), ('knob', _KNOB)):
+        busbw, why = _knob_busbw(gpus, int(r.attrs['nbytes']), env)
+        if busbw is None:
+            return f'{arm}: {why}'
+        pts.append((f'{path} {arm}', x[arm], busbw, x[f'mad_{arm}']))
+    return d2l._hw_agreement(pts, same, 'GB/s busbw')
+
+def copy_engine_effect(nbytes=2**28):
+    """busbw of one all-reduce of nbytes on one pair of GPUs per relation
+    class, NCCL's default against NCCL_SHM_USE_CUDA_MEMCPY=1 (a bare
+    microbenchmark, never a training job): a table by relation class with
+    the GPUs, the median of three alternating runs per arm and their
+    relative MADs. It needs every GPU of the host; a normal run shows the
+    committed box result and re-runs both arms on the first pair.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    return d2l._hw_result(
+        'box-p2p', lambda: _copy_engine_compute(nbytes),
+        dict(nbytes=nbytes), entry='copy-engine',
+        live_check=_copy_engine_live, show=_show_copy_engine,
+        live_label='both arms')
+
+def regen_p2p(config='box'):
+    """Driver of box-p2p (and of the campaigns C-T3 and C-T2pair with
+    config 't3' and 't2pair'): the captures, the GPU matrix, on the box
+    the D2 patterns, the NCCL sweeps and, on the box, the copy-engine
+    microbenchmark.
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    _p2p_check(config)
+    spec = _HW_P2P[config]
+    d2l._hw_result('box-p2p', _hw_capture_all, {}, entry='captures')
+    hw_gpu_matrix(nbytes=2**28)
+    if spec['patterns']:
+        hw_staged_patterns(S=2**28)
+    nccl = nccl_sweeps(config)
+    if spec['copy_engine']:
+        copy_engine_effect(nbytes=2**28)
+    return nccl
+
+_CAPTURE_FILES = {'topo': 'topo.txt', 'topo-p2p': 'topo-p2p.txt',
+                  'numactl': 'numactl.txt', 'lspci': 'lspci-tv.txt',
+                  'pcie': 'pcie.csv'}
+
+def regen_p2p_finish(folder):
+    """After tools/hw_regen.py combined the processes: the captures as
+    text files, p2pBandwidthLatencyTest's output, every process's sweep
+    times kept with the combined sweeps (attrs['proc_us']), and
+    alpha_beta.json (the fits of the combined sweeps, every algorithm and
+    environment).
+
+    Defined in :numref:`sec_lm_server_paths`"""
+    caps, _ = d2l._hw_read(os.path.join(folder, 'captures.json.gz'))
+    for name, file in _CAPTURE_FILES.items():
+        with open(os.path.join(folder, file), 'w') as f:
+            f.write(caps.get(name, ''))
+    mat, _ = d2l._hw_read(os.path.join(folder, 'gpu-matrix.json.gz'))
+    with open(os.path.join(folder, 'p2pBandwidthLatencyTest.txt'), 'w') as f:
+        f.write(mat.get('p2p_test_raw', ''))
+    path = os.path.join(folder, 'nccl.json.gz')
+    nccl, meta = d2l._hw_read(path)
+    procs = sorted(glob.glob(os.path.join(folder, 'proc*', 'nccl.json.gz')))
+    nccl.attrs['proc_us'] = [d2l._hw_read(p)[0].oop_us.tolist()
+                             for p in procs]
+    d2l._hw_write(path, nccl, meta)
+    recs = []
+    for (algo, env), sub in nccl.groupby(['algo', 'env'], sort=False):
+        links = {p: _record_link([int(i) for i in gpus.split(',')], mat, env)
+                 for p, gpus in zip(sub.path, sub.gpus)}
+        recs += alpha_beta_records(fit_collectives(nccl, algo=algo, env=env),
+                                   links, info=nccl.attrs.get('info'))
+    with open(os.path.join(folder, 'alpha_beta.json'), 'w') as f:
+        json.dump(recs, f, indent=1)
+    return recs
+
+d2l.DATA_HUB['lm-hw-systems-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-systems-v1.json',
+    '4ef586baa5a2e50dd5dc2d063f5b5a62b84270f5')
+d2l.DATA_HUB['lm-hw-buildbox-net-v3'] = (
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-net-v3.tar',
+    '749939a52b25e5258f3fb6531891767300e7ed0a')
+
+d2l.HW_STATIC['hw-systems'] = ('lm-hw-systems-v1', 'json')
+d2l.HW_ARTIFACTS['box-net'] = ('lm-hw-buildbox-net-v3', 'tar')
+d2l.HW_CAMPAIGNS['cluster-nccl'] = (
+    'lm-hw-cluster-nccl-v1', 'tar', 'C-T4',
+    'two 8 x A100 nodes with RDMA')
+
+d2l.HW_JOBS['box-net'] = (
+    'regen_net', lambda: dict(config='box'))
+
+SYSTEMS_SHORT = {'domain_chips': 'chips/dom', 'up_gbs_dir': 'up GB/s/dir',
+                 'domain_mem_tb': 'dom. TB', 'scaleout_gbs_per_chip':
+                 'out GB/s/chip', 'rack_kw': 'rack kW'}  # columns shown
+
+def systems_table():
+    """The systems table (one row per system, indexed by name): chips per
+    domain, scale-up GB/s per chip as quoted (scaleup_dir says whether
+    both directions are added) and per direction (up_gbs_dir), HBM per chip
+    and per domain, scale-out GB/s per chip and direction, dense bf16
+    TFLOP/s, power, kind (quoted, measured, spec), source and date;
+    has_scaleout is False only for the measured box (one machine).
+
+    Defined in :numref:`sec_lm_networks`"""
+    df = pd.DataFrame(d2l._hw_static('hw-systems')['rows']).set_index('system')
+    assert df.source_url.notna().all() and df.retrieved.notna().all()
+    for name in df.index[df.measured.notna()]:
+        df.loc[name, 'scaleup_gbs_per_chip'] = (
+            d2l.box_alpha_beta()['beta'] / 1e9)  # sec_lm_server_paths
+    up = df.scaleup_gbs_per_chip.astype(float)
+    df['up_gbs_dir'] = up.where(df.scaleup_dir != 'bidir', up / 2)
+    torus = df.scaleup_topology == 'torus'
+    df.loc[torus, 'up_gbs_dir'] = 2 * df.link_gbs_per_dir[torus]  # one axis
+    df['domain_mem_tb'] = df.domain_chips * df.hbm_gb_per_chip / 1e3
+    df['has_scaleout'] = df.measured.isna()
+    return df
+
+_HW_NET = {  # the page's calls, by backend: ranks, sizes, iterations
+    'tcp': dict(ranks=(2,), env='', min_bytes=64, max_bytes=2**24,
+                iters=100, warmup=10),
+    'gloo': dict(ranks=(2, 4), env='', min_bytes=64, max_bytes=2**24,
+                 iters=20, warmup=5),
+    'nccl': dict(ranks=(2,), env='NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1 '
+                 'NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=lo', min_bytes=8,
+                 max_bytes=2**28, iters=20, warmup=5)}
+
+_HW_NET_REGIMES = dict(alpha_below=2**16, plateau_from=2**22)  # bytes
+
+_HW_NET_LIVE = dict(sizes=(2**10, 2**17, 2**24))  # compared, on 2 ranks
+
+_TCP_PINGPONG = '''
+import json, os, socket, sys, time
+sizes = json.loads(sys.argv[1])
+iters, warmup = int(sys.argv[2]), int(sys.argv[3])
+def recv_exact(sock, buf):
+    view, got = memoryview(buf), 0
+    while got < len(buf):
+        n = sock.recv_into(view[got:])
+        if n == 0:
+            raise ConnectionError('peer closed')
+        got += n
+srv = socket.socket()
+srv.bind(('127.0.0.1', 0))
+srv.listen(1)
+port = srv.getsockname()[1]
+if os.fork() == 0:  # the echo process
+    c = socket.create_connection(('127.0.0.1', port))
+    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    for size in sizes:
+        buf = bytearray(size)
+        for _ in range(warmup + iters):
+            recv_exact(c, buf)
+            c.sendall(buf)
+    os._exit(0)
+s, _ = srv.accept()
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+for size in sizes:
+    buf = bytearray(size)
+    for i in range(warmup + iters):
+        if i == warmup:
+            t = time.perf_counter()
+        s.sendall(buf)
+        recv_exact(s, buf)
+    t = (time.perf_counter() - t) / iters
+    print(json.dumps(dict(size=size, rt_us=t * 1e6)), flush=True)
+os.wait()
+'''
+
+def _tcp_pingpong(sizes, iters, warmup, timeout_s=None):
+    """(rows, HWRun) of the TCP ping-pong: rows of size (bytes) and rt_us
+    (mean round trip) from two processes on the loopback interface.
+
+    Defined in :numref:`sec_lm_networks`"""
+    timeout_s = timeout_s or d2l._sweep_timeout(
+        max(sizes), iters, warmup, min_rate=0.2e9)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'pingpong.py')
+        with open(path, 'w') as f:
+            f.write(_TCP_PINGPONG)
+        run = d2l.hw_run([sys.executable, path, json.dumps(list(sizes)),
+                          iters, warmup], timeout_s=timeout_s,
+                         env=dict(CUDA_VISIBLE_DEVICES=''))
+    rows = [json.loads(l) for l in run.stdout.splitlines()
+            if l.startswith('{')]
+    return rows, run
+
+def _cpu_model():
+    """The CPU's model name (the key of the CPU-only live checks).
+
+    Defined in :numref:`sec_lm_networks`"""
+    import platform
+    try:
+        with open('/proc/cpuinfo') as f:
+            for line in f:
+                if line.startswith('model name'):
+                    return line.split(':', 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+def _fit_tcp(r):
+    """alpha (s, the round trip of the small messages) and beta (bytes/s
+    per direction: a round trip moves the message each way) of a TCP
+    ping-pong sweep, with 95% intervals over the regeneration's
+    processes (NaN with one).
+
+    Defined in :numref:`sec_lm_networks`"""
+    s = r['size'].to_numpy(float)
+    lo, hi = r.attrs.get('alpha_below', 2**16), r.attrs.get(
+        'plateau_from', 2**22)
+    fit = lambda rt_us: d2l._two_regimes(s, np.asarray(rt_us) / 1e6, lo, hi)
+    alpha, B = fit(r.rt_us.to_numpy())
+    per = [fit(p) for p in r.attrs.get('proc_us', [])]
+    a_lo, a_hi = d2l._t_interval(alpha, [a for a, _ in per])
+    b_lo, b_hi = d2l._t_interval(2 * B, [2 * b for _, b in per])
+    return dict(alpha=alpha, alpha_lo=a_lo, alpha_hi=a_hi, beta=2 * B,
+                beta_lo=b_lo, beta_hi=b_hi)
+
+def _gloo_env():
+    """The one environment of the chapter's gloo ranks (the loopback
+    sweeps here, _torchrun_sweep's gloo path, sec_lm_collectives'
+    _hier_run): CPU processes on the loopback interface, a few threads
+    each, each rank on a physical core of its own (D2L_GLOO_PIN, which
+    _GLOO_PIN reads in the rank). A change here changes box-net and
+    box-coll together.
+
+    Defined in :numref:`sec_lm_networks`"""
+    return dict(CUDA_VISIBLE_DEVICES='', GLOO_SOCKET_IFNAME='lo',
+                OMP_NUM_THREADS='4', D2L_GLOO_PIN='core')
+
+_GLOO_PIN = '''
+import os
+def _pin_rank():
+    # D2L_GLOO_PIN=core: rank r of k on the (r+1)-th physical core of the
+    # allowed CPUs (both SMT threads; the first core is left to the host),
+    # or on the r-th when there are only k; unpinned with fewer than k
+    # cores or without sched_setaffinity. Unpinned ranks wait on the
+    # scheduler: about half of gloo's alpha on the build box.
+    if os.environ.get('D2L_GLOO_PIN') != 'core' or \\
+            not hasattr(os, 'sched_setaffinity'):
+        return
+    allowed, cores = os.sched_getaffinity(0), []
+    for c in sorted(allowed):
+        try:
+            with open(f'/sys/devices/system/cpu/cpu{c}/topology/'
+                      'thread_siblings_list') as f:
+                text = f.read().strip()
+        except OSError:
+            text = str(c)
+        sib = set()
+        for part in text.split(','):
+            lo, _, hi = part.partition('-')
+            sib.update(range(int(lo), int(hi or lo) + 1))
+        core = sorted(sib & allowed)
+        if core and core not in cores:
+            cores.append(core)
+    k = int(os.environ['LOCAL_WORLD_SIZE'])
+    r = int(os.environ['LOCAL_RANK'])
+    if len(cores) >= k:
+        os.sched_setaffinity(0, cores[r + (len(cores) > k)])
+_pin_rank()
+'''
+
+def _gloo_sweep(k, sizes, iters, warmup, timeout_s=None):
+    """(rows, HWRun) of the gloo all-reduce sweep in k CPU processes
+    (_torchrun_sweep adds _gloo_env).
+
+    Defined in :numref:`sec_lm_networks`"""
+    timeout_s = timeout_s or d2l._sweep_timeout(
+        max(sizes), iters, warmup, min_rate=0.2e9)
+    return d2l._torchrun_sweep('all_reduce', k, sizes, iters, warmup, {},
+                               timeout_s, backend='gloo')
+
+def _net_info(k, env):
+    """NCCL's account of one small all-reduce on the first k cards with
+    env: its version and transports ('NET/Socket/0', ...).
+
+    Defined in :numref:`sec_lm_networks`"""
+    exe = d2l.hw_bin('all_reduce_perf')
+    if exe is None:
+        return dict(version='.'.join(map(str, torch.cuda.nccl.version())),
+                    transports=[])
+    child = dict(d2l._gpu_env(tuple(range(k)), env), NCCL_DEBUG='INFO')
+    run = d2l.hw_run([exe, '-b', 8, '-e', 8, '-g', k, '-n', 1, '-w', 1,
+                      '-c', 0], timeout_s=120,
+                     env=d2l._nccl_tests_env(child))
+    lines = [d2l._hw_scrub(l[l.index('NCCL INFO'):])
+             for l in run.stdout.splitlines() if 'NCCL INFO' in l]
+    ver = next((re.search(r'NCCL version (\S+)', l).group(1) for l in lines
+                if 'NCCL version' in l), None)
+    via = sorted({l.split(' via ')[1].split()[0] for l in lines
+                  if ' via ' in l})
+    return dict(version=ver, transports=via)
+
+def _loopback_sizes(min_bytes, max_bytes):
+    """The message sizes of a loopback sweep: min_bytes to max_bytes in
+    factors of 2.
+
+    Defined in :numref:`sec_lm_networks`"""
+    return [int(min_bytes * 2**i) for i in range(
+        int(round(math.log2(max_bytes / min_bytes))) + 1)]
+
+def _loopback_compute(backend, ranks, env, min_bytes, max_bytes, iters,
+                      warmup):
+    sizes = _loopback_sizes(min_bytes, max_bytes)
+    if backend == 'tcp':  # one ping-pong pair; ranks is (2,)
+        rows, run = _tcp_pingpong(sizes, iters, warmup)
+        if run.refused or not rows:
+            raise RuntimeError(f'tcp ping-pong: {run.refused or "no rows"}')
+        out = pd.DataFrame(rows, columns=['size', 'rt_us'])
+        out.attrs.update(tool='Python sockets (TCP_NODELAY)', backend='tcp',
+                         env=env, cpu=_cpu_model(), **_HW_NET_REGIMES)
+        return out
+    frames, info = [], {}
+    for k in ranks:
+        if backend == 'gloo':
+            rows, run = _gloo_sweep(k, sizes, iters, warmup)
+            df = d2l._rows_from_times(rows, 'all_reduce', k)
+            df.attrs.update(tool='torch.distributed (gloo)',
+                            refused=run.refused)
+        else:
+            df = d2l.nccl_sweep('all_reduce', tuple(range(k)), env=env,
+                                min_bytes=min_bytes, max_bytes=max_bytes,
+                                iters=iters, warmup=warmup)
+            info[k] = _net_info(k, env)
+        if df.attrs.get('refused') or df.empty:
+            raise RuntimeError(f'{backend} sweep on {k} ranks: '
+                               f"{df.attrs.get('refused') or 'no rows'}")
+        frames.append(df.assign(op='all_reduce', g=k, path='loopback',
+                                algo='default', env=''))
+    out = pd.concat(frames, ignore_index=True)
+    out.attrs.update(tool=frames[0].attrs.get('tool'), backend=backend,
+                     env=env, info=info, **_HW_NET_REGIMES)
+    if backend == 'gloo':  # the CPU and the ranks' settings it ran with
+        out.attrs.update(cpu=_cpu_model(), gloo_env=_gloo_env())
+    if info:
+        out.attrs['nccl'] = next(iter(info.values()))['version']
+    return out
+
+def _loopback_name(r):
+    if r.attrs.get('backend') != 'nccl':
+        return 'gloo over TCP'
+    via = sorted({t for i in r.attrs.get('info', {}).values()
+                  for t in i['transports']})
+    if not via:  # no nccl-tests binary or no INFO lines: no evidence
+        return 'NCCL (transport not recorded)'
+    if all(t.startswith('NET/Socket') for t in via):  # the intended path
+        return 'NCCL over sockets'
+    return f"NCCL over {', '.join(via)}"
+
+def _ci(lo, hi, scale):
+    sig = d2l._hw_sig
+    return '' if np.isnan(lo) else f' [{sig(lo * scale)}-{sig(hi * scale)}]'
+
+def _show_loopback(r):
+    """One line per number of ranks: alpha (us) and beta (GB/s, bus
+    bandwidth) with their 95% intervals over the regeneration's
+    processes (none with one process); for the TCP ping-pong the round
+    trip and beta per direction.
+
+    Defined in :numref:`sec_lm_networks`"""
+    if r.attrs.get('backend') == 'tcp' and not r.empty:
+        x = _fit_tcp(r)
+        print(f"TCP ping-pong, 2 processes: round trip "
+              f"{d2l._hw_sig(x['alpha'] * 1e6)} us"
+              f"{_ci(x['alpha_lo'], x['alpha_hi'], 1e6)}, beta "
+              f"{d2l._hw_sig(x['beta'] / 1e9)} GB/s"
+              f"{_ci(x['beta_lo'], x['beta_hi'], 1e-9)}")
+        return
+    ab = d2l.fit_collectives(r)
+    if ab.empty:
+        print(r.attrs.get('label', 'pending'))
+        return
+    unit = 'GPUs' if r.attrs.get('backend') == 'nccl' else 'ranks'
+    for (_, g, _), x in ab.iterrows():
+        print(f'{_loopback_name(r)}, {g} {unit}: alpha '
+              f'{d2l._hw_sig(x.alpha * 1e6)} us'
+              f'{_ci(x.alpha_lo, x.alpha_hi, 1e6)}, beta '
+              f'{d2l._hw_sig(x.beta / 1e9)} GB/s'
+              f'{_ci(x.beta_lo, x.beta_hi, 1e-9)}')
+
+def _loopback_live_us(backend, config):
+    """The live times (us) by message size on 2 ranks (round trips for
+    tcp): the 2-rank sweep of the committed configuration config (the
+    loopback_sweep call's, which _hw_result has checked against the stored
+    one: sizes, iterations, warm-up, NCCL's env) run again, in one launch
+    as the committed run ran it; {} when the run was refused.
+
+    Defined in :numref:`sec_lm_networks`"""
+    sizes = _loopback_sizes(config['min_bytes'], config['max_bytes'])
+    iters, warmup = config['iters'], config['warmup']
+    if backend == 'tcp':
+        rows, _ = _tcp_pingpong(sizes, iters, warmup)
+        return {int(x['size']): float(x['rt_us']) for x in rows}
+    if backend == 'gloo':
+        rows, _ = _gloo_sweep(2, sizes, iters, warmup)
+        return {int(x['size']): float(x['time_us']) for x in rows}
+    df = d2l.nccl_sweep('all_reduce', (0, 1), env=config['env'],
+                        min_bytes=config['min_bytes'],
+                        max_bytes=config['max_bytes'], iters=iters,
+                        warmup=warmup)
+    return dict(zip(df['size'].astype(int), df.oop_us.astype(float)))
+
+def _loopback_live(r, same, config):
+    """The live check of a loopback sweep: the committed 2-rank sweep
+    (config) run again, compared at three sizes, one short line (the cell
+    names the backend); same says whether this is the committed run's GPU
+    (nccl) or CPU model (tcp, gloo). A gloo result whose recorded rank
+    settings (attrs['gloo_env']; none before box-net v2) are not
+    _gloo_env()'s is not compared: the live ranks could not run them.
+
+    Defined in :numref:`sec_lm_networks`"""
+    backend = r.attrs.get('backend')
+    if backend == 'gloo' and r.attrs.get('gloo_env') != _gloo_env():
+        return 'not run: the committed ranks ran other settings'
+    col = 'rt_us' if backend == 'tcp' else 'oop_us'
+    hits = []
+    for size in _HW_NET_LIVE['sizes']:
+        row = r['size'] == size
+        if backend != 'tcp':  # the tcp table has one pair only
+            row &= r.g == 2
+        hit = np.flatnonzero(row.to_numpy())
+        if len(hit):
+            hits.append((size, int(hit[0])))
+    live = _loopback_live_us(backend, config) if hits else {}
+    pts = []
+    for size, i in hits:
+        if size not in live:
+            return f'{d2l._hw_bytes(size)}: not run'
+        pts.append((d2l._hw_bytes(size), float(r[col].iloc[i]), live[size],
+                    d2l._spread(r, col, i, 0.05)))
+    if not same:
+        return d2l._hw_agreement(pts, same, 'us')
+    # one short line: loopback times move with the host's load
+    if not pts:
+        return 'no committed sizes to compare'
+    worst = max(math.fabs(p[2] - p[1]) / p[1] for p in pts)
+    bad = any(math.fabs(p[2] - p[1]) / p[1] > max(5 * p[3], 0.25)
+              for p in pts)
+    return (f'{len(pts)} sizes on 2 ranks, largest difference {worst:.0%}'
+            + (' (differs)' if bad else ''))
+
+def _host_live(r, config):
+    """The live line of a CPU-only sweep (tcp, gloo) of the committed
+    configuration config, keyed to the CPU model, with or without a GPU;
+    nothing in a regeneration run or while the result is pending.
+
+    Defined in :numref:`sec_lm_networks`"""
+    if 'box-net' in d2l._hw_regenerating() or r.empty:
+        return
+    same = r.attrs.get('cpu') == _cpu_model()
+    try:
+        with d2l._quiet():
+            text = _loopback_live(r, same, config)
+    except Exception as e:  # report, never fail the page
+        text = f'not run ({type(e).__name__})'
+    name = {'tcp': 'TCP', 'gloo': 'gloo'}[r.attrs.get('backend')]
+    print(f"{name} live {'check (same CPU)' if same else 'values (other CPU)'}"
+          f': {text}')
+
+def loopback_sweep(backend='gloo', ranks=(2, 4), env='', max_bytes=2**24):
+    """The time of a message over loopback on this host: backend 'tcp'
+    (a ping-pong between two processes; rows size, rt_us), 'gloo'
+    (all-reduce in CPU processes over TCP) on each number of ranks, or
+    'nccl' with env (the variables that force its socket transport) on the
+    first cards; the collectives as the long sweep table of nccl_sweeps
+    (path 'loopback'). Committed in box-net; a normal run prints the fits
+    and re-runs the committed 2-rank sweep, compared at three sizes (tcp
+    and gloo on any host, nccl with two GPUs). env is NCCL's only: tcp and gloo run in their fixed
+    settings (gloo in _gloo_env).
+
+    Defined in :numref:`sec_lm_networks`"""
+    if env and backend != 'nccl':
+        raise ValueError(f'env applies to backend nccl only, not {backend}')
+    spec = _HW_NET[backend]
+    config = dict(backend=backend, ranks=list(ranks), env=env,
+                  min_bytes=spec['min_bytes'], max_bytes=max_bytes,
+                  iters=spec['iters'], warmup=spec['warmup'])
+    compute = lambda: _loopback_compute(backend, tuple(ranks), env,
+                                        spec['min_bytes'], max_bytes,
+                                        spec['iters'], spec['warmup'])
+    two_gpus = torch.cuda.device_count() >= 2
+    live = lambda r, same: _loopback_live(r, same, config)
+    r = d2l._hw_result('box-net', compute, config, entry=backend,
+                       live_check=(live if backend == 'nccl' and two_gpus
+                                   else None),
+                       show=_show_loopback, live_label='')
+    if backend != 'nccl':
+        _host_live(r, config)
+    elif not (two_gpus or r.empty or 'box-net' in d2l._hw_regenerating()):
+        print('live check needs two GPUs: the committed box run is shown')
+    return r
+
+def quoted_latencies():
+    """Quoted latency (us) and bandwidth (GB/s per direction) of an RDMA
+    NIC and an NVLink hop, with what the latency is and the sources.
+
+    Defined in :numref:`sec_lm_networks`"""
+    mlss = 'https://alex.smola.org/posts/45-mlss-efficiency/main.pdf'
+    return pd.DataFrame([
+        dict(transport='RDMA, one NDR port', alpha_us=5.0, beta_gbs=50.0,
+             alpha_of='round trip', source='quoted',
+             source_url=mlss + ' (slide 33); https://www.nvidia.com/en-us/'
+             'networking/infiniband-adapters/'),
+        dict(transport='NVLink 3, one hop', alpha_us=1.5, beta_gbs=300.0,
+             alpha_of='one hop', source='quoted',
+             source_url=mlss + ' (slide 33); https://www.nvidia.com/content/'
+             'dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-'
+             'us-nvidia-1758950-r4-web.pdf')])
+
+def link_betas(systems, box):
+    """Bytes/s per direction of the three links the ratios compare: NVLink
+    and the NIC of an 8 x A100 SXM node, and the box's host-staged path
+    (box: a box_alpha_beta record).
+
+    Defined in :numref:`sec_lm_networks`"""
+    node = systems.loc['8 x A100 SXM 40 GB']
+    return {'NVLink (A100)': node.up_gbs_dir * 1e9,
+            'NIC (A100, HDR)': node.scaleout_gbs_per_chip * 1e9,
+            'box link': box['beta']}
+
+def transport_ladder(tcp, floor, sock, box, quoted):
+    """Print (2 significant digits) and return, per transport, alpha
+    (us), the latency per message (us: an all-reduce's alpha over its
+    2(k-1) ring steps, half a round trip, one hop), beta (GB/s per
+    direction), what alpha is (a whole all-reduce, a round trip or one
+    hop) and whether it was measured here or quoted; tcp, floor and sock
+    are loopback sweeps, box a box_alpha_beta record, quoted the
+    quoted_latencies table.
+
+    Defined in :numref:`sec_lm_networks`"""
+    x = _fit_tcp(tcp)
+    rows = [dict(transport='TCP, 2 processes', alpha_us=x['alpha'] * 1e6,
+                 msg_us=x['alpha'] * 1e6 / 2, beta_gbs=x['beta'] / 1e9,
+                 alpha_of='round trip', source='measured')]
+    for name, sweep, unit in (('gloo', floor, 'ranks'),
+                              ('NCCL sockets', sock, 'GPUs')):
+        for (_, g, _), x in d2l.fit_collectives(sweep).iterrows():
+            rows.append(dict(transport=f'{name}, {g} {unit}',
+                             alpha_us=x.alpha * 1e6,
+                             msg_us=x.alpha_step * 1e6,
+                             beta_gbs=x.beta / 1e9,
+                             alpha_of='all-reduce', source='measured'))
+    rows.append(dict(transport=f"NCCL shm, {box['g']} GPUs",
+                     alpha_us=box['alpha'] * 1e6,
+                     msg_us=box['alpha'] * 1e6 / d2l._ring_steps(
+                         'all_reduce', box['g']),
+                     beta_gbs=box['beta'] / 1e9,
+                     alpha_of='all-reduce', source='measured'))
+    half = {'round trip': 0.5, 'one hop': 1.0}
+    rows += [dict(r, msg_us=r['alpha_us'] * half[r['alpha_of']])
+             for r in quoted.drop(columns='source_url').to_dict('records')]
+    df = pd.DataFrame(rows).set_index('transport')
+    num = ['alpha_us', 'msg_us', 'beta_gbs']
+    d2l.show_table(df.assign(**{c: df[c].map(d2l._hw_sig) for c in num}),
+                   headers={'alpha_us': 'alpha (us)', 'msg_us':
+                            'per msg (us)', 'beta_gbs': 'beta (GB/s)',
+                            'alpha_of': 'alpha of'}, width=79)
+    return df
+
+def cross_leaf_flow(ft, beta):
+    """Max-flow (bytes/s) from the endpoints under the first edge switch
+    to every endpoint under another one, each link carrying beta per
+    direction (networkx).
+
+    Defined in :numref:`sec_lm_networks`"""
+    import networkx as nx
+    G = nx.DiGraph()
+    for u, v in ft['graph'].edges:
+        G.add_edge(u, v, capacity=beta)
+        G.add_edge(v, u, capacity=beta)
+    first = ft['edge_switches'][0]
+    for ep, leaf in ft['attach'].items():
+        if leaf == first:
+            G.add_edge('source', ep)  # no capacity attribute: unlimited
+        else:
+            G.add_edge(ep, 'sink')
+    return nx.maximum_flow_value(G, 'source', 'sink')
+
+_PERFTEST_HEADERS = {
+    'bw': ('#bytes', '#iterations', 'BW peak[Gb/sec]', 'BW average[Gb/sec]',
+           'MsgRate[Mpps]'),
+    'lat': ('#bytes', '#iterations', 't_min[usec]', 't_max[usec]',
+            't_typical[usec]', 't_avg[usec]', 't_stdev[usec]',
+            '99% percentile[usec]', '99.9% percentile[usec]')}
+
+_PERFTEST_COLUMNS = {
+    'bw': ['bytes', 'iterations', 'bw_peak_gbits', 'bw_avg_gbits',
+           'msg_rate_mpps'],
+    'lat': ['bytes', 'iterations', 't_min_us', 't_max_us', 't_typical_us',
+            't_avg_us', 't_stdev_us', 't_p99_us', 't_p999_us']}
+
+def parse_perftest(text, kind='bw'):
+    """The result table of ib_write_bw --report_gbits (kind='bw') or
+    ib_write_lat ('lat') as a DataFrame; raises ValueError when the header
+    is not the one this parser was written for.
+
+    Defined in :numref:`sec_lm_networks`"""
+    lines = text.splitlines()
+    head = next((i for i, l in enumerate(lines) if '#bytes' in l), None)
+    want = _PERFTEST_HEADERS[kind]
+    if head is None or not all(h in lines[head] for h in want):
+        raise ValueError(f'not an ib_write_{kind} table of the expected '
+                         f'format (header {want})')
+    rows = []
+    for l in lines[head + 1:]:
+        parts = l.split()
+        if not parts or not parts[0].isdigit():
+            if rows:
+                break
+            continue
+        rows.append([float(p) for p in parts[:len(want)]])
+    df = pd.DataFrame(rows, columns=_PERFTEST_COLUMNS[kind])
+    df[['bytes', 'iterations']] = df[['bytes', 'iterations']].astype(int)
+    return df
+
+def fit_perftest(log, small=64, large=2**20):
+    """alpha (s, one way) and beta (bytes/s) per rail from a campaign log
+    holding entry 'perftest' ({rail: {'bw': text, 'lat': text}}), in
+    fit_collectives' layout (show_fits prints it); for a pending log an
+    empty table whose attrs['status'] is its status line.
+
+    Defined in :numref:`sec_lm_networks`"""
+    if isinstance(log, d2l.CampaignPending):
+        out = d2l._hw_pending(log.name)
+        out.attrs['status'] = d2l.hw_status_line(log)
+        return out
+    rows = {}
+    for rail, files in sorted(log['perftest'].items()):
+        bw = parse_perftest(files['bw'], 'bw')
+        lat = parse_perftest(files['lat'], 'lat')
+        alpha = float(lat.t_typical_us[lat.bytes <= small].median()) / 1e6
+        beta = float(bw.bw_avg_gbits[bw.bytes >= large].median()) * 1e9 / 8
+        rows[('ib_write', 1, rail)] = dict(
+            alpha=alpha, alpha_lo=np.nan, alpha_hi=np.nan, beta=beta,
+            beta_lo=np.nan, beta_hi=np.nan, n_half=alpha * beta,
+            n_points=len(bw))
+    out = pd.DataFrame.from_dict(rows, orient='index')
+    out.index = pd.MultiIndex.from_tuples(out.index, names=['op', 'g', 'path'])
+    return out
+
+def state_per_chip(cfg, system, layout):
+    """The layout_fit attributes of a layout's memory: system and model
+    names, the training state per chip (GB, mem_gb), the chip's HBM
+    (GB, hbm_gb) and the parameters it holds (n_held).
+
+    Defined in :numref:`sec_lm_networks`"""
+    m = d2l.ServingModel(cfg, d2l.chip_specs().loc[system.chip])
+    E, _, d_ff, n_moe = m.experts()
+    N = m.n_params()[0]
+    N_exp = n_moe * E * 3 * cfg.hidden_size * d_ff if E > 1 else 0
+    t, e, p = layout['t'], layout['e'], layout['p']
+    held = (N - N_exp) / (t * p) + N_exp / (t * p * e)  # parameters
+    name = getattr(cfg, 'name_or_path', '') or ''
+    return dict(system=system.name, short=system.short,
+                model=name.split('-', 1)[-1],
+                mem_gb=d2l.TrainStepModel.state['mixed16'] * held / 1e9,
+                hbm_gb=float(system.hbm_gb_per_chip), n_held=held)
+
+def expert_flop_share(cfg):
+    """The experts' share of a layer's matmul FLOPs per token (1 for a
+    dense model, whose expert ratio is NaN anyway).
+
+    Defined in :numref:`sec_lm_networks`"""
+    K = getattr(cfg, 'num_experts_per_tok', 0) or 1
+    if K == 1:
+        return 1.0
+    return K * 3 * cfg.hidden_size * cfg.moe_intermediate_size / \
+        d2l.layer_params(cfg)
+
+def stated_rates(systems):
+    """The rows of a systems table whose dense bf16 rate, scale-up rate
+    and (where the system has a scale-out network) scale-out rate are
+    stated; one printed line names the others and what they lack.
+
+    Defined in :numref:`sec_lm_networks`"""
+    need = {'p16_tflops': 'bf16', 'up_gbs_dir': 'scale-up',
+            'scaleout_gbs_per_chip': 'scale-out'}
+    lack = {}
+    for _, row in systems.iterrows():
+        gaps = [w for c, w in need.items() if pd.isna(row[c]) and (
+            c != 'scaleout_gbs_per_chip' or row.has_scaleout)]
+        if gaps:
+            lack[row.short] = gaps
+    if lack:
+        print('no stated rate, left out: ' + '; '.join(
+            f"{s} ({', '.join(g)})" for s, g in lack.items()))
+    return systems[~systems.short.isin(list(lack))]
+
+def show_ratios(rho):
+    """The table of communication-to-compute ratios (rows: axis and model,
+    columns: links) at two significant digits.
+
+    Defined in :numref:`sec_lm_networks`"""
+    d2l.show_table(rho.map(lambda x: d2l._hw_sig(x, 2)), width=79)
+
+def _fit_cell(fit, link):
+    """The axes of one layout on one link with their degrees (tp2): those
+    that fit, and in parentheses those over epsilon; '-' when none lands
+    there, 'n/a' when the system's rates are not stated.
+
+    Defined in :numref:`sec_lm_networks`"""
+    on = fit[fit.link == link]
+    if on.empty:
+        return '-'
+    if on.ratio.isna().all():
+        return 'n/a'
+    return ' '.join(f'{a}{g}' if ok else f'({a}{g})'
+                    for a, g, ok in zip(on.index, on.degree, on.fit))
+
+def show_layout_fit(fits):
+    """One row per system, three columns per model: the axes and their
+    degrees on the scale-up link and on the scale-out link (in
+    parentheses: over epsilon; n/a: a rate the system's sources do not
+    state) and the training state per chip (GB); then the layouts whose
+    state exceeds the chip's memory.
+
+    Defined in :numref:`sec_lm_networks`"""
+    rows, over = {}, []
+    for f in fits:
+        a = f.attrs
+        row = rows.setdefault(a['short'], {})
+        row[f"{a['model']} up"] = _fit_cell(f, 'scale-up')
+        row[f"{a['model']} out"] = _fit_cell(f, 'scale-out')
+        row[f"{a['model']} GB"] = a['mem_gb']
+        if a['mem_gb'] > a['hbm_gb']:
+            over.append(f"{a['short']} {a['model']} "
+                        f"({a['mem_gb']:.0f} > {a['hbm_gb']:.0f} GB)")
+    d2l.show_table(pd.DataFrame.from_dict(rows, orient='index'),
+                   digits=1, width=79)
+    print('state over the chip\'s memory: ' + (', '.join(over) or 'none'))
+
+def show_epsilon(fits, eps_values):
+    """Per epsilon, every verdict that differs from those at the fits' own
+    epsilon (system, model, axis and degree, with its ratio), folded to
+    the page width.
+
+    Defined in :numref:`sec_lm_networks`"""
+    for eps in eps_values:
+        flips = [f"{f.attrs['short']} {f.attrs['model']} {axis}{x.degree} "
+                 f'({d2l._hw_sig(x.ratio)})'
+                 for f in fits for axis, x in f.iterrows()
+                 if np.isfinite(x.ratio) and bool(x.ratio <= eps) != x.fit]
+        print(textwrap.fill(f'eps = {eps:g}: {len(flips)} changed'
+                            + (': ' + '; '.join(flips) if flips else ''),
+                            width=79, subsequent_indent='  '))
+
+_AXIS_COLORS = {'tp': 'C0', 'ep': 'C1', 'pp': 'C2', 'dp': 'C3'}
+
+_SYSTEM_MARKERS = ('o', 's', '^', 'D', 'v', 'P', 'X')
+
+def plot_layout_fit(fits):
+    """Each axis of each layout as a point: x the ridge P_eff / beta of the
+    link it lands on (FLOP per byte), y its ratio after overlap; colour
+    the axis, marker the system, filled on the scale-up link, open on the
+    scale-out link. At a fixed layout a ratio is proportional to the
+    ridge; the dashed line is epsilon.
+
+    Defined in :numref:`sec_lm_networks`"""
+    from matplotlib.lines import Line2D
+    systems = list(dict.fromkeys(f.attrs['short'] for f in fits))
+    marker = dict(zip(systems, _SYSTEM_MARKERS))
+    d2l.set_figsize((6, 3.4))
+    _, ax = d2l.plt.subplots()
+    for f in fits:
+        for axis, x in f.dropna(subset=['ratio']).iterrows():
+            c, up = _AXIS_COLORS[axis], x.link == 'scale-up'
+            ax.scatter(x.ridge, x.ratio, s=30, edgecolors=c,
+                       facecolors=c if up else 'none',
+                       marker=marker[f.attrs['short']])
+    eps = fits[0].attrs['eps']
+    ax.axhline(eps, color='black', linestyle='--', linewidth=1)
+    ax.set(xscale='log', yscale='log', xlabel='link ridge (FLOP/byte)',
+           ylabel='communication / compute')
+    dot = lambda **kw: Line2D([], [], linestyle='none', markersize=6, **kw)
+    handles = ([dot(marker='o', color=c, label=a)
+                for a, c in _AXIS_COLORS.items()]
+               + [Line2D([], [], color='black', linestyle='--',
+                         label=f'eps = {eps:g}')]
+               + [dot(marker=marker[s], color='gray', label=s)
+                  for s in systems]
+               + [dot(marker='o', markerfacecolor='none',
+                      markeredgecolor='black', label='open: scale-out')])
+    ax.legend(handles=handles, fontsize=8, loc='center left',
+              bbox_to_anchor=(1.02, 0.5))
+
+def regen_net(config='box'):
+    """Driver of box-net: the page's three loopback sweeps.
+
+    Defined in :numref:`sec_lm_networks`"""
+    if config != 'box':
+        raise ValueError('box-net has no campaign configuration: the '
+                         'two-node campaign C-T4 runs perftest')
+    if torch.cuda.device_count() < 2:
+        raise RuntimeError('box-net needs two GPUs (lock both)')
+    tcp = loopback_sweep(backend='tcp', ranks=_HW_NET['tcp']['ranks'],
+                         max_bytes=_HW_NET['tcp']['max_bytes'])
+    floor = loopback_sweep(backend='gloo', ranks=_HW_NET['gloo']['ranks'],
+                           max_bytes=_HW_NET['gloo']['max_bytes'])
+    sock = loopback_sweep(backend='nccl', ranks=_HW_NET['nccl']['ranks'],
+                          env=_HW_NET['nccl']['env'],
+                          max_bytes=_HW_NET['nccl']['max_bytes'])
+    return tcp, floor, sock
+
+def regen_net_finish(folder):
+    """After tools/hw_regen.py combined the processes: every process's
+    sweep times kept with each combined sweep (attrs['proc_us']).
+
+    Defined in :numref:`sec_lm_networks`"""
+    for entry in ('tcp', 'gloo', 'nccl'):
+        col = 'rt_us' if entry == 'tcp' else 'oop_us'
+        path = os.path.join(folder, f'{entry}.json.gz')
+        table, meta = d2l._hw_read(path)
+        procs = sorted(glob.glob(os.path.join(folder, 'proc*',
+                                              f'{entry}.json.gz')))
+        table.attrs['proc_us'] = [d2l._hw_read(p)[0][col].tolist()
+                                  for p in procs]
+        d2l._hw_write(path, table, meta)
+
+d2l.HW_ARTIFACTS['box-coll'] = ('lm-hw-buildbox-coll-v2', 'tar')
+
+d2l.DATA_HUB['lm-hw-buildbox-coll-v2'] = (
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-coll-v2.tar',
+    '9c5a66511ce69f9e30c26133501f3fe6ff6e1242')
+
+d2l.HW_JOBS['box-coll'] = (
+    'regen_coll', lambda: dict(config='box'))
+
+_HW_COLL = {
+    'box': dict(
+        g=4, pairs=[('default', 'default'), ('Ring', 'LL'),
+                    ('Ring', 'LL128'), ('Ring', 'Simple'), ('Tree', 'LL'),
+                    ('Tree', 'LL128'), ('Tree', 'Simple')],
+        min_bytes=8, max_bytes=2**28, iters=20, warmup=5, timeout_s=120,
+        alpha_below=2**16, plateau_from=2**22,
+        intra=[[0, 1], [2, 3]], inter=[[0, 2], [1, 3]],
+        hier_sizes=[2**20, 2**22, 2**24, 2**26, 2**28], hier_iters=10,
+        hier_warmup=3, hier_timeout_s=600, check_bytes=2**20),
+    't4': dict(
+        g=16, pairs=[('default', 'default')] + [
+            (a, p) for a in ('Ring', 'Tree', 'NVLS', 'CollNet')
+            for p in ('LL', 'LL128', 'Simple')],
+        min_bytes=8, max_bytes=2**32, iters=50, warmup=10, timeout_s=900,
+        alpha_below=2**16, plateau_from=2**28, launcher='campaign')}
+
+_HW_COLL_LIVE = dict(pairs=[('default', 'default'), ('Ring', 'LL'),
+                            ('Ring', 'Simple')],
+                     sizes=(2**8, 2**24, 2**28), hier_size=2**26,
+                     timeout_s=120)
+
+def _pair_name(algo, proto):
+    """'default' or 'Ring/LL'.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    return 'default' if algo == 'default' else f'{algo}/{proto}'
+
+def sim_topology(G, alpha, beta):
+    """The network sim_collective runs on: G ranks, each with one
+    full-duplex port of beta bytes/s per direction to a non-blocking
+    switch, and alpha seconds of latency per message.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    if G < 2 or alpha < 0 or beta <= 0:
+        raise ValueError('need G >= 2, alpha >= 0 and beta > 0')
+    return dict(G=int(G), alpha=float(alpha), beta=float(beta))
+
+def sim_summary(err):
+    """Claim C1 in one sentence, read from the simulator's table (G,
+    algo, the signed error in % of the simulation against the closed form
+    at each 'f S_b (%)' column): the ring's largest error, the tree's
+    largest excess over the closed form, its largest error far from S_b
+    (the first and last columns) and its largest deficit at S_b, with the
+    G where it occurs.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    cols = [c for c in err.columns if str(c).endswith('S_b (%)')]
+    at_b = f'{1:g} S_b (%)'  # the page names columns f'{f:g} S_b (%)'
+    if at_b not in cols:
+        raise ValueError(f'no column at S_b among {cols}')
+    ring, tree = err[err.algo == 'ring'], err[err.algo == 'tree']
+    r = float(ring[cols].abs().max().max())
+    over = float(tree[cols].max().max())
+    far = float(tree[[cols[0], cols[-1]]].abs().max().max())
+    at = tree[at_b]
+    i = at.idxmin()
+    text = (f"ring: {'exact' if r == 0 else f'within {r:.1f}%'}; tree: "
+            + (f'exceeds the closed form by at most {over:.1f}%'
+               if over > 0 else 'never above the closed form')
+            + f', within {far:.1f}% of it far from S_b, '
+            + (f'up to {-at[i]:.1f}% below it at S_b (G = {tree.G[i]})'
+               if at[i] < 0 else 'never below it at S_b'))
+    _say(text)
+
+def a2a_inter_node_time(S, n, g, a_out, b_out, a_in, b_in):
+    """Seconds of an all-to-all of S bytes per GPU across n nodes of g
+    GPUs, one NIC per GPU (PXN routes each byte to the GPU on its
+    destination's rail first): the share g / G stays in the node, the rest
+    crosses the GPU's own NIC, and the two run at the same time.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    G = n * g
+    inside = (g - 1) * a_in + S * (g - 1) / (G * b_in)
+    across = (n - 1) * a_out + S * (G - g) / (G * b_out)
+    return max(inside, across)
+
+def _info_run(gpus, env='', args=(), timeout_s=120):
+    """(HWRun, INFO text) of one nccl-tests all_reduce_perf run on this
+    process's GPUs `gpus` with NCCL_DEBUG=INFO written to files (not into
+    the table), the variables of env added; the binary's arguments
+    `args`. A refusal is returned, never raised. Without the binary,
+    (None, '').
+
+    Defined in :numref:`sec_lm_collectives`"""
+    exe = d2l.hw_bin('all_reduce_perf')
+    if exe is None:
+        return None, ''
+    with tempfile.TemporaryDirectory() as tmp:
+        child = dict(d2l._gpu_env(gpus, env), NCCL_DEBUG='INFO',
+                     NCCL_DEBUG_SUBSYS='INIT,ENV,GRAPH,TUNING',
+                     NCCL_DEBUG_FILE=os.path.join(tmp, 'nccl.%p.log'))
+        run = d2l.hw_run([exe, '-g', len(gpus), *args], timeout_s=timeout_s,
+                         env=d2l._nccl_tests_env(child), record=True)
+        text = ''
+        for log in sorted(glob.glob(os.path.join(tmp, 'nccl.*.log'))):
+            with open(log, errors='replace') as f:
+                text += f.read()
+    lines = [d2l._hw_scrub(l[l.index('NCCL '):]) for l in text.splitlines()
+             if 'NCCL ' in l]  # no host:pid:tid prefix
+    return run, '\n'.join(lines)
+
+_NCCL_ALGOS = ('Tree', 'Ring', 'CollNetDirect', 'CollNetChain', 'NVLS',
+               'NVLSTree', 'PAT')  # NCCL's enum order
+
+_NCCL_PROTOS = ('LL', 'LL128', 'Simple')
+
+def _nccl_name(word, names):
+    """NCCL's name of an algorithm or protocol printed as a name in any
+    case ('RING') or as its enum number ('1').
+
+    Defined in :numref:`sec_lm_collectives`"""
+    if word.isdigit():
+        return names[int(word)] if int(word) < len(names) else word
+    return next((n for n in names if n.lower() == word.lower()), word)
+
+def _tuner_table(text, func='AllReduce'):
+    """The tuner's latency (us) and bandwidth (GB/s) of func per
+    (algorithm, protocol) from the INFO lines of NCCL_DEBUG_SUBSYS=TUNING
+    (rows of algorithms, a row of protocols under the first, a row of
+    'latency/bandwidth' cells per function under each row of algorithms):
+    {('Ring', 'LL'): (lat, bw), ...}; {} when the table is absent.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    algos, protos, out = [], [], {}
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.split('|')]
+        head = cells[0].split()[-1] if cells[0].split() else ''
+        words = [w for c in cells[1:] for w in c.split()]
+        if head == 'Algorithm':
+            algos = [_nccl_name(w, _NCCL_ALGOS) for w in words]
+        elif head == 'Protocol':
+            protos = [_nccl_name(w, _NCCL_PROTOS) for w in words]
+        elif head == func and algos and protos:
+            per = len(set(protos))  # protocols per algorithm
+            nums = re.findall(r'(-?[\d.]+)\s*/\s*(-?[\d.]+)',
+                              '|'.join(cells[1:]))
+            for i, (lat, bw) in enumerate(nums[:per * len(algos)]):
+                out[(algos[i // per], protos[i % len(protos)])] = (
+                    float(lat), float(bw))
+    return out
+
+def _choices(text, func='AllReduce'):
+    """{bytes: 'Algo/proto'} that NCCL reported choosing for func, from
+    INFO lines '<func>: <n> Bytes -> Algo <a> proto <p> ...' (names or
+    enum numbers; {} when NCCL does not print them).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    out = {}
+    pat = re.compile(rf'{func}: (\d+) Bytes -> Algo (\w+) proto (\w+)')
+    for m in pat.finditer(text):
+        out[int(m.group(1))] = (f'{_nccl_name(m.group(2), _NCCL_ALGOS)}/'
+                                f'{_nccl_name(m.group(3), _NCCL_PROTOS)}')
+    return out
+
+def _parse_info(text):
+    """A digest of NCCL's INFO lines: version, ranks and nodes, the
+    transports between ranks, the number of channels, each channel's ring
+    order, the trees (parent of each rank per channel), the tuner's
+    all-reduce table and the choice per message size.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    ver = re.search(r'NCCL version (\S+)', text)
+    comm = re.search(r'nRanks (\d+) nNodes (\d+)', text)
+    via = sorted({m.group(1) for m in re.finditer(
+        r'\] -> \d+\[\d+\] (?:\[\w+\] )?via (\S+)', text)})
+    rings = {}
+    for m in re.finditer(r'Channel (\d+)/(\d+) :((?:[ \t]+\d+)+)[ \t]*$',
+                         text, re.M):
+        rings[int(m.group(1))] = [int(x) for x in m.group(3).split()]
+    nchan = re.search(r'(\d+) coll channels', text)
+    trees = {}  # channel -> {rank: parent}
+    for m in re.finditer(r'Trees((?: \[\d+\] [-\d/]+->\d+->-?\d+)+)', text):
+        for c, rank, up in re.findall(r'\[(\d+)\] [-\d/]+->(\d+)->(-?\d+)',
+                                      m.group(1)):
+            trees.setdefault(int(c), {})[int(rank)] = int(up)
+    return dict(version=ver.group(1).split('+')[0] if ver else None,
+                n_ranks=int(comm.group(1)) if comm else None,
+                n_nodes=int(comm.group(2)) if comm else None,
+                transports=via, rings=rings,
+                channels=int(nchan.group(1)) if nchan else len(rings),
+                trees=trees, tuner=_tuner_table(text), choices=_choices(text))
+
+def _chain(parent):
+    """'3 -> 2 -> 1 -> 0 (a chain)' when the tree {rank: parent, -1 at the
+    root} is a chain, else its edges.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    kids = collections.Counter(p for p in parent.values() if p >= 0)
+    leaves = [r for r in parent if r not in kids]
+    if len(leaves) == 1 and max(kids.values(), default=0) <= 1:
+        path, r = [], leaves[0]
+        while r >= 0 and len(path) <= len(parent):
+            path.append(r)
+            r = parent.get(r, -1)
+        return ' -> '.join(map(str, path)) + ' (a chain to the root)'
+    return ', '.join(f'{r} -> {p}' for r, p in sorted(parent.items()))
+
+def _ranges(choices):
+    """'Ring/LL up to 64 KiB, Ring/Simple from 128 KiB' from {bytes: pair}.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    runs = []
+    for size in sorted(choices):
+        if runs and runs[-1][0] == choices[size]:
+            runs[-1][2] = size
+        else:
+            runs.append([choices[size], size, size])
+    if len(runs) == 1:
+        return f'{runs[0][0]} at every size'
+    parts = []
+    for i, (pair, lo, hi) in enumerate(runs):
+        if i == 0:
+            parts.append(f'{pair} up to {d2l._hw_bytes(hi)}')
+        elif i == len(runs) - 1:
+            parts.append(f'{pair} from {d2l._hw_bytes(lo)}')
+        else:
+            parts.append(f'{pair} {d2l._hw_bytes(lo)}-{d2l._hw_bytes(hi)}')
+    return ', '.join(parts)
+
+def _show_info(d, width=79):
+    """At most eight lines: version and ranks, transports, channels and
+    ring order, the distinct trees (two at most), the tuner's all-reduce
+    model of each pair it may use (its algorithm bandwidth converted to
+    nccl-tests' bus bandwidth, the convention of the fits) and the pairs it
+    disabled, the choice per size.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    import textwrap
+    if not isinstance(d, dict) or not d.get('version'):
+        label = (d.get('label') if isinstance(d, dict) else
+                 getattr(d, 'attrs', {}).get('label'))
+        print(label or 'NCCL INFO not recorded')
+        return
+    say = lambda s: print(textwrap.fill(s, width, subsequent_indent='  '))
+    say(f"NCCL {d['version']}: {d['n_ranks']} ranks on {d['n_nodes']} "
+        f"node{'s' if (d['n_nodes'] or 1) > 1 else ''}; transport "
+        f"between ranks: {', '.join(d['transports']) or 'not reported'}")
+    if d['rings']:
+        orders = sorted({' '.join(map(str, r)) for r in d['rings'].values()})
+        say(f"{d['channels']} channels; ring order {'; '.join(orders)}")
+    shown = []
+    for c in sorted(d['trees'], key=int):
+        text = _chain({int(k): v for k, v in d['trees'][c].items()})
+        if text not in shown and len(shown) < 2:
+            shown.append(text)
+            say(f'tree of channel {c}: {text}')
+    tab = {tuple(k.split('/')) if isinstance(k, str) else tuple(k): v
+           for k, v in d['tuner'].items()}
+    tab = {k: v for k, v in tab.items() if k[0] in ('Ring', 'Tree')}
+    if tab:  # NCCL's bandwidths are algorithm bandwidths: shown as busbw
+        phi = d2l.nccl_busbw_factor('all_reduce', max(d['n_ranks'] or 2, 2))
+        on = [f'{a}/{p} {lat:.0f} us, {phi * bw:.1f} GB/s'
+              for (a, p), (lat, bw) in sorted(tab.items()) if bw > 0]
+        off = [f'{a}/{p}' for (a, p), (_, bw) in sorted(tab.items())
+               if bw <= 0]
+        say('tuner model of an all-reduce (latency, busbw as nccl-tests '
+            'reports it): ' + ', '.join(on)
+            + (f"; disabled: {', '.join(off)}" if off else ''))
+    if d['choices']:
+        chosen = {int(k): v for k, v in d['choices'].items()}
+        say(f"tuner's choice: {_ranges(chosen)}")
+
+def _info_compute(gpus, max_bytes=2**28):
+    """NCCL's digest of all-reduces on gpus from 8 B to max_bytes (factor
+    4, one timed iteration each).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    run, text = _info_run(gpus, args=('-b', 8, '-e', max_bytes, '-f', 4,
+                                      '-w', 1, '-n', 1, '-c', 0))
+    if run is None:
+        return dict(version=None, label='no nccl-tests binary: NCCL INFO '
+                    'not recorded')
+    if run.refused:
+        raise RuntimeError(f'NCCL INFO run: {run.refused}')
+    d = _parse_info(text)
+    d['tuner'] = {f'{a}/{p}': v for (a, p), v in d['tuner'].items()}
+    return d
+
+def nccl_info(gpus=(0, 1, 2, 3)):
+    """What NCCL builds on this machine's GPUs `gpus` for an all-reduce
+    (NCCL_DEBUG=INFO, digested in at most eight lines): live with two or
+    more GPUs (it depends only on the machine and the software), else the
+    committed box header. Committed as box-coll's entry 'info'.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    gpus = tuple(gpus)
+    if 'box-coll' in d2l._hw_regenerating():
+        return d2l._hw_result('box-coll', lambda: _info_compute(gpus),
+                              dict(gpus=list(gpus)), entry='info',
+                              show=_show_info)
+    if torch.cuda.device_count() >= 2 and len(gpus) >= 2:
+        with d2l._quiet():
+            d = _info_compute(gpus)
+        _show_info(d)
+        return d
+    print('needs two GPUs: the committed box header is shown')
+    d = d2l.hw_box_log('box-coll', 'info')
+    _show_info(d)
+    return d
+
+def _pair_env(algo, proto):
+    return '' if algo == 'default' else f'NCCL_ALGO={algo} NCCL_PROTO={proto}'
+
+def _sizes(lo, hi, factor=2):
+    n = int(round(math.log(hi / lo, factor)))
+    return [int(lo * factor**i) for i in range(n + 1)]
+
+def _pair_check(gpus, algo, proto, spec):
+    """(reason or '', {bytes: pair NCCL ran}, the tuner's table) of one
+    pair: a short run with NCCL_DEBUG=INFO and the result check at every
+    size of the sweep. A forced pair whose run reports no choice at all is
+    'unverified' (an NCCL that stopped printing its choice lines must not
+    keep every forced pair unchecked).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    run, text = _info_run(gpus, _pair_env(algo, proto),
+                          ('-b', spec['min_bytes'], '-e', spec['max_bytes'],
+                           '-f', 2, '-w', 1, '-n', 1, '-c', 1),
+                          spec['timeout_s'])
+    forced = algo != 'default'
+    if run is None:  # no nccl-tests: no INFO run to check against
+        return ('unverified' if forced else ''), {}, {}
+    if run.refused:
+        return ('timed out' if run.refused.startswith('timeout')
+                else 'refused'), {}, {}
+    table = d2l.parse_nccl_tests(run.stdout)
+    if (table[['oop_wrong', 'ip_wrong']].fillna(0) > 0).any().any():
+        return 'wrong results', {}, {}
+    used, tuner = _choices(text), _tuner_table(text)
+    want = _pair_name(algo, proto).lower()
+    other = sorted({u for u in used.values()
+                    if forced and u.lower() != want})
+    if other:
+        return f"ignored: ran {', '.join(other)}", used, tuner
+    if forced and not used:
+        return 'unverified', used, tuner
+    return '', used, tuner
+
+def _pair_sweep(gpus, algo, proto, spec, timeout_s=None, sizes=None):
+    """The timed sweep of one pair (factor 2 between sizes): nccl-tests'
+    table (the torch.distributed fallback without the binary); attrs
+    refused.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    sizes = sizes or (spec['min_bytes'], spec['max_bytes'])
+    env = _pair_env(algo, proto)
+    exe = d2l.hw_bin('all_reduce_perf')
+    timeout_s = timeout_s or spec['timeout_s']
+    if exe is not None:
+        run = d2l.hw_run([exe, '-b', sizes[0], '-e', sizes[-1], '-f', 2,
+                          '-g', len(gpus), '-w', spec['warmup'], '-n',
+                          spec['iters'], '-c', 0], timeout_s=timeout_s,
+                         env=d2l._nccl_tests_env(d2l._gpu_env(gpus, env)),
+                         record=True)
+        df = (d2l.parse_nccl_tests(run.stdout) if not run.refused else
+              pd.DataFrame(columns=list(d2l._NCCL_COLUMNS)))
+    else:
+        rows, run = d2l._torchrun_sweep(
+            'all_reduce', len(gpus), _sizes(sizes[0], sizes[-1]),
+            spec['iters'], spec['warmup'], d2l._gpu_env(gpus, env),
+            timeout_s)
+        df = d2l._rows_from_times(rows, 'all_reduce', len(gpus))
+    df.attrs['refused'] = run.refused
+    return df
+
+def _pairs_compute(config):
+    spec, gpus = _HW_COLL[config], tuple(range(_HW_COLL[config]['g']))
+    sizes = _sizes(spec['min_bytes'], spec['max_bytes'])
+    frames, dropped, tuner = [], {}, {}
+    for algo, proto in spec['pairs']:
+        name = _pair_name(algo, proto)
+        reason, used, table = _pair_check(gpus, algo, proto, spec)
+        if algo == 'default':  # the tuner's own table, unforced
+            tuner = {f'{a}/{p}': v for (a, p), v in table.items()}
+        df = None
+        if not reason:
+            df = _pair_sweep(gpus, algo, proto, spec)
+            if df.attrs['refused']:
+                reason = ('timed out' if df.attrs['refused'].startswith(
+                    'timeout') else 'refused')
+        if reason:
+            dropped[name] = reason
+            df = pd.DataFrame({'size': sizes})
+        df = df.set_index('size').reindex(sizes).reset_index()
+        df['used'] = [used.get(s, '') for s in sizes]
+        frames.append(df.assign(op='all_reduce', g=len(gpus), path='all',
+                                algo=name, proto=proto, env='',
+                                status=reason))
+    out = pd.concat(frames, ignore_index=True)
+    out.attrs.update(dropped=dropped, tuner=tuner,
+                     alpha_below=spec['alpha_below'],
+                     plateau_from=spec['plateau_from'],
+                     nccl='.'.join(map(str, torch.cuda.nccl.version())),
+                     tool='nccl-tests' if d2l.hw_bin('all_reduce_perf')
+                     else 'torch.distributed')
+    return out
+
+def _show_pairs(r):
+    """The lines naming the dropped pairs (at most two, by reason).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    if r.empty:
+        print(r.attrs.get('label', 'pending'))
+        return
+    by = collections.defaultdict(list)
+    for name, reason in r.attrs.get('dropped', {}).items():
+        by[reason].append(name)
+    for reason, names in sorted(by.items())[:2]:
+        print(f"dropped ({reason}): {', '.join(names)}")
+
+def _pairs_live(r, same):
+    """Re-time the full sweeps of the default, Ring/LL and Ring/Simple on
+    all cards and compare three sizes (with two or three cards: g = 2, then
+    each pair's bus bandwidth at the largest size, uncompared): one
+    line.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    n = torch.cuda.device_count()
+    if n < 2:
+        return 'needs two GPUs: the committed box run is shown'
+    spec = _HW_COLL['box']
+    g = spec['g'] if n >= spec['g'] else 2
+    compare = same and g == int(r.g.iloc[0])
+    pts, busbw, top = [], [], _HW_COLL_LIVE['sizes'][-1]
+    for algo, proto in _HW_COLL_LIVE['pairs']:
+        name = _pair_name(algo, proto)
+        if name in r.attrs.get('dropped', {}):
+            continue
+        df = _pair_sweep(tuple(range(g)), algo, proto, spec,
+                         _HW_COLL_LIVE['timeout_s'])  # the full sweep
+        if df.attrs['refused']:
+            return f"{name}: {df.attrs['refused']}; committed run shown"
+        t = lambda s: float(df.oop_us[df['size'] == s].iloc[0])
+        phi = d2l.nccl_busbw_factor('all_reduce', g)
+        busbw.append(f'{name} {phi * top / t(top) / 1e3:.1f}')  # GB/s
+        for s in _HW_COLL_LIVE['sizes']:
+            i = d2l._row(r, algo=name, size=s)
+            pts.append((f'{name} {d2l._hw_bytes(s)}', float(r.oop_us.iloc[i]),
+                        t(s), d2l._spread(r, 'oop_us', i, 0.05)))
+    if not compare:
+        return (f'{g} GPUs, busbw at {d2l._hw_bytes(top)} (GB/s):\n  '
+                + ', '.join(busbw))
+    return d2l._hw_agreement(pts, same, 'us')
+
+def nccl_algo_proto_sweeps(config='box'):
+    """The all-reduce on all cards of the box with NCCL's default choice
+    and with every forced pair of NCCL_ALGO x NCCL_PROTO (the configuration
+    _HW_COLL[config]): one long table (algo holds the pair, status the
+    reason a pair was dropped), committed in box-coll. A normal run prints
+    the dropped pairs and re-times three pairs.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    spec = _HW_COLL[config]
+    if spec.get('launcher') == 'campaign':
+        raise ValueError(f'{config} runs on several nodes through the '
+                         'campaign launcher, not here')
+    config_doc = dict(config=config, g=spec['g'],
+                      pairs=[list(p) for p in spec['pairs']],
+                      min_bytes=spec['min_bytes'], max_bytes=spec['max_bytes'],
+                      iters=spec['iters'], warmup=spec['warmup'])
+    r = d2l._hw_result('box-coll', lambda: _pairs_compute(config),
+                       config_doc, entry='pairs', live_check=_pairs_live,
+                       show=_show_pairs, live_label='three pairs')
+    if not torch.cuda.is_available() and not r.empty and (
+            'box-coll' not in d2l._hw_regenerating()):
+        print('no GPU: the committed box run is shown')
+    return r
+
+def _kept(pairs):
+    """{pair: (sizes, times in s)} of the pairs that were not dropped.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    out = {}
+    for name, x in pairs[pairs.status == ''].groupby('algo', sort=False):
+        x = x[x['size'] > 0].dropna(subset=['oop_us'])
+        out[name] = (x['size'].to_numpy(float), x.oop_us.to_numpy() / 1e6)
+    return out
+
+def _tuner_off(pairs):
+    """The pairs NCCL's own tuner disables on the measured machine
+    (bandwidth 0 in its table, attrs['tuner']): they run when forced and
+    pass a one-iteration check, but NCCL does not consider them safe
+    there. Empty when the table was not recorded.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    table = pairs.attrs.get('tuner') or {}
+    return {name for name, (_, bw) in table.items() if bw <= 0}
+
+def _say(text, width=79):
+    """Print text wrapped at width, continuation lines indented.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    import textwrap
+    print(textwrap.fill(text, width, subsequent_indent='  '))
+
+def _fmt_s(t):
+    """Seconds as '36 us', '167 us', '1.07 ms' or '169 ms'.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    return f'{t * 1e6:.0f} us' if t < 1e-3 else f'{t * 1e3:.3g} ms'
+
+def _crossing(s, t1, t2):
+    """The size where t1 - t2 changes sign from negative (t1 faster at
+    small sizes) to positive, by interpolation of log time over log size;
+    NaN when it does not.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    d = np.log(t1) - np.log(t2)
+    for i in range(len(d) - 1):
+        if d[i] < 0 <= d[i + 1]:
+            x = np.log(s[i]) + (np.log(s[i + 1]) - np.log(s[i])) * (
+                -d[i] / (d[i + 1] - d[i]))
+            return float(np.exp(x))
+    return float('nan')
+
+def pair_time(pairs, pair, size):
+    """Seconds of one all-reduce of size bytes with pair ('default',
+    'Ring/LL', ...) in a forced-pair table.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    return float(pairs.oop_us.iloc[d2l._row(pairs, algo=pair, size=size)]
+                 ) / 1e6
+
+def plot_algo_crossover(pairs, small='Ring/LL', large='Ring/Simple'):
+    """Time of one all-reduce of each kept forced pair relative to NCCL's
+    default (bold black at 1) against message size; a pair NCCL's tuner
+    disables is dashed and labelled so; a dotted line at the measured
+    crossover of small and large.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    kept, off = _kept(pairs), _tuner_off(pairs)
+    if 'default' not in kept:
+        print(pairs.attrs.get('label', 'no forced pairs'))
+        return
+    s, base = kept['default']
+    names = [n for n in kept if n != 'default']
+    rel = [np.interp(s, *kept[n]) / base for n in names]
+    d2l.plot([s] * (len(names) + 1), rel + [np.ones_like(s)],
+             xlabel='message size (bytes)',
+             ylabel="time / NCCL default's",
+             legend=[n + (' (off)' if n in off else '') for n in names]
+             + ['default'], xscale='log', figsize=(5, 3),
+             legend_loc='outside',
+             fmts=[f"C{i}{'--' if n in off else '-'}"
+                   for i, n in enumerate(names)] + ['k-'])
+    ax = d2l.plt.gca()
+    for line in ax.get_lines():
+        line.set_linewidth(1.0)
+    ax.get_lines()[len(names)].set_linewidth(2.5)
+    if small in kept and large in kept:
+        x = _crossing(kept[small][0], kept[small][1], kept[large][1])
+        if np.isfinite(x):
+            ax.axvline(x, color='k', linestyle=':', linewidth=1)
+
+def fit_pairs(pairs, small='Ring/LL', large='Ring/Simple',
+              window=(2**14, 2**20)):
+    """alpha (s) and beta (bytes/s, bus bandwidth) per kept pair of a
+    forced-pair table (fit_collectives' two regimes, 95% intervals over
+    the regeneration's processes), indexed by (algo, proto); attrs
+    'crossover': the measured and the predicted size at which large
+    overtakes small (t = alpha + phi S / beta of each fit; NaN with the
+    reason in 'why' when the fits predict none) and, for the sizes in
+    window, each fit against its measured times and the two fitted lines
+    against each other ('resid', 'gap'), 'off': the pairs NCCL's tuner
+    disables. A campaign log gives its 'pairs' entry's fits, or
+    while it is pending an empty table whose attrs['status'] is its status
+    line.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    if isinstance(pairs, d2l.CampaignPending):
+        return d2l.fit_collectives(pairs)
+    if isinstance(pairs, dict):
+        pairs = pairs['pairs']
+    if pairs.empty:
+        return d2l._hw_pending('box-coll')
+    rows, kept = [], _kept(pairs)
+    for name in kept:
+        ab = d2l.fit_collectives(pairs, algo=name)
+        r = ab.iloc[0].to_dict()
+        r['algo'], r['proto'] = (('default', 'default') if name == 'default'
+                                 else name.split('/'))
+        rows.append(r)
+    out = pd.DataFrame(rows).set_index(['algo', 'proto'])
+    out.attrs.update(n_proc=ab.attrs.get('n_proc', 1),
+                     g=int(pairs.g.iloc[0]), off=sorted(_tuner_off(pairs)))
+    if small in kept and large in kept:
+        phi = d2l.nccl_busbw_factor('all_reduce', out.attrs['g'])
+        a, b = (out.loc[tuple(n.split('/'))] for n in (small, large))
+        why = (f"{small}'s fitted bandwidth is not below {large}'s"
+               if a.beta >= b.beta else
+               f"{small}'s fitted alpha is not below {large}'s"
+               if a.alpha >= b.alpha else '')
+        pred = float('nan') if why else (b.alpha - a.alpha) / (
+            phi * (1 / a.beta - 1 / b.beta))
+        s, t1 = kept[small]
+        out.attrs['crossover'] = dict(
+            small=small, large=large, why=why,
+            measured=_crossing(s, t1, kept[large][1]), predicted=float(pred),
+            **_pair_residuals(kept, a, b, small, large, phi, window))
+    return out
+
+def _pair_residuals(kept, a, b, small, large, phi, window):
+    """How well the two alpha-beta lines t = alpha + phi S / beta (fits a
+    of small, b of large) describe the sizes in window (lo, hi bytes):
+    each fit against its measured times (fit / measured - 1, smallest and
+    largest), and the large pair's fitted line against the small pair's
+    at both ends of the window; {} without sizes there.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    lo, hi = window
+    line = lambda r, x: r.alpha + phi * x / r.beta
+    resid = {}
+    for name, r in ((small, a), (large, b)):
+        x, t = kept[name]
+        m = (x >= lo) & (x <= hi)
+        if not m.any():
+            return {}
+        e = line(r, x[m]) / t[m] - 1
+        resid[name] = (float(e.min()), float(e.max()))
+    x = kept[small][0]
+    x = x[(x >= lo) & (x <= hi)][[0, -1]]
+    gap = line(b, x) / line(a, x) - 1
+    return dict(window=(int(x[0]), int(x[1])), resid=resid,
+                gap=(float(gap[0]), float(gap[1])))
+
+def show_pair_fits(fits):
+    """At most seven rows: algorithm, protocol ('(off)' when NCCL's tuner
+    disables the pair), alpha (us), beta (GB/s) and beta's 95% interval;
+    one line with the measured and the predicted crossover, and one with
+    the two fits' errors near it. For a pending log its status line.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    if fits.empty:
+        print(fits.attrs.get('status') or fits.attrs.get('label', 'no fits'))
+        return
+    off = set(fits.attrs.get('off', []))
+    ci = lambda lo, hi: ('-' if np.isnan(lo) else
+                         f'{lo / 1e9:.2f}-{hi / 1e9:.2f}')
+    d2l.show_table(pd.DataFrame({
+        'algo': [i[0] for i in fits.index],
+        'proto': [i[1] + (' (off)' if '/'.join(i) in off else '')
+                  for i in fits.index],
+        'alpha (us)': fits.alpha.to_numpy() * 1e6,
+        'beta (GB/s)': fits.beta.to_numpy() / 1e9,
+        'beta 95%': [ci(lo, hi) for lo, hi in zip(fits.beta_lo,
+                                                  fits.beta_hi)]}),
+        digits={'alpha (us)': 0, 'beta (GB/s)': 2}, max_rows=7, width=79)
+    x = fits.attrs.get('crossover')
+    if x:
+        size = lambda b: _approx_bytes(b) if np.isfinite(b) else 'none'
+        _say(f"{x['large']} overtakes {x['small']} at {size(x['measured'])} "
+             + (f"measured; no crossover predicted: {x['why']}" if x['why']
+                else f"measured, {size(x['predicted'])} predicted by the "
+                'fits'))
+        if x.get('resid'):
+            lo, hi = (d2l._hw_bytes(b) for b in x['window'])
+            def pct(e):  # '+11%', '-2%', '0%' (never '-0%')
+                text = f'{100 * e:+.0f}%'
+                return '0%' if text[1:] == '0%' else text
+            fits_vs = ', '.join(f'{n} {pct(e0)} to {pct(e1)}'
+                                for n, (e0, e1) in x['resid'].items())
+            _say(f'fit against measured, {lo} to {hi}: {fits_vs}; '
+                 f"{x['large']}'s fit against {x['small']}'s: "
+                 f"{pct(x['gap'][0])} at {lo}, {pct(x['gap'][1])} at {hi}")
+
+def _approx_bytes(b):
+    """73159.2 -> '71 KiB': two significant digits.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    for unit, size in (('GiB', 2**30), ('MiB', 2**20), ('KiB', 2**10)):
+        if b >= size:
+            return f'{d2l._hw_sig(b / size)} {unit}'
+    return f'{d2l._hw_sig(b)} B'
+
+def _proc_times(pairs, name):
+    """(sizes, per-process times in s, shape processes x sizes) of one
+    pair; one row when the table has no per-process times.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    hit = ((pairs.algo == name) & (pairs['size'] > 0)).to_numpy()
+    procs = pairs.attrs.get('proc_us') or [pairs.oop_us.tolist()]
+    t = np.asarray(procs, dtype=float)[:, hit] / 1e6
+    return pairs['size'].to_numpy()[hit], t
+
+def _med_mad(pairs, name):
+    """(sizes, median time in s, median absolute deviation in s) of one
+    pair over the regeneration's processes (MAD 0 with one process).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    s, t = _proc_times(pairs, name)
+    med = np.median(t, axis=0)
+    return s, med, np.median(np.abs(t - med), axis=0)
+
+def protocol_order(pairs, small='Ring/LL', large='Ring/Simple', k=3,
+                   floor=0.02):
+    """Claim C2's first half: small is faster at the smallest size, large
+    at the largest. One line per size with both times and the gap in
+    noise units (the larger MAD of the two times over the processes, at
+    least floor of the faster time); returns the two gaps in noise units,
+    positive when the expected pair is faster. A gap within k units is
+    called within noise.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    if small not in _kept(pairs) or large not in _kept(pairs):
+        print(f'{small} or {large} dropped: no protocol order')
+        return np.array([])
+    stats, units = {n: _med_mad(pairs, n) for n in (small, large)}, []
+    for i, fast, slow in ((0, small, large), (-1, large, small)):
+        (s, t_f, m_f), (_, t_s, m_s) = stats[fast], stats[slow]
+        noise = max(m_f[i], m_s[i], floor * min(t_f[i], t_s[i]))
+        units.append((t_s[i] - t_f[i]) / noise)
+        verdict = (f'{fast} faster' if units[-1] > k else
+                   f'{slow} faster' if units[-1] < -k else 'within noise')
+        _say(f'{d2l._hw_bytes(int(s[i]))}: {fast} {_fmt_s(t_f[i])}, {slow} '
+             f'{_fmt_s(t_s[i])}: {verdict} ({units[-1]:+.1f} noise units)')
+    return np.array(units)
+
+def _regret_table(pairs, floor=0.02):
+    """Per size at which NCCL reported its choice ('own', in the default's
+    `used` column): the default's time, the forced copy of its own choice,
+    the best other forced pair the tuner enables and its time; 'cost', the
+    forced copy over the default minus 1 (what forcing changes besides the
+    pair); 'gain', the time the best pair saves against the forced own
+    choice (both forced: the comparison is not confounded by forcing);
+    'units', that gap over the noise unit, the largest of the MADs of the
+    two forced times, the cost of forcing and floor of the time.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    off = _tuner_off(pairs)
+    on = [n for n in _kept(pairs) if n != 'default' and n not in off]
+    used = pairs[pairs.algo == 'default'].set_index('size')['used']
+    s, t_def, _ = _med_mad(pairs, 'default')
+    stats = {n: _med_mad(pairs, n)[1:] for n in on}
+    rows = []
+    for i, size in enumerate(s):
+        own = used.get(size, '')
+        rivals = [n for n in on if n != own]
+        if own not in stats or not rivals:
+            continue
+        best = min(rivals, key=lambda n: stats[n][0][i])
+        (t_own, m_own), (t_best, m_best) = (
+            (stats[n][0][i], stats[n][1][i]) for n in (own, best))
+        noise = max(m_own, m_best, math.fabs(t_def[i] - t_own),
+                    floor * t_best)
+        rows.append(dict(size=int(size), own=own, default_s=t_def[i],
+                         own_s=t_own, best=best, best_s=t_best,
+                         cost=t_own / t_def[i] - 1, gain=1 - t_best / t_own,
+                         units=(t_own - t_best) / noise))
+    return pd.DataFrame(rows)
+
+def _tuner_switch(pairs, small, large):
+    """Bytes at which NCCL's own table (attrs['tuner'], latency in us,
+    algorithm bandwidth in GB/s) switches from small to large; NaN when
+    the table lacks either or predicts no switch.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    table = pairs.attrs.get('tuner') or {}
+    if small not in table or large not in table:
+        return float('nan')
+    (lat_s, bw_s), (lat_l, bw_l) = table[small], table[large]
+    if min(bw_s, bw_l) <= 0 or bw_s >= bw_l or lat_s >= lat_l:
+        return float('nan')
+    return (lat_l - lat_s) * 1e3 / (1 / bw_s - 1 / bw_l)  # GB/s = 1e3 B/us
+
+def tuner_regret(pairs, k=3, floor=0.02):
+    """Is NCCL's choice right? Claim C3, tested forced against forced
+    (_regret_table): the cost of forcing NCCL's own choice; the largest
+    gain of another enabled pair over it, in noise units; the number of
+    sizes within k units; the size at which the tuner's table switches
+    between its small- and large-message choices against where the forced
+    pairs cross. Returns the table.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    r = _regret_table(pairs, floor)
+    if r.empty:
+        print(pairs.attrs.get('label', "no NCCL choice or no forced pair"))
+        return r
+    c = r.cost.abs()
+    _say(f"cost of forcing NCCL's own choice: median {c.median():.0%}, up to "
+         f"{c.max():.0%} at {d2l._hw_bytes(int(r['size'][c.idxmax()]))}")
+    x = r.loc[r.units.idxmax()]
+    if x.units > k:
+        _say(f'largest gain over NCCL\'s choice, both forced: {x.best} '
+             f'{x.gain:.0%} faster than {x.own} at '
+             f"{d2l._hw_bytes(int(x['size']))} ({x.units:.1f} noise units)")
+    else:
+        _say(f"no forced pair beats NCCL's choice by more than {k} noise "
+             'units')
+    off = sorted(_tuner_off(pairs) & set(_kept(pairs)))
+    n_proc = len(pairs.attrs.get('proc_us') or [0])
+    _say(f'within {k} noise units at {int((r.units <= k).sum())} of '
+         f'{len(r)} sizes (unit: the largest of the MAD of {n_proc} run'
+         f"{'s' if n_proc > 1 else ''}, the cost of forcing and {floor:.0%})"
+         + (f"; {', '.join(off)} left out: off in NCCL's tuner" if off
+            else ''))
+    small, large = r.own.iloc[0], r.own.iloc[-1]
+    if small != large:
+        kept = _kept(pairs)
+        cross = _crossing(kept[small][0], kept[small][1], kept[large][1])
+        _say(f"NCCL's table switches {small} -> {large} at "
+             f'{_approx_bytes(_tuner_switch(pairs, small, large))}; '
+             f'forced, they cross at {_approx_bytes(cross)}')
+    return r
+
+def coll_symptoms(log, ab, k=3):
+    """The opening's two lines from the committed box-coll result (log:
+    hw_box_log('box-coll')) and sec_lm_server_paths' all-reduce fit ab
+    (box_alpha_beta()): the size at which a forced pair beats NCCL's own
+    choice by the most noise units (_regret_table), with both times; the
+    bus bandwidth NCCL's tuner assumes for its large-message choice
+    against the fitted one.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    pairs = log.get('pairs') if isinstance(log, dict) else log
+    if pairs is None or pairs.empty:
+        print(getattr(pairs, 'attrs', {}).get('label', 'box-coll pending'))
+        return
+    g, r = int(pairs.g.iloc[0]), _regret_table(pairs)
+    x = None if r.empty else r.loc[r.units.idxmax()]
+    if x is not None and x.units > k:
+        _say(f"{d2l._hw_bytes(int(x['size']))} on {g} GPUs: NCCL's choice "
+             f'{x.own} {_fmt_s(x.default_s)}, forced {x.best} '
+             f'{_fmt_s(x.best_s)}')
+    else:
+        print(f"all-reduce on {g} GPUs: NCCL's choice is within noise of "
+              'every forced pair')
+    table, used = pairs.attrs.get('tuner') or {}, r.own.iloc[-1] if len(
+        r) else ''
+    if table.get(used, (0, 0))[1] > 0:
+        phi = d2l.nccl_busbw_factor('all_reduce', g)
+        print(f"NCCL's model of {used}: {phi * table[used][1]:.0f} GB/s "
+              f"busbw; the measured line: {ab['beta'] / 1e9:.1f} GB/s")
+
+_HIER_SCRIPT = '''
+import json, os, sys, time, torch, torch.distributed as dist
+mode, sizes, iters, warmup, check = (sys.argv[1], json.loads(sys.argv[2]),
+                                     int(sys.argv[3]), int(sys.argv[4]),
+                                     int(sys.argv[5]))
+intra_ranks, inter_ranks = json.loads(sys.argv[6]), json.loads(sys.argv[7])
+exec(open(sys.argv[8]).read())  # hier_allreduce, as on the page
+rank, k = int(os.environ['RANK']), int(os.environ['WORLD_SIZE'])
+if mode == 'cuda':
+    dev = torch.device('cuda', int(os.environ['LOCAL_RANK']))
+    torch.cuda.set_device(dev)
+    dist.init_process_group('nccl', device_id=dev)
+    sync = torch.cuda.synchronize
+else:
+    dev = torch.device('cpu')
+    dist.init_process_group('gloo')
+    sync = lambda: None
+intra, _ = dist.new_subgroups_by_enumeration(intra_ranks)
+inter, _ = dist.new_subgroups_by_enumeration(inter_ranks, backend='gloo')
+gloo_world = dist.new_group(backend='gloo')
+def via_host(x, group):
+    if x.is_cuda:
+        h = torch.empty(x.shape, dtype=x.dtype, pin_memory=True)
+        h.copy_(x)
+        dist.all_reduce(h, group=group)
+        x.copy_(h)
+    else:
+        dist.all_reduce(x, group=group)
+g = len(intra_ranks[0])
+variants = {
+    'flat gloo': lambda x: via_host(x, gloo_world),
+    'flat NCCL': lambda x: dist.all_reduce(x),
+    'hierarchical': lambda x: hier_allreduce(x, intra, inter),
+    'intra stage': lambda x: dist.all_reduce(x, group=intra),
+    'inter stage': lambda x: via_host(x[:x.numel() // g], inter)}
+if check:
+    n = check // 4
+    gen = lambda r: torch.Generator().manual_seed(r)
+    ref = sum(torch.randn(n, generator=gen(r)) for r in range(k))
+    x = torch.randn(n, generator=gen(rank)).to(dev)
+    hier_allreduce(x, intra, inter)
+    sync()
+    err = float(((x.cpu() - ref).abs() / ref.abs().max()).max())
+    ok = bool(torch.allclose(x.cpu(), ref, rtol=1e-5, atol=1e-6))
+    if rank == 0:
+        print(json.dumps(dict(check=check, max_rel_err=err, ok=ok)),
+              flush=True)
+for size in sizes:
+    for name, op in variants.items():
+        x = torch.ones(size // 4, device=dev)
+        for _ in range(warmup):
+            op(x)
+        ts = []
+        for _ in range(iters):
+            sync()
+            dist.barrier()
+            t = time.perf_counter()
+            op(x)
+            sync()
+            ts.append(time.perf_counter() - t)
+        ts = torch.tensor(ts, device=dev)
+        dist.all_reduce(ts, op=dist.ReduceOp.MAX)
+        ts = ts.cpu()
+        med = ts.median()
+        if rank == 0:
+            print(json.dumps(dict(variant=name, size=size,
+                                  us=float(med) * 1e6,
+                                  mad_us=float((ts - med).abs().median())
+                                  * 1e6)), flush=True)
+dist.destroy_process_group()
+'''
+
+def _hier_run(mode, sizes, iters, warmup, check, intra, inter, timeout_s,
+              gpus=(0, 1, 2, 3)):
+    """(timing rows, check record, HWRun) of _HIER_SCRIPT in four torchrun
+    processes ('cuda': one GPU each; 'cpu': gloo on the CPU), in
+    sec_lm_networks' _gloo_env (its gloo groups; _GLOO_PIN pins each
+    rank), the cards made visible in 'cuda' mode.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    import inspect
+    with tempfile.TemporaryDirectory() as tmp:
+        path, fn = (os.path.join(tmp, f) for f in ('hier.py', 'fn.py'))
+        with open(path, 'w') as f:
+            f.write(d2l._GLOO_PIN + _HIER_SCRIPT)
+        with open(fn, 'w') as f:
+            f.write(inspect.getsource(d2l.hier_allreduce))
+        env = dict(d2l._gloo_env(), NCCL_DEBUG='WARN')
+        if mode == 'cuda':
+            env['CUDA_VISIBLE_DEVICES'] = ','.join(
+                d2l._hw_visible_uuids()[i] for i in gpus)
+        launcher = os.path.join(os.path.dirname(sys.executable), 'torchrun')
+        try:
+            run = d2l.hw_run(
+                [launcher, '--standalone', '--nproc-per-node=4', '--log-dir',
+                 tmp, '--redirects', '3', path, mode, json.dumps(sizes),
+                 iters, warmup, check, json.dumps(intra), json.dumps(inter),
+                 fn], timeout_s=timeout_s, env=env)
+        finally:
+            d2l._kill_workers(path)
+        logs = glob.glob(os.path.join(tmp, '*', 'attempt_0', '0',
+                                      'stdout.log'))
+        lines = []
+        if logs:
+            with open(logs[0]) as f:
+                lines = f.read().splitlines()
+    recs = [json.loads(l) for l in lines if l.startswith('{')]
+    rows = [r for r in recs if 'variant' in r]
+    check_rec = next((r for r in recs if 'check' in r), None)
+    return rows, check_rec, run
+
+def _hier_compute(config):
+    spec = _HW_COLL[config]
+    rows, check, run = _hier_run(
+        'cuda', spec['hier_sizes'], spec['hier_iters'], spec['hier_warmup'],
+        spec['check_bytes'], spec['intra'], spec['inter'],
+        spec['hier_timeout_s'])
+    if run.refused or not rows or check is None:
+        raise RuntimeError('hierarchical benchmark: '
+                           f'{run.refused or "no rows"}\n{run.stderr[-2000:]}')
+    out = pd.DataFrame(rows)
+    rel = d2l._smi_relations()
+    out.attrs.update(check=check, intra=spec['intra'], inter=spec['inter'],
+                     intra_relation=rel(*spec['intra'][0][:2]),
+                     inter_relation=rel(*spec['inter'][0][:2]),
+                     gloo_env=d2l._gloo_env())
+    return out
+
+_HIER_ROWS = ('flat gloo', 'flat NCCL', 'hierarchical', 'intra stage',
+              'inter stage')
+
+def _hier_predict(r):
+    """{'pred': predicted seconds per row of r, 'ratio': the 2-rank
+    intra/inter bandwidth ratio of the fits, 'gloo4', 'shm': the inputs of
+    the C4 gate} from the committed fits of sec_lm_server_paths (NCCL on
+    the intra pair's relation and on all four cards) and sec_lm_networks
+    (gloo over loopback on 2 and 4 ranks); None while any is absent.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    try:
+        pair = d2l.box_alpha_beta(g=2, path=r.attrs['intra_relation'])
+        four = d2l.box_alpha_beta(g=4)
+        gloo = d2l.fit_collectives(d2l.hw_box_log('box-net', 'gloo'))
+    except (KeyError, RuntimeError):
+        return None
+    if gloo.empty:
+        return None
+    g2, g4 = (gloo.loc[('all_reduce', k, 'loopback')] for k in (2, 4))
+    a_in, b_in = pair['alpha'] / 2, pair['beta']  # per ring step
+    ring = d2l.ring_allreduce_time
+    model = {
+        'flat gloo': lambda S: ring(S, 4, g4.alpha_step, g4.beta),
+        'flat NCCL': lambda S: ring(S, 4, four['alpha'] / 6, four['beta']),
+        'hierarchical': lambda S: d2l.hier_allreduce_time(
+            S, 2, 2, a_in, b_in, g2.alpha_step, g2.beta, rails=2),
+        'intra stage': lambda S: ring(S, 2, a_in, b_in),
+        'inter stage': lambda S: ring(S / 2, 2, g2.alpha_step, g2.beta)}
+    pred = np.array([model[v](s) for v, s in zip(r.variant, r['size'])])
+    return dict(pred=pred, ratio=b_in / g2.beta, gloo4=g4, shm=four)
+
+def _c4_gate(gloo4, shm):
+    """The gate of claim C4, fixed before the box-net regeneration (ch22
+    spec log, "The 22.6 gate rule"): C4 stands, gloo over loopback being
+    the emulated slow network, iff the whole 95% interval of gloo's
+    4-rank beta lies below half the beta of NCCL's shared-memory path on
+    the four cards; with one process (no interval) iff gloo's beta lies
+    below a third. (stands, the line stating inputs, ratios and branch).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    beta, hi, b_shm = gloo4.beta, gloo4.beta_hi, shm['beta']
+    if np.isfinite(hi):
+        stands = hi < b_shm / 2
+        ci, rule = f' (95% {gloo4.beta_lo / 1e9:.2f}-{hi / 1e9:.2f})', (
+            "gloo's interval is below half" if stands else
+            "gloo's interval is not below half")
+    else:
+        stands, ci = beta < b_shm / 3, ' (one run)'
+        rule = ('one run, gloo is below a third' if stands else
+                'one run, gloo is not below a third')
+    branch = ('C4 stands' if stands else
+              'C4 takes its fallback (gloo is slower by latency only)')
+    return stands, (
+        f"C4 gate: NCCL's shared memory {b_shm / 1e9:.2f} GB/s busbw, gloo "
+        f'on 4 ranks {beta / 1e9:.2f}{ci}: {b_shm / beta:.1f}x the '
+        f"bandwidth, 1/{gloo4.alpha / shm['alpha']:.0f} the latency; {rule}, "
+        f'so {branch}')
+
+def _show_hier(r, sizes=(2**24, 2**28)):
+    """At most five rows: each variant's time (ms) at two sizes, measured
+    and predicted by the closed forms; one line with the hierarchical gain
+    over the flat gloo baseline, measured and predicted; one with the
+    intra/inter bandwidth ratio of the 2-rank stages, measured and from
+    the fits; the C4 gate's line (_c4_gate).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    if r.empty:
+        print(r.attrs.get('label', 'pending'))
+        return
+    regen = 'box-coll' in d2l._hw_regenerating()
+    p = None if regen else _hier_predict(r)
+    t = r.assign(model=p['pred'] if p else np.nan)
+    cols = {}
+    for s in sizes:
+        x = t[t['size'] == s].set_index('variant').reindex(list(_HIER_ROWS))
+        cols[(d2l._hw_bytes(s), 'ms')] = x.us.to_numpy() / 1e3
+        if p:
+            cols[(d2l._hw_bytes(s), 'model')] = x.model.to_numpy() * 1e3
+    d2l.show_table(pd.DataFrame(cols, index=list(_HIER_ROWS)), digits=1,
+                   width=79)
+    big = t[t['size'] == max(sizes)].set_index('variant')
+    gain = lambda c: big[c]['flat gloo'] / big[c]['hierarchical']
+    _say(f'at {d2l._hw_bytes(max(sizes))}: hierarchical {gain("us"):.1f}x '
+         'faster than flat gloo' + (
+             f' ({gain("model"):.1f}x by the model)' if p else '' if regen
+             else ' (no model: the box-p2p and box-net fits are absent)'))
+    # a 2-rank ring moves S per rank in the intra stage, S / 2 in the inter
+    ratio = 2 * big.us['inter stage'] / big.us['intra stage']
+    print(f'2-rank stages: intra/inter bandwidth {ratio:.1f}x measured'
+          + (f", {p['ratio']:.1f}x from the fits" if p else ''))
+    if p:
+        _say(_c4_gate(p['gloo4'], p['shm'])[1])
+
+def _check_line(rec, where):
+    if rec is None:
+        return f'{where}: correctness check not run'
+    verdict = '=' if rec['ok'] else 'DIFFERS FROM'
+    return (f"{where}: hier_allreduce {verdict} CPU sum (rtol 1e-5, "
+            f"max error {rec['max_rel_err']:.0e})")
+
+def hier_vs_flat(config='box'):
+    """The hand-written hierarchical all-reduce (NCCL inside the pairs 0-1
+    and 2-3, gloo over loopback across them) against the flat all-reduce on
+    gloo and on NCCL, and its two stages alone, from 1 MiB to 256 MiB on
+    four GPUs: a long table variant, size, us, mad_us (committed in
+    box-coll) and model_us, the closed forms' prediction from the earlier
+    sections' fits (NaN while they are absent). A normal run re-times 64
+    MiB on four GPUs and checks hier_allreduce against a CPU sum (on four
+    CPU gloo processes without four GPUs).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    spec, checks = _HW_COLL[config], []
+    def live(r, same):
+        rows, check, run = _hier_run(
+            'cuda', [_HW_COLL_LIVE['hier_size']], 5, 2, spec['check_bytes'],
+            spec['intra'], spec['inter'], _HW_COLL_LIVE['timeout_s'])
+        checks.append(check)
+        if run.refused or not rows:
+            return f'{run.refused or "no rows"}; committed run shown'
+        got = {x['variant']: x['us'] for x in rows}
+        pts = []
+        for v in ('flat gloo', 'flat NCCL', 'hierarchical'):
+            i = d2l._row(r, variant=v, size=_HW_COLL_LIVE['hier_size'])
+            pts.append((v, float(r.us.iloc[i]), got[v],
+                        d2l._spread(r, 'us', i, 0.05)))
+        return d2l._hw_agreement(pts, same, 'us')
+    four = torch.cuda.device_count() >= 4
+    r = d2l._hw_result(
+        'box-coll', lambda: _hier_compute(config),
+        dict(config=config, sizes=spec['hier_sizes'],
+             iters=spec['hier_iters'], warmup=spec['hier_warmup'],
+             intra=spec['intra'], inter=spec['inter']),
+        entry='hier', live_check=live if four else None, show=_show_hier,
+        live_label='64 MiB')
+    if 'box-coll' in d2l._hw_regenerating() or r.empty:
+        return r
+    p = _hier_predict(r)
+    r = r.assign(model_us=p['pred'] * 1e6 if p else np.nan)
+    if four:
+        print(_check_line(checks[0] if checks else None, 'live, 4 GPUs'))
+    else:
+        _say('needs four GPUs: committed run shown; the check runs on 4 CPU '
+             'processes, gloo over loopback (not a datacenter network)')
+        with d2l._quiet():
+            _, check, _ = _hier_run('cpu', [], 1, 0, spec['check_bytes'],
+                                    spec['intra'], spec['inter'],
+                                    _HW_COLL_LIVE['timeout_s'])
+        print(_check_line(check, '4 CPU processes'))
+    return r
+
+def _coll_check(config):
+    spec = _HW_COLL[config]
+    if spec.get('launcher') == 'campaign':
+        raise ValueError(f'{config} runs on several nodes through '
+                         'tools/hw_campaign/cluster_t4.sbatch (the campaign '
+                         'launcher), not tools/hw_regen.py')
+    n = torch.cuda.device_count()
+    host = len(d2l._hw_smi('--query-gpu=index'))
+    if n < spec['g'] or n != host:
+        raise RuntimeError(f"box-coll needs every GPU of the host and at "
+                           f"least {spec['g']} ({host} on the host, {n} "
+                           'visible): lock them all')
+
+def regen_coll(config='box'):
+    """Driver of box-coll: NCCL's INFO digest on all cards, the forced
+    pairs and the hierarchical benchmark.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    _coll_check(config)
+    nccl_info(gpus=tuple(range(_HW_COLL[config]['g'])))
+    pairs = nccl_algo_proto_sweeps(config)
+    hier_vs_flat(config)
+    return pairs
+
+def _coll_records(fits, info):
+    """alpha_beta.json rows of the kept pairs (sec_lm_server_paths' schema;
+    algo and proto None for NCCL's default).
+
+    Defined in :numref:`sec_lm_collectives`"""
+    num = lambda x: None if np.isnan(x) else float(x)
+    via = ' '.join((info or {}).get('transports', []))
+    link = ('nvlink' if 'NVL' in via else 'pcie_p2p' if 'P2P' in via
+            else 'pcie_host_staged')
+    recs = []
+    for (algo, proto), r in fits.iterrows():
+        recs.append(dict(
+            scope='intra_node', link=link, op='all_reduce',
+            g=int(fits.attrs['g']), algo=None if algo == 'default' else algo,
+            proto=None if proto == 'default' else proto,
+            transport=d2l._transport(info), path='all', env=None,
+            alpha_s=float(r.alpha), beta_Bps=float(r.beta),
+            alpha_ci95=[num(r.alpha_lo), num(r.alpha_hi)],
+            beta_ci95=[num(r.beta_lo), num(r.beta_hi)],
+            n_half_bytes=float(r.n_half), resid_rel=float(r.resid_rel),
+            n_points=int(r.n_points)))
+    return recs
+
+def regen_coll_prepare(folder, n):
+    """Before tools/hw_regen.py combines processes proc0..proc{n-1}: a pair
+    dropped in any process is dropped in every one (times NaN, status and
+    attrs['dropped'] '<reason> in k of n runs' when k < n), and each size's
+    `used` is the value most processes reported.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    paths = [os.path.join(folder, f'proc{i}', 'pairs.json.gz')
+             for i in range(n)]
+    parts = [d2l._hw_read(p) for p in paths]
+    why = collections.defaultdict(list)
+    for t, _ in parts:
+        for name, reason in t.attrs.get('dropped', {}).items():
+            why[name].append(reason)
+    dropped = {name: r[0] + (f' in {len(r)} of {n} runs' if len(r) < n
+                             else '') for name, r in why.items()}
+    keys = ['size', 'op', 'g', 'path', 'algo', 'proto', 'env', 'status',
+            'used']
+    used = [collections.Counter(u).most_common(1)[0][0]
+            for u in zip(*(t.used.tolist() for t, _ in parts))]
+    for (t, meta), path in zip(parts, paths):
+        t['used'] = used
+        for name, reason in dropped.items():
+            hit = t.algo == name
+            t.loc[hit, [c for c in t.columns if c not in keys]] = np.nan
+            t.loc[hit, ['status', 'used']] = [reason, '']
+        t.attrs['dropped'] = dropped
+        d2l._hw_write(path, t, meta)
+
+def regen_coll_finish(folder):
+    """After tools/hw_regen.py combined the processes: every process's
+    times with the combined tables, and alpha_beta.json.
+
+    Defined in :numref:`sec_lm_collectives`"""
+    for entry, col in (('pairs', 'oop_us'), ('hier', 'us')):
+        path = os.path.join(folder, f'{entry}.json.gz')
+        table, meta = d2l._hw_read(path)
+        procs = sorted(glob.glob(os.path.join(folder, 'proc*',
+                                              f'{entry}.json.gz')))
+        table.attrs['proc_us'] = [d2l._hw_read(p)[0][col].tolist()
+                                  for p in procs]
+        d2l._hw_write(path, table, meta)
+    pairs, _ = d2l._hw_read(os.path.join(folder, 'pairs.json.gz'))
+    info, _ = d2l._hw_read(os.path.join(folder, 'info.json.gz'))
+    recs = _coll_records(fit_pairs(pairs), info)
+    with open(os.path.join(folder, 'alpha_beta.json'), 'w') as f:
+        json.dump(recs, f, indent=1)
+    return recs
+
+d2l.DATA_HUB['lm-hw-prices-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-prices-v1.csv',
+    'f01fbc697cecf0b679800cf396ef67c5591f3e65')
+d2l.DATA_HUB['lm-hw-buildbox-power-v1'] = (
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-power-v1.tar',
+    'bb1534b3ab70a875afa35916b673df4a30df420b')
+d2l.DATA_HUB['lm-hw-buildbox-clocksweep-v2'] = (  # with the power caps
+    d2l.LM_DATA_URL + 'lm-hw-buildbox-clocksweep-v2.tar',
+    'ad5c1d56773a5763c8a8f74be783c5c76f8dbe60')
+
+d2l.HW_STATIC['hw-prices'] = ('lm-hw-prices-v1', 'csv')
+d2l.HW_ARTIFACTS['box-power'] = ('lm-hw-buildbox-power-v1', 'tar')
+d2l.HW_ARTIFACTS['box-clocksweep'] = ('lm-hw-buildbox-clocksweep-v2', 'tar')
+d2l.HW_CAMPAIGNS['mfu-table'] = (
+    'lm-mfu-table-v1', 'json', 'chapter 23', 'measured MFU per layout')
+d2l.HW_CAMPAIGNS['par-goodput'] = (
+    'lm-par-goodput-v1', 'json', 'chapter 23', 'goodput per layout')
+
+d2l.HW_JOBS['box-power'] = (
+    'regen_power', lambda: dict(config='box'))
+d2l.HW_JOBS['box-clocksweep'] = (
+    'hw_clock_regen', lambda: dict(config='box'))
+d2l.HW_CONFIG_LOGS[('box-clocksweep', 't2')] = 'a100-clocksweep'
+
+_HW_POWER = dict(model='Qwen/Qwen3-0.6B', L=512, micro_batch=2, hz=10,
+                 warm_s=2.0, decode_s=5.0)
+
+_HW_THROTTLE = (  # NVML clock-event reason bits and their display names
+    (0x1, 'idle'), (0x2, 'app clocks'), (0x4, 'SW power cap'),
+    (0x8, 'HW slowdown'), (0x10, 'sync boost'), (0x20, 'SW thermal'),
+    (0x40, 'HW thermal'), (0x80, 'power brake'), (0x100, 'display clocks'))
+
+def _hw_graph(fn, warmup=3):
+    """fn() captured in a CUDA graph (after warm-up calls and one call on a
+    side stream); returns the graph, whose replay() runs it.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        fn()
+    torch.cuda.current_stream().wait_stream(side)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fn()
+    return g
+
+def _decode_load(model, b, L):
+    """(step, tokens per step): one CUDA-graph decode step of b sequences
+    over a static cache holding L tokens (hw_decode_bench's step).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    token = torch.randint(model.config.vocab_size, (b, 1), device='cuda')
+    with torch.inference_mode():
+        cache, refill = d2l.hw_static_cache(model, b, L)
+        position = torch.tensor([L], device='cuda')
+
+        def step():  # the cache holds L tokens again: every replay is alike
+            refill()
+            model(token, past_key_values=cache, cache_position=position,
+                  logits_to_keep=1)
+        g = _hw_graph(step)
+    return g.replay, b
+
+def _random_micro_batch(b, T, vocab, device='cuda', seed=0):
+    """b one-document windows of T random token ids >= 32 (the reserved
+    ids excluded) and their shifted targets, as pretrain_step reads them.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    gen = torch.Generator().manual_seed(seed)
+    ids = torch.randint(32, vocab, (b, T + 1), generator=gen)
+    pos = torch.arange(T, dtype=torch.int32).expand(b, T).contiguous()
+    batch = dict(input_ids=ids[:, :-1].contiguous(), labels=ids[:, 1:].clone(),
+                 doc_ids=torch.zeros_like(pos), pos_ids=pos)
+    return {k: v.to(device) for k, v in batch.items()}
+
+def _train_load(arch, tokens_per_step, micro_batch):
+    """(step, tokens per step): one pretrain_step of the reference
+    architecture with random weights (fp32 master weights, bf16 autocast,
+    fused AdamW, the chunked loss, eager) on micro-batches of micro_batch
+    random sequences of arch.T tokens, accumulated to tokens_per_step.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    per_micro = micro_batch * arch.T
+    if tokens_per_step % per_micro:
+        raise ValueError(f'{tokens_per_step} tokens do not split into '
+                         f'micro-batches of {per_micro}')
+    cfg = d2l.r2_config('r2', arch=arch, compile=False)
+    torch.manual_seed(cfg.seed)
+    model = d2l.PackedGPT.from_arch(arch).cuda()
+    opt = torch.optim.AdamW(d2l.param_groups(model, cfg.wd), lr=1e-4,
+                            betas=cfg.betas, eps=cfg.eps, fused=True)
+    micro = [_random_micro_batch(micro_batch, arch.T, arch.vocab, seed=i)
+             for i in range(tokens_per_step // per_micro)]
+
+    def step():
+        d2l.pretrain_step(model, opt, micro, cfg, tokens_per_step)
+    return step, tokens_per_step
+
+def _power_load(name):
+    """(step, work per step, unit) of a named workload: 'idle', 'decode-b<b>'
+    (Qwen3-0.6B, context _HW_POWER['L']), 'matmul-<n>' (bf16 n x n x n) or
+    'train-<tokens>' (the reference architecture).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    kind, _, size = name.partition('-')
+    if kind == 'idle':
+        return (lambda: time.sleep(0.1)), 0, ''
+    if kind == 'decode':
+        model = d2l.hw_random_model(_HW_POWER['model'])
+        step, b = _decode_load(model, int(size[1:]), _HW_POWER['L'])
+        return step, b, 'token'
+    if kind == 'matmul':
+        n = int(size)
+        return d2l.hw_matmul_op(n, n, n, 'bf16'), 2 * n**3, 'FLOP'
+    if kind == 'train':
+        step, tokens = _train_load(d2l.r2_config('r2').arch, int(size),
+                                   _HW_POWER['micro_batch'])
+        return step, tokens, 'token'
+    raise ValueError(f'unknown workload {name!r}')
+
+def _throttle_fractions(samples):
+    """Fraction of the trace's samples that carry each clock-event reason,
+    as thr_<name> entries.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    marks = [s['throttle'] for s in samples if s.get('throttle') is not None]
+    return {f'thr_{name.replace(" ", "_")}': (
+                sum(bool(m & bit) for m in marks) / len(marks) if marks
+                else math.nan) for bit, name in _HW_THROTTLE}
+
+def _throttle_names(row, share=0.5):
+    """The reasons a window's row carries in at least `share` of its
+    samples, or 'none'.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    names = [name for _, name in _HW_THROTTLE
+             if row.get(f'thr_{name.replace(" ", "_")}', 0) >= share]
+    return ', '.join(names) or 'none'
+
+def _hw_energy_j():
+    """The first visible GPU's cumulative energy counter in J (NVML's
+    nvmlDeviceGetTotalEnergyConsumption, Volta and later), or None where
+    it cannot be read.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        try:
+            h = pynvml.nvmlDeviceGetHandleByUUID(_hw_visible_uuids()[0])
+            return pynvml.nvmlDeviceGetTotalEnergyConsumption(h) / 1e3
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        return None
+
+def _power_window(step, work, seconds=None, steps=None, warm_s=None,
+                  hz=None):
+    """Run step() (work units each) for warm_s seconds, then for `seconds`
+    or `steps` under a power trace. A dict: rate (units/s), the median step
+    time and its median absolute deviation (ms), the trace's mean power (W,
+    trapezoid), median SM and memory clocks (MHz) and temperature, energy
+    per unit (J) from the trace and, independently, from the card's energy
+    counter, the clock-event fractions, whether a foreign process was on
+    the card, and the trace itself.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    warm_s = _HW_POWER['warm_s'] if warm_s is None else warm_s
+    hz = hz or _HW_POWER['hz']
+    t_warm = time.perf_counter()
+    while time.perf_counter() - t_warm < warm_s:
+        step()
+        torch.cuda.synchronize()
+    foreign = _hw_contention()[0]
+    with _hw_power_trace(hz) as samples:
+        E0, times, t0 = _hw_energy_j(), [], time.perf_counter()
+        while (len(times) < steps if steps
+               else time.perf_counter() - t0 < seconds):
+            t = time.perf_counter()
+            step()
+            torch.cuda.synchronize()
+            times.append(time.perf_counter() - t)
+        elapsed, E1 = time.perf_counter() - t0, _hw_energy_j()
+    foreign += _hw_contention()[0]
+    n, times = len(times), np.array(times)
+    rate = n * work / elapsed
+    P = np.array([s['power_w'] for s in samples], dtype=float)
+    ts = np.array([s['t'] for s in samples], dtype=float)
+    span = ts[-1] - ts[0] if len(ts) > 1 else 0.0
+    counted = work and E0 is not None and E1 is not None
+    return dict(
+        rate=rate, seconds=elapsed, steps=n,
+        step_ms=1e3 * float(np.median(times)),
+        step_mad_ms=1e3 * float(np.median(np.abs(times - np.median(times)))),
+        power_w=(np.trapezoid(P, ts) / span if span else
+                 float(np.mean(P)) if len(P) else math.nan),
+        sm_mhz=_hw_median(samples, 'sm_mhz'),
+        mem_mhz=_hw_median(samples, 'mem_mhz'),
+        temp_c=_hw_median(samples, 'temp_c'),
+        j_per_unit=(d2l.energy_per_token(samples, rate * span)
+                    if work and span else math.nan),
+        j_per_unit_counter=(E1 - E0) / (n * work) if counted else math.nan,
+        contended=float(bool(foreign)), **_throttle_fractions(samples),
+        trace=dict(t=ts.round(3).tolist(), power_w=P.round(1).tolist(),
+                   sm_mhz=[s.get('sm_mhz') for s in samples]))
+
+def _quiet_window(step, work, tries=3, **kwargs):
+    """_power_window, repeated while a foreign process shared the card, up
+    to tries windows; raises if every one was shared, so no contended
+    window reaches a committed result.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    for _ in range(tries):
+        w = _power_window(step, work, **kwargs)
+        if not w['contended']:
+            return w
+    raise RuntimeError(f'a foreign process shared the card in {tries} '
+                       'windows in a row: regenerate when it is free')
+
+def _split_traces(rows, key):
+    """rows without their traces, and the traces keyed by key(row).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    traces = {str(key(r)): r.pop('trace') for r in rows}
+    return rows, traces
+
+def _power_limits():
+    """The card's power limit (W) and top SM clock (MHz).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    lim = _hw_gpu_limits()
+    return dict(power_limit_w=lim.get('power_limit'),
+                power_default_limit_w=lim.get('power_default_limit'),
+                max_sm_mhz=lim.get('clocks_max_sm'))
+
+def _profile_compute(workloads, seconds):
+    rows = []
+    for name in workloads:  # one workload on the card at a time
+        step, work, unit = _power_load(name)
+        rows.append(dict(workload=name, unit=unit, **_quiet_window(
+            step, work, seconds=seconds)))
+        del step
+        d2l.lm_free()
+    rows, traces = _split_traces(rows, lambda r: r['workload'])
+    df = _hw_frame(rows)
+    df.attrs.update(traces=traces, field='power.draw (NVML, 1 s average)',
+                    hz=_HW_POWER['hz'], **_power_limits())
+    return df
+
+_HW_WORKLOAD_NAMES = {'idle': 'idle (context open)',
+                      'decode': 'decode, b = {}', 'matmul': 'matmul {}^3',
+                      'train': 'training, {} tok'}
+
+def _workload_label(name):
+    kind, _, size = name.partition('-')
+    return _HW_WORKLOAD_NAMES[kind].format(size.lstrip('b'))
+
+def _show_profile(prof):
+    if prof.empty:
+        print(prof.attrs.get('label', 'no profile'))
+        return
+    table = pd.DataFrame({
+        'workload': [_workload_label(w) for w in prof.workload],
+        'W': prof.power_w, 'SM MHz': prof.sm_mhz,
+        'clock-event reasons': [_throttle_names(r) for r in
+                                prof.to_dict('records')]})
+    d2l.show_table(table, digits={'W': 0, 'SM MHz': 0}, width=79)
+    a = prof.attrs
+    print(f'{a["field"]} at {a["hz"]} Hz; power limit '
+          f'{_hw_fmt(a["power_limit_w"])} W')
+
+def _profile_live(prof, same, name='matmul-8192', seconds=3):
+    row = prof[prof.workload == name]
+    if not len(row):
+        return 'not run (no committed matrix-product window)'
+    step, work, _ = _power_load(name)
+    w = _power_window(step, work, seconds=seconds)
+    pts = [('W', row.power_w.iloc[0], w['power_w'], 0.02),
+           ('SM MHz', row.sm_mhz.iloc[0], w['sm_mhz'], 0.02)]
+    return _hw_agreement(pts, same, '')
+
+def power_profile(workloads=('idle', 'decode-b1', 'matmul-8192'),
+                  seconds=10):
+    """Mean board power, median SM clock and the clock-event reasons of
+    each workload over a traced window of `seconds` (after a warm-up), one
+    workload on the card at a time; the traces in attrs['traces'].
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    workloads = list(workloads)
+    return _hw_result(
+        'box-power', lambda: _profile_compute(workloads, seconds),
+        dict(workloads=workloads, seconds=seconds, load=_HW_POWER),
+        entry='profile', live_check=_profile_live, show=_show_profile,
+        live_label='matrix product, 3 s')
+
+_HW_PER_TOKEN = {'rate': 'tokens_per_s', 'j_per_unit': 'j_per_token',
+                 'j_per_unit_counter': 'j_per_token_counter'}
+
+def _decode_energy_compute(model_id, batches, contexts, seconds):
+    chip = d2l.chip_specs().loc['RTX 4090']  # the committed card's cut
+    sm = d2l.ServingModel(_hw_model_config(model_id), chip)
+    model, rows, cut = d2l.hw_random_model(model_id), [], []
+    for L in contexts:
+        for b in batches:
+            if b > sm.max_batch(L):
+                cut.append([b, L])
+                continue
+            torch.cuda.reset_peak_memory_stats()
+            step, tokens = _decode_load(model, b, L)
+            w = _quiet_window(step, tokens, seconds=seconds)
+            rows.append(dict(b=b, L=L, peak_gib=_hw_peak(), **w))
+            del step
+            d2l.lm_free()
+    del model
+    d2l.lm_free()
+    rows, traces = _split_traces(rows, lambda r: f'b={r["b"]},L={r["L"]}')
+    df = _hw_frame(rows).rename(columns=_HW_PER_TOKEN)
+    knee = {str(L): sm.weight_bytes() / (L * sm.kv_bytes_per_token())
+            for L in contexts}  # the caches' bytes equal the weights'
+    df.attrs.update(model=model_id, cut=cut, knee=knee, traces=traces,
+                    field='power.draw (NVML, 1 s average)')
+    return df
+
+def _loglog_slope(x, y):
+    if len(x) < 2:
+        return math.nan
+    return float(np.polyfit(np.log(x), np.log(y), 1)[0])
+
+KneeSlopes = collections.namedtuple('KneeSlopes', ['below', 'above'])
+
+def decode_slopes(e, knee):
+    """Slopes of log J/token on log b of one context's decode series at
+    the batches up to the knee and at those from it on.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    lo, hi = e[e.b <= knee], e[e.b >= knee]
+    return KneeSlopes(_loglog_slope(lo.b, lo.j_per_token),
+                      _loglog_slope(hi.b, hi.j_per_token))
+
+def _plot_decode_energy(e):
+    """J/token against b (log-log) per context with the predicted knees
+    dotted, and mean power on a second axis (dashed).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    contexts = sorted(set(e.L))
+    d2l.plot([e[e.L == L].b.tolist() for L in contexts],
+             [e[e.L == L].j_per_token.tolist() for L in contexts],
+             xlabel='batch b', ylabel='J per token', xscale='log',
+             yscale='log', legend=[f'L = {L:,}' for L in contexts],
+             fmts=[f'C{i}o-' for i in range(len(contexts))],
+             figsize=(5, 3.5), legend_loc='lower left')  # power: top right
+    ax = d2l.plt.gca()
+    for i, L in enumerate(contexts):
+        ax.axvline(e.attrs['knee'][str(int(L))], color=f'C{i}', ls=':',
+                   lw=1)
+    ax2 = ax.twinx()
+    for i, L in enumerate(contexts):
+        g = e[e.L == L]
+        ax2.plot(g.b, g.power_w, f'C{i}s--', ms=3, lw=1)
+    ax2.set_ylabel('board power (W), dashed')
+    ax2.set_ylim(0, 1.15 * e.power_w.max())
+
+def _show_decode_energy(e):
+    if e.empty:
+        print(e.attrs.get('label', 'no decode series'))
+        return
+    _plot_decode_energy(e)
+    g = e[e.L == e.L.min()].set_index('b')
+    L, lo, hi = int(e.L.min()), g.index.min(), min(64, g.index.max())
+    print(f'L = {L:,}: {_hw_sig(g.j_per_token[lo])} J/token at b = {lo}, '
+          f'{_hw_sig(g.j_per_token[hi])} at b = {hi}')
+    print(f'power {_hw_sig(g.power_w[lo])} W at b = {lo}, '
+          f'{_hw_sig(g.power_w[hi])} W at b = {hi} (x'
+          f'{g.power_w[hi] / g.power_w[lo]:.1f}); tokens/s x'
+          f'{g.tokens_per_s[hi] / g.tokens_per_s[lo]:.0f}')
+    cut = ', '.join(f'({b}, {L:,})' for b, L in e.attrs['cut'])
+    print(f'cut by capacity, (b, L): {cut or "none"}')
+
+def _decode_live(e, same, batches=(1, 64), seconds=2):
+    L = int(min(e.L))
+    model, pts = d2l.hw_random_model(e.attrs['model']), []
+    for b in batches:
+        row = e[(e.L == L) & (e.b == b)]
+        if not len(row):
+            continue
+        step, tokens = _decode_load(model, b, L)
+        w = _power_window(step, tokens, seconds=seconds)
+        pts.append((f'b={b}', row.j_per_token.iloc[0], w['j_per_unit'],
+                    0.03))
+        del step
+        d2l.lm_free()
+    del model
+    d2l.lm_free()
+    return _hw_agreement(pts, same, 'J/token') if pts else 'not run'
+
+def decode_energy(cfg, batches, L, seconds=None):
+    """Tokens/s, board power and J/token of CUDA-graph decode of the model
+    of cfg (random weights) at each batch and context, each point a traced
+    window; points whose cache does not fit 90% of an RTX 4090 are cut and
+    listed. attrs['knee']: the predicted knee W / (L k_KV) per context.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    model_id = cfg.name_or_path
+    batches, contexts = [int(b) for b in batches], [int(x) for x in L]
+    seconds = seconds or _HW_POWER['decode_s']
+    return _hw_result(
+        'box-power', lambda: _decode_energy_compute(model_id, batches,
+                                                    contexts, seconds),
+        dict(model=model_id, batches=batches, L=contexts, seconds=seconds,
+             load=_HW_POWER),
+        entry='decode', live_check=_decode_live, show=_show_decode_energy,
+        live_label='J/token at b = 1, 64')
+
+def _train_energy_compute(arch, tokens_per_step, micro_batch, seconds):
+    rows, peak = [], d2l.chip_specs().loc['RTX 4090'].p16_tflops * 1e12
+    for tokens in tokens_per_step:
+        torch.cuda.reset_peak_memory_stats()
+        step, _ = _train_load(arch, tokens, micro_batch)
+        for _ in range(3):  # first steps: allocator and kernel selection
+            step()
+        w = _quiet_window(step, tokens, seconds=seconds)
+        rows.append(dict(tokens_per_step=tokens,
+                         accum=tokens // (micro_batch * arch.T),
+                         peak_gib=_hw_peak(), **w))
+        del step
+        d2l.lm_free()
+    rows, traces = _split_traces(rows, lambda r: r['tokens_per_step'])
+    df = _hw_frame(rows).rename(columns=_HW_PER_TOKEN)
+    df['mfu'] = [d2l.mfu(r, arch, peak, T=arch.T, causal_half=True)
+                 for r in df.tokens_per_s]
+    df.attrs.update(arch=arch._asdict(), peak_flops=peak, traces=traces,
+                    field='power.draw (NVML, 1 s average)')
+    return df
+
+def _show_train_energy(tr):
+    if tr.empty:
+        print(tr.attrs.get('label', 'no training series'))
+        return
+    table = pd.DataFrame({'tokens/step': tr.tokens_per_step,
+                          'accum': tr.accum, 'tokens/s': tr.tokens_per_s,
+                          'W': tr.power_w, 'J/token': tr.j_per_token,
+                          'MFU': tr.mfu})
+    d2l.show_table(table, digits={'tokens/s': 0, 'W': 0, 'J/token': 4,
+                                  'MFU': 2}, width=79)
+    print(f'MFU: of the {tr.attrs["peak_flops"] / 1e12:.0f} TFLOP/s bf16 '
+          'datasheet peak, causal attention counted at half')
+    gap = (tr.j_per_token_counter / tr.j_per_token - 1).abs().max()
+    print(f'energy counter\'s J/token: within {gap:.1%} of the trace\'s '
+          'W / (tokens/s)')
+
+def _train_live(tr, same, seconds=3):
+    arch = d2l.Arch(**tr.attrs['arch'])
+    row = tr.iloc[0]
+    tokens = int(row.tokens_per_step)
+    step, _ = _train_load(arch, tokens, _HW_POWER['micro_batch'])
+    for _ in range(3):
+        step()
+    w = _power_window(step, tokens, seconds=seconds, warm_s=1.0)
+    del step
+    d2l.lm_free()
+    return _hw_agreement([('tokens/s', row.tokens_per_s, w['rate'], 0.03),
+                          ('W', row.power_w, w['power_w'], 0.03)], same, '')
+
+def train_energy(arch, tokens_per_step, micro_batch, seconds=10):
+    """Tokens/s, board power, J/token and MFU (causal attention halved, the
+    RTX 4090's bf16 datasheet peak) of training steps of the reference
+    architecture with random weights, one row per step size (micro-batches
+    of micro_batch sequences, accumulated), each a traced window.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    tokens_per_step = [int(t) for t in tokens_per_step]
+    return _hw_result(
+        'box-power', lambda: _train_energy_compute(
+            arch, tokens_per_step, micro_batch, seconds),
+        dict(arch=arch._asdict(), tokens_per_step=tokens_per_step,
+             micro_batch=micro_batch, seconds=seconds),
+        entry='train', live_check=_train_live, show=_show_train_energy,
+        live_label='training steps, 3 s')
+
+_HW_CLOCK_CONFIGS = {  # caps: power limits (W) of the -pl arm, () for none
+    'box': dict(clocks=tuple(range(600, 3001, 300)), edge=300,
+                workloads=('matmul-8192', 'decode-b1', 'train-8192'),
+                caps=(150, 225, 300, 375, 450)),  # -pl allowed 2026-11-28
+    'smoke': dict(clocks=(1500,), edge=None,
+                  workloads=('decode-b1', 'matmul-8192'), caps=()),
+    't2': dict(clocks=tuple(range(360, 1411, 150)), edge=210,  # A100 PCIe
+               workloads=('matmul-8192', 'decode-b1', 'train-8192'),
+               caps=())}
+
+_HW_GUARD = dict(poll_s=60, max_wait_s=7200, watch_s=1.0, tries=10,
+                 lock_tol_mhz=30)  # a locked card never runs above its lock
+
+_HW_SMI_CALLS = []  # every nvidia-smi setting of this process: the record
+
+_HW_GUARD_EVENTS = []  # every foreign process the guards saw, every
+                       # window that ran above its lock
+
+def _card_pids(uuid):
+    """PIDs of the compute processes on the card with this UUID (NVML,
+    else nvidia-smi), or None when neither can be read.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        try:
+            h = pynvml.nvmlDeviceGetHandleByUUID(uuid)
+            return {p.pid for p in
+                    pynvml.nvmlDeviceGetComputeRunningProcesses(h)}
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        rows = _hw_smi('--query-compute-apps=gpu_uuid,pid')
+        if not rows and not _hw_smi('--query-gpu=uuid'):
+            return None  # nvidia-smi fails too
+        return {int(r[1]) for r in rows
+                if len(r) > 1 and r[0] == uuid and r[1].isdigit()}
+
+def _card_foreign(smi):
+    """Compute processes on smi's card other than this one ([-1] when they
+    cannot be read: an unknown card counts as busy).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    pids = _card_pids(smi.uuid)
+    if pids is None:
+        return [-1]
+    return sorted(p for p in pids if p != os.getpid())
+
+def _clock_guard(smi, relock=None, dog=None):
+    """True when smi's card holds no compute process but this one and the
+    watchdog dog (if any) has not tripped. Else reset the card at once
+    (smi.reset), wait in polls until it is free (at most max_wait_s, then
+    raise with the card reset), apply relock (nvidia-smi arguments, the
+    window's setting; a refusal raises), re-arm dog and return False: the
+    caller discards its window. The dog's lock is held from the reset to
+    the re-arm, so the watchdog never runs nvidia-smi at the same time.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    if smi is None:
+        return True
+    pids = _card_foreign(smi)
+    if not pids and not (dog is not None and dog.tripped):
+        return True
+    with dog.lock if dog is not None else contextlib.nullcontext():
+        smi.reset()
+        t0 = time.monotonic()
+        if pids:  # (else the watchdog tripped and recorded its sighting)
+            _HW_GUARD_EVENTS.append(dict(t=time.time(), by='guard',
+                                         pids=pids))
+        while pids:
+            if time.monotonic() - t0 > _HW_GUARD['max_wait_s']:
+                raise RuntimeError(f'a foreign process stayed on the card '
+                                   f'for {_HW_GUARD["max_wait_s"] / 3600:g} '
+                                   'h; the card is reset')
+            time.sleep(_HW_GUARD['poll_s'])
+            pids = _card_foreign(smi)
+        if relock and smi(*relock).refused:
+            raise PermissionError(f'the driver refused nvidia-smi '
+                                  f'{" ".join(relock)} after a reset')
+        if dog is not None:
+            dog.rearm()
+    return False
+
+class _ClockWatchdog:
+    """While a setting is applied: once every watch_s seconds the card's
+    compute processes; a foreign one resets the card at once (smi.reset)
+    and trips the dog, which then stays tripped (no further resets) until
+    _clock_guard re-arms it on a free, re-locked card. trips counts the
+    trips, so a window that saw one is known; lock serializes its check
+    and reset with the guard's reset and re-lock. smi=None: a dog that
+    never trips.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    def __init__(self, smi):
+        import threading
+        self.smi, self.trips, self.lock = smi, 0, threading.Lock()
+        self._armed, self._stop = threading.Event(), threading.Event()
+        self._armed.set()
+        self._thread = None
+        if smi is not None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    @property
+    def tripped(self):
+        return not self._armed.is_set()
+
+    def rearm(self):
+        self._armed.set()
+
+    def _run(self):
+        while not self._stop.wait(_HW_GUARD['watch_s']):
+            with self.lock:
+                if not self._armed.is_set():
+                    continue
+                pids = _card_foreign(self.smi)
+                if pids:
+                    self.smi.reset()
+                    self._armed.clear()
+                    self.trips += 1
+                    _HW_GUARD_EVENTS.append(dict(t=time.time(),
+                                                 by='watchdog', pids=pids))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=30)
+
+def _sweep_relock(kind, setting):
+    """The nvidia-smi arguments that apply a sweep row's setting (None for
+    the default clocks).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    if kind == 'clock':
+        return ('-lgc', f'{int(setting)},{int(setting)}')
+    if kind == 'cap':
+        return ('-pl', str(int(setting)))
+    return None
+
+def _clock_held(w, setting):
+    """None when window w of a clock lock ran at or below its lock (MHz,
+    within lock_tol_mhz; a power cap may hold it lower), else why not.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    ran = w.get('sm_mhz')
+    if ran is None or not np.isfinite(ran):
+        return f'the clock as run was not read at the {setting:.0f} MHz lock'
+    if ran > setting + _HW_GUARD['lock_tol_mhz']:
+        return (f'the SM clock ran at {ran:.0f} MHz, above its '
+                f'{setting:.0f} MHz lock')
+    return None
+
+def _sweep_rows(kind, setting, workloads, smi=None, seconds=10):
+    """One row per workload at one sweep setting (kind 'clock': a locked
+    clock in MHz, 'cap': a power limit in W, 'default': the default
+    clocks): the traced window with its median step time and that time's
+    median absolute deviation. With smi (the card's nvidia-smi), the
+    guards run: a window that a foreign process shared, before, during or
+    at its end, is discarded (column 'discarded' counts them) and measured
+    again once the card is free and the setting re-applied. A refused
+    setting raises; a clock window that ran above its lock is discarded
+    and the lock applied again (a dry run, which locks nothing, raises).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    relock, rows = _sweep_relock(kind, setting), []
+    with _ClockWatchdog(smi) as dog:
+        for name in workloads:
+            step, work, unit = _power_load(name)
+            discarded = 0
+            while True:
+                _clock_guard(smi, relock, dog)
+                if smi is not None and smi.last_refused:
+                    raise PermissionError(f'the driver refused nvidia-smi '
+                                          f'{" ".join(smi.last_refused)}')
+                trips = dog.trips
+                w = _power_window(step, work, seconds=seconds)
+                why = 'shared the card'
+                if (dog.trips == trips and not w['contended']
+                        and _clock_guard(smi, relock, dog)):
+                    held = _clock_held(w, setting) if kind == 'clock' else None
+                    if held is None:
+                        break
+                    if os.environ.get('D2L_HW_DRYRUN') == '1':
+                        raise RuntimeError(f'dry run: {held}; nothing was '
+                                           'locked, so no lock row is kept')
+                    why = held
+                    _HW_GUARD_EVENTS.append(dict(t=time.time(), by='as run',
+                                                 lock=setting,
+                                                 sm_mhz=w.get('sm_mhz')))
+                    if smi is not None:
+                        with dog.lock:
+                            if smi(*relock).refused:
+                                raise PermissionError(
+                                    'the driver refused nvidia-smi '
+                                    f'{" ".join(relock)}')
+                discarded += 1
+                if discarded >= _HW_GUARD['tries']:
+                    raise RuntimeError(f'{discarded} windows in a row were '
+                                       f'discarded (last: {why}); regenerate '
+                                       'when the card is free and locks')
+            w.pop('trace')
+            rows.append(dict(kind=kind, setting=setting, workload=name,
+                             unit=unit, discarded=discarded, **w))
+            del step
+            d2l.lm_free()
+    return rows
+
+class _HWSmi:
+    """nvidia-smi on one visible GPU, addressed by its UUID. smi(*args)
+    applies a setting (-lgc, or -pl while the power-cap arm runs) after
+    _clock_guard has found the card free, and returns the HWRun (a refusal
+    is a result here, not an error, and last_refused names the setting
+    until the next one is applied); smi.restore(*args) runs a reset and
+    prints one line if it failed; smi.reset() puts the card back at once
+    (-rgc, and the default power limit when default_limit is set, which
+    only the cap arm does). With D2L_HW_SUDO=1 (set only by
+    tools/hw_clock_sweep.sh) -lgc and -rgc, and -pl with the arm on, run
+    as `sudo -n nvidia-smi`; -pl without the arm is refused here.
+    D2L_HW_DRYRUN=1 prints each sudo command instead of running it.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    def __init__(self, device=0, default_limit=None):
+        if device != 0:
+            raise ValueError('make the card visible GPU 0 '
+                             '(CUDA_VISIBLE_DEVICES): the power trace reads '
+                             'that one')
+        self.uuid = _hw_visible_uuids()[device]
+        self.default_limit, self.last_refused = default_limit, None
+
+    def _run(self, *args):
+        if args[0] == '-pl' and self.default_limit is None:
+            raise PermissionError('setting a power limit: the power-cap arm '
+                                  'is off in this configuration')
+        cmd = ['nvidia-smi', '-i', self.uuid, *args]
+        if (os.environ.get('D2L_HW_SUDO') == '1'
+                and args[0] in ('-lgc', '-rgc', '-pl')):
+            cmd = ['sudo', '-n', *cmd]
+        if cmd[0] == 'sudo' and os.environ.get('D2L_HW_DRYRUN') == '1':
+            print('+ ' + ' '.join(cmd), flush=True)
+            run = HWRun(cmd, 0, '', '', 0.0, None)
+        else:
+            run = hw_run(cmd, 60, record=True)
+        _HW_SMI_CALLS.append(dict(t=time.time(), args=list(args),
+                                  refused=run.refused))
+        if args[0] in ('-lgc', '-pl'):  # a setting: was it applied?
+            self.last_refused = tuple(args) if run.refused else None
+        return run
+
+    def __call__(self, *args):
+        if args[0] == '-lgc' or (args[0] == '-pl' and self.default_limit
+                                 and float(args[1]) != self.default_limit):
+            _clock_guard(self)
+        return self._run(*args)
+
+    def restore(self, *args):
+        run = self._run(*args)
+        if run.refused:
+            print(f'nvidia-smi {" ".join(args)} failed ({run.refused}): '
+                  'reset the card by hand')
+        return run
+
+    def reset(self):
+        runs = [self.restore('-rgc')]
+        if self.default_limit:
+            runs.append(self.restore('-pl', f'{self.default_limit:g}'))
+        return runs
+
+def hw_smi_card(device=0, default_limit=None):
+    """nvidia-smi on visible GPU device (which must be 0, the card the power
+    trace reads), guarded (_HWSmi): smi(*args) applies a setting,
+    smi.restore(*args) and smi.reset() reset loudly.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    return _HWSmi(device, default_limit)
+
+def _cap_sweep(caps, workloads, seconds=10):
+    """Rows (kind 'cap') of each workload under each power limit (W) on
+    visible GPU 0 at the default clocks, the default limit restored at the
+    end and by every guard's reset. Refuses to start while the default
+    limit is unknown (no way back).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    default = _hw_gpu_limits().get('power_default_limit')
+    if not default:
+        raise RuntimeError('the default power limit is unknown: no cap is '
+                           'set without a way back')
+    smi = hw_smi_card(0, default_limit=float(default))
+    rows = []
+    try:
+        for cap in caps:
+            if smi('-pl', str(int(cap))).refused:
+                raise PermissionError('the driver refused the power limit')
+            rows += _sweep_rows('cap', cap, workloads, smi, seconds)
+    finally:
+        smi.reset()
+    return rows
+
+def _power_at_default(when, strict=True):
+    """Make sure visible GPU 0 runs at its default power limit (the cap
+    arm, before the default rows and after the caps): restore it if not,
+    then raise unless the limit reads the default. Returns the default
+    (W). Not strict (after the caps, whose finally already reset the
+    card): a limit that cannot be read, three tries, is reported, not
+    raised, so a failed query does not discard the measured rows.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    for _ in range(3 if not strict else 1):
+        lim = _hw_gpu_limits()
+        default = lim.get('power_default_limit')
+        if default and lim.get('power_limit') is not None:
+            break
+        time.sleep(1)
+    if not default or (not strict and lim.get('power_limit') is None):
+        if strict:
+            raise RuntimeError(f'{when}: the default power limit is unknown')
+        print(f'{when}: the power limit could not be read')
+        return None
+    default = float(default)
+    at = lambda l: l.get('power_limit') is not None and math.fabs(
+        float(l['power_limit']) - default) < 0.5
+    if not at(lim):
+        print(f'{when}: power limit {lim.get("power_limit")} W, not the '
+              f'default {default:g} W: restoring it')
+        hw_smi_card(0, default_limit=default).restore('-pl', f'{default:g}')
+        lim = _hw_gpu_limits()
+        if not at(lim):
+            raise RuntimeError(f'{when}: the power limit reads '
+                               f'{lim.get("power_limit")} W, not the default '
+                               f'{default:g} W')
+    return default
+
+def _least_energy_lock(log):
+    """The locked clock (MHz) at which the matrix product used the least
+    energy per unit of work (W / rate), or None without such rows.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    s = log[(log.kind == 'clock') & log.workload.str.startswith('matmul')]
+    if not len(s):
+        return None
+    return float(s.setting.iloc[int(np.argmin(s.power_w / s.rate))])
+
+_HW_RATE_TOL = 0.05  # a compute-bound rate per GHz this far off: misreported
+
+def _misreported_locks(s, tol=_HW_RATE_TOL):
+    """{lock GHz: clock GHz its rate implies} for the compute-bound rows s
+    (one per lock) whose rate per reported GHz lies more than tol from the
+    median over the locks: the card did not run at the clock it reported
+    (on the box, the 600 MHz lock ran the SM at about 740 MHz: NVML says
+    600, a clock64-timed spin says 732-744). Needs three locks.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    if len(s) < 3:
+        return {}
+    per = s.rate.to_numpy() / s.sm_mhz.to_numpy()  # work per s per MHz
+    med = np.median(per)
+    return {float(lock) / 1e3: float(r / med) / 1e3
+            for lock, r, p in zip(s.setting, s.rate, per)
+            if np.abs(p / med - 1) > tol}
+
+def _clock_points(s):
+    """(clock as run in GHz, mean power in W) per distinct clock of the
+    rows s, ascending: locks the power cap held at one clock count once.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    f, j = np.unique(np.round(s.sm_mhz.to_numpy()) / 1e3, return_inverse=True)
+    return f, np.bincount(j, s.power_w.to_numpy()) / np.bincount(j)
+
+_HW_KNEE_X = 1.5  # E4 restated: a power slope this many times the slope below
+
+def _power_knee(f, P, x=_HW_KNEE_X):
+    """(f_knee, ratio): the lowest clock f[i] (ascending, two or more
+    slopes below it) where the power curve's slope to the next point is
+    more than x times the median slope below it, and that ratio; (NaN,
+    NaN) without one. A voltage floor makes power about linear in f up to
+    such a knee, and the least energy per unit of work sits there.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    slope = np.diff(P) / np.diff(f)
+    for i in range(2, len(slope)):
+        r = slope[i] / np.median(slope[:i])
+        if r > x:
+            return float(f[i]), float(r)
+    return math.nan, math.nan
+
+def _clock_edge(rows, clocks, edge):
+    """E4's edge rule: [edge] when the matrix product's least energy per
+    FLOP lies at the lowest of clocks, else []. Only the first process of
+    a regeneration decides; the others repeat its choice (read from its
+    entry), so their tables combine row by row.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    if edge is None:
+        return []
+    proc = os.environ.get('D2L_HW_PROC')
+    if proc not in (None, '0'):
+        first = os.path.join(os.path.dirname(_hw_regen_dir('box-clocksweep')),
+                             'proc0', _hw_entry_file('sweep'))
+        done = _hw_read(first)[0]
+        return [edge] if ((done.kind == 'clock')
+                          & (done.setting == edge)).any() else []
+    least = _least_energy_lock(pd.DataFrame(rows))
+    return [edge] if least == min(clocks) else []
+
+def hw_clock_sweep_log():
+    """The committed clock sweep of the box (box-clocksweep, entry 'sweep'),
+    with campaign C-T2's A100 sweep in attrs['a100'] once committed (else
+    its CampaignPending) and the run in attrs['source']. The entry must be
+    a box run of _HW_CLOCK_CONFIGS['box'] that locked clocks (no smoke, no
+    dry run): else ValueError. Absent as every box result (hw_box_log).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    loaded = _hw_load('box-clocksweep', 'sweep')
+    if loaded is None:
+        log = hw_box_log('box-clocksweep', 'sweep')  # pending, or KeyError
+    else:
+        log, meta = loaded
+        want = d2l._jsonable(dict(config='box', **_HW_CLOCK_CONFIGS['box']))
+        d = d2l._config_diff(want, meta.get('config'))
+        key = d2l.HW_ARTIFACTS['box-clocksweep'][0]
+        if d:
+            raise ValueError(f'page configuration differs from the committed '
+                             f'run {key}: {d[0]} {d[1]!r} != {d[2]!r}')
+        dry = bool(meta.get('dryrun') or log.attrs.get('dryrun'))
+        if meta.get('run') != 'box' or dry:
+            raise ValueError(f'{key} is not a box run that locked clocks '
+                             f'(run {meta.get("run")!r}, dry run {dry})')
+    a100 = hw_campaign_log('a100-clocksweep')
+    log.attrs['a100'] = a100.get('sweep') if a100 else a100
+    if len(log):
+        n = log.attrs.get('n_proc', 1)
+        log.attrs['source'] = (f'committed sweep on the {log.attrs["gpu"]} '
+                               f'({n} process{"es" if n > 1 else ""})')
+    return log
+
+def plot_dvfs(fit):
+    """Board power (left) and work per joule relative to the top lock
+    (right, squares; the model dashed) against the SM clock each window
+    ran at: the fitted points, the model, f* dotted, the least energy
+    marked. Prints the fit, f* against the least-energy lock and the sweep
+    step (how many steps apart, when more than one, and then the power
+    curve's knee), the locks left out of the fit (misreported clock), the
+    locks the product ran below (its power cap), and the source.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    f = np.linspace(min(fit.clocks) * 0.9, max(fit.clocks) * 1.05, 200)
+    power = lambda x: fit.P_s + fit.k * x**3
+    top = int(np.argmax(fit.locks))
+    eta = fit.rate / fit.power / (fit.rate[top] / fit.power[top])
+    model = f / power(f) / (fit.clocks[top] / power(fit.clocks[top]))
+    d2l.plot([f, fit.clocks], [power(f), fit.power],
+             xlabel='SM clock as run (GHz)', ylabel='board power (W)',
+             fmts=['C0-', 'C0o'], legend=['P_s + k f^3', 'power'],
+             figsize=(5, 3.5))
+    ax = d2l.plt.gca()
+    ax.axvline(fit.f_star, color='k', ls=':', lw=1)
+    ax2 = ax.twinx()
+    ax2.plot(f, model, 'C1--', lw=1, label='work/J, model')
+    ax2.plot(fit.clocks, eta, 'C1s', ms=4, label='work/J, measured')
+    at = np.isclose(fit.locks, fit.f_min)
+    i = int(np.argmax(at)) if at.any() else int(np.argmax(eta))
+    ax2.plot(fit.clocks[i], eta[i], 'k*', ms=10)  # the least energy
+    ax2.set_ylim(0, 1.2 * max(model.max(), eta.max()))
+    ax2.set_ylabel('work per joule (top lock = 1)')
+    if ax.get_legend():
+        ax.get_legend().remove()
+    ax2.legend(ax.lines[:2] + ax2.lines[:2], ['P_s + k f^3', 'power',
+               'work/J, model', 'work/J, measured'], loc='upper center',
+               bbox_to_anchor=(0.5, -0.17), ncol=2, fontsize=8,
+               frameon=False)  # below the axes: nothing to cover
+    spread = (f'; power within {fit.spread:.1%} across processes'
+              if np.isfinite(fit.spread) else '')
+    print(f'fit to the clock as run: P_s = {fit.P_s:.0f} W, k = '
+          f'{fit.k:.3g} W/GHz^3{spread}')
+    where = (f'the lowest lock, {fit.f_min:.2f} GHz: at or below it'
+             if fit.edge else f'the {fit.f_min:.2f} GHz lock')
+    off = (fit.f_min - fit.f_star) / fit.step  # E4's distance, in steps
+    if not np.isfinite(off) or np.abs(off) <= 1 or (fit.edge and off >= -1):
+        print(f'f* = {fit.f_star:.2f} GHz; least energy per FLOP at {where} '
+              f'(step {fit.step:.2f} GHz)')
+    else:  # E4's fallback: say so, with both values, and the knee
+        print(f'f* = {fit.f_star:.2f} GHz, {np.abs(off):.1f} steps '
+              f'{"below" if off > 0 else "above"} the least energy per FLOP '
+              f'at {where} (step {fit.step:.2f} GHz)')
+        if not np.isfinite(fit.f_knee):
+            print('the power curve has no knee')
+        else:
+            at = ('the least energy sits at it'
+                  if np.abs(fit.f_knee - fit.f_min) < fit.step / 2
+                  else 'the least energy does not')
+            print(f'power steepens above {fit.f_knee:.2f} GHz ('
+                  f'{fit.knee_x:.1f}x the slope below): {at}')
+    for lock, run in sorted(fit.left_out.items()):
+        print(f'left out of the fit: the {lock:.2f} GHz lock, which ran at '
+              f'about {run:.2f} GHz (its rate per GHz)')
+    below = [f'{a:.2f} -> {b:.2f}' for a, b in zip(fit.locks, fit.clocks)
+             if b < a - 0.03]
+    print('below its lock (power cap), GHz: ' + (', '.join(below) or 'none'))
+    print(f'{fit.source}; a notebook never locks clocks')
+    if not isinstance(fit.a100, pd.DataFrame):
+        print(hw_status_line(fit.a100) or 'A100: no sweep')
+    else:
+        a = d2l.dvfs_fit(fit.a100)
+        print(f'A100 (C-T2): P_s = {a.P_s:.0f} W, k = {a.k:.3g} W/GHz^3, '
+              f'f* = {a.f_star:.2f} GHz, least energy at {a.f_min:.2f} GHz')
+
+def _clock_column(log, kind, workload):
+    rows = log[(log.kind == kind) & (log.workload == workload)]
+    if not len(rows):
+        raise ValueError(f'the sweep log has no {workload} rows of kind '
+                         f'{kind!r}')
+    return rows.set_index('setting').sort_index(ascending=False)
+
+def _step_spread(log):
+    """The between-process relative spread (max - min) / median of each
+    row's step time (attrs['spread'] of _hw_combine, aligned on the
+    combined table's rows; 0 where the processes agreed or ran once).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    s = (log.attrs.get('spread') or {}).get('step_ms')
+    if s is None:
+        return pd.Series(0.0, index=log.index)
+    s = pd.Series(np.nan_to_num(np.asarray(s, float), nan=0.0))
+    return s.reindex(log.index).fillna(0.0)
+
+def _effect_table(log, kind, train, decode, ref=None):
+    """Per setting of kind (descending): the training step's clock as run,
+    power and step time, the batch-1 decode step time, each time as a
+    ratio x to the reference run, and its noise (R4: the setting and the
+    reference rows were not run back to back): the larger of 5 x the larger
+    median absolute deviation over the reference's step and either row's
+    spread across processes. The reference is the default-clock run, or
+    with ref the row of setting ref of kind itself (the default power
+    limit among the caps, measured next to them).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    log = log.assign(step_spread=_step_spread(log))
+    t, d = _clock_column(log, kind, train), _clock_column(log, kind, decode)
+    if ref is None:
+        t0 = _clock_column(log, 'default', train).iloc[0]
+        d0 = _clock_column(log, 'default', decode).iloc[0]
+    else:
+        t0, d0 = t.loc[ref], d.loc[ref]
+    noise = lambda g, g0: np.maximum(np.maximum(
+        5 * np.maximum(g.step_mad_ms, g0.step_mad_ms) / g0.step_ms,
+        g.step_spread), g0.step_spread)  # a Series on g's settings
+    return pd.DataFrame({
+        'clock MHz' if kind == 'clock' else 'cap W': t.index.astype(int),
+        'train MHz': t.sm_mhz.values, 'train W': t.power_w.values,
+        'train ms': t.step_ms.values,
+        'train x': (t.step_ms / t0.step_ms).values,
+        'train noise': noise(t, t0).values,
+        'decode ms': d.step_ms.reindex(t.index).values,
+        'decode x': (d.step_ms / d0.step_ms).reindex(t.index).values,
+        'decode noise': noise(d, d0).reindex(t.index).values}), t0, d0
+
+_HW_EFFECT_DIGITS = {'clock MHz': 0, 'cap W': 0, 'train MHz': 0,
+                     'train W': 0, 'train ms': 1, 'train x': 3,
+                     'train noise': 3, 'decode ms': 2, 'decode x': 3,
+                     'decode noise': 3}
+
+def _decode_floor(table, col, top, decode='decode-b1'):
+    """The lowest setting of table's column col (from the top setting
+    down) down to which every setting below top keeps decode within its
+    noise, or None if decode slows beyond it at the first such setting. A
+    setting at or above top (the clock decode runs at by default, or the
+    default power limit) lowers nothing and is not a floor.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    floor = None
+    for _, r in table.iterrows():  # from the top setting down
+        if not np.isfinite(r['decode x']):
+            unit = 'MHz lock' if col == 'clock MHz' else 'W cap'
+            raise ValueError(f'the sweep has no {decode} row at the '
+                             f'{r[col]:,.0f} {unit}')
+        if r[col] >= top:  # not a lowered setting for decode
+            continue
+        if r['decode x'] - 1 > r['decode noise']:
+            break
+        floor = int(r[col])
+    return floor
+
+def clock_effect(log, train='train-8192', decode='decode-b1', caps=True):
+    """What a lower SM clock costs (E5): the training step and batch-1
+    decode at each locked clock against the default-clock run (and, if
+    the power-cap arm ran and caps, cap_effect's table in attrs['caps'],
+    printed after this one). attrs['decode_floor']:
+    the lowest lock down to which every lowered lock keeps decode within
+    its noise (None if decode slows at every lowered clock; noise as in
+    _effect_table); attrs['decode_mhz']: the clock decode ran at by
+    default. A lock at or above it lowers nothing and is not a floor (on
+    the box: 3,000 MHz). A lock whose matrix product ran at another clock
+    than reported (_misreported_locks) is named below the table.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    table, t0, d0 = _effect_table(log, 'clock', train, decode)
+    d2l.show_table(table, digits=_HW_EFFECT_DIGITS)
+    print(f'x: step time over the default clocks\' (training {t0.step_ms:.0f}'
+          f' ms at {t0.sm_mhz:,.0f} MHz, decode {d0.step_ms:.2f} ms)')
+    print('noise: the larger of 5 x the larger median absolute deviation '
+          'and the spread across processes')
+    mm = log[(log.kind == 'clock') & log.workload.str.startswith('matmul')]
+    for lock, run in sorted(_misreported_locks(mm).items()):
+        print(f'the {lock * 1e3:,.0f} MHz lock ran the SM at about '
+              f'{run * 1e3:,.0f} MHz (the product\'s rate), not as reported')
+    floor = _decode_floor(table, 'clock MHz', d0.sm_mhz, decode)
+    table.attrs['decode_floor'] = floor
+    table.attrs['decode_mhz'] = float(d0.sm_mhz)  # below it: a lowered lock
+    if floor is None:
+        print('decode at b = 1 slows beyond its noise at every lowered clock')
+    else:
+        r = table.set_index('clock MHz').loc[floor]
+        print(f'decode at b = 1 within its noise down to {floor:,} MHz; the '
+              f'training step there takes {r["train x"]:.2f}x as long')
+    if caps and (log.kind == 'cap').any():
+        table.attrs['caps'] = cap_effect(log, train, decode)
+    return table
+
+def cap_effect(log, train='train-8192', decode='decode-b1'):
+    """What a power cap costs (E5): the training step and batch-1 decode
+    under each cap at the default clocks, against the default limit's own
+    row run with the caps (or the default-clock run if the caps lack it;
+    noise as in _effect_table), and the drift between that row and the
+    default-clock run (attrs['drift'], attrs['drift_ok']).
+    attrs['decode_floor']: the lowest cap below the default limit
+    (attrs['default_w']) down to which decode stays within its noise
+    (None if it slows under every lowered cap).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    if not (log.kind == 'cap').any():
+        raise ValueError('the sweep log has no power-cap rows')
+    top = float(log.attrs.get('power_default_limit_w')
+                or log.attrs.get('power_limit_w')
+                or log.loc[log.kind == 'cap', 'setting'].max())
+    on = log[(log.kind == 'cap') & (log.setting == top)]
+    ref = top if len(on) else None  # the default limit, run with the caps
+    caps = _effect_table(log, 'cap', train, decode, ref)[0]
+    d2l.show_table(caps, digits=_HW_EFFECT_DIGITS)
+    cap = _decode_floor(caps, 'cap W', top, decode)
+    caps.attrs['decode_floor'], caps.attrs['default_w'] = cap, top
+    print(f'caps at the default clocks; x against the {top:.0f} W '
+          'default limit' + (', run with the caps' if ref else ''))
+    if ref:  # the drift between the default run and the caps' end
+        r = _effect_table(log, 'cap', train, decode)[0].set_index(
+            'cap W').loc[int(round(top))]
+        drift = bool(math.fabs(r['train x'] - 1) <= r['train noise'] and
+                     math.fabs(r['decode x'] - 1) <= r['decode noise'])
+        caps.attrs['drift'] = (float(r['train x']), float(r['decode x']))
+        caps.attrs['drift_ok'] = drift
+        print(f'drift: the {top:.0f} W cap against the default run: '
+              f'training {r["train x"]:.3f}x, decode {r["decode x"]:.3f}x '
+              f'({"within" if drift else "beyond"} noise)')
+    if cap is None:
+        print('decode at b = 1 slows beyond its noise under every '
+              'lowered cap')
+    else:
+        r = caps.set_index('cap W').loc[cap]
+        print(f'decode at b = 1 within its noise down to a {cap} W cap; '
+              f'the training step there takes {r["train x"]:.2f}x as long')
+    return caps
+
+_HW_PRICE_COLUMNS = ('item', 'chip', 'value', 'unit', 'kind', 'source_url',
+                     'retrieved', 'note')
+
+def _check_prices(df):
+    """The price table's contract: its columns, a known kind, an https
+    source and an ISO date on every row, every chip a chip_specs row.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    assert list(df.columns) == list(_HW_PRICE_COLUMNS), list(df.columns)
+    specs = d2l.chip_specs()
+    for r in df.itertuples():
+        assert r.kind in ('quote', 'assumption'), r.item
+        assert str(r.source_url).startswith('https://'), r.item
+        assert len(str(r.retrieved)) == 10, r.item
+        assert pd.isna(r.chip) or r.chip in specs.index, r.chip
+
+def _price_age(df, today=None):
+    """Days since each row was retrieved.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    import datetime
+    today = today or datetime.date.today()
+    return [(today - datetime.date.fromisoformat(d)).days
+            for d in df.retrieved]
+
+def rent_per_hour(prices, chip):
+    """Median on-demand price per GPU-hour of chip over the table's quotes.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    rows = prices[prices.item.str.startswith('rent') & (prices.chip == chip)]
+    if not len(rows):
+        raise KeyError(f'no rental quote for {chip}')
+    return float(rows.value.median())
+
+def _price_rows(prices):
+    """The displayed rows: one per rented chip (median, number of quotes),
+    then the purchase prices and assumptions the calculators read.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    rows = []
+    rent = prices[prices.item.str.startswith('rent')]
+    for chip, g in rent.groupby('chip', sort=False):
+        rows.append(dict(item=f'rent {chip} ({len(g)})',
+                         value=g.value.median(), unit=g.unit.iloc[0],
+                         kind=g.kind.iloc[0], age=int(g.age.max())))
+    used = prices[~prices.item.str.startswith('rent')
+                  & (prices.item != 'buy card')]
+    for r in used.itertuples():
+        name = r.item if pd.isna(r.chip) else f'{r.item}, {r.chip}'
+        rows.append(dict(item=name, value=r.value, unit=r.unit, kind=r.kind,
+                         age=int(r.age)))
+    return pd.DataFrame(rows)
+
+def hw_prices():
+    """The dated price table (one row per quote or assumption, with its age
+    in days); prints the rows the cost calculators use.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    prices = _hw_static('hw-prices')
+    _check_prices(prices)
+    prices['age'] = _price_age(prices)
+    table = _price_rows(prices)
+    table['age (d)'] = [f'{a} (old)' if a > 90 else str(a)
+                        for a in table.pop('age')]
+    d2l.show_table(table, max_rows=12, width=79)
+    return prices
+
+def _reference_run_mfu(arch):
+    """MFU of chapter 21's reference run on the box's four cards (the
+    median of its logged steps after the first tenth), converted from
+    chapter 21's count (the full attention term, its own peak table) to
+    this chapter's (the causal half, chip_specs' peak); None while the log
+    is not registered.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    key = d2l.PRETRAIN_ARTIFACTS['reference-run-log'][0]
+    if key not in d2l.DATA_HUB:
+        return None
+    log = d2l.load_artifact('reference-run-log').dropna(subset=['mfu'])
+    steps = log[log.step > log.step.max() * 0.1]
+    full = d2l.flops_per_token(arch, T=arch.T)
+    half = d2l.flops_per_token(arch, T=arch.T, causal_half=True)
+    peaks = (d2l.GPU_PEAK_BF16['NVIDIA GeForce RTX 4090']
+             / (d2l.chip_specs().loc['RTX 4090'].p16_tflops * 1e12))
+    return float(steps.mfu.median()) * half / full * peaks
+
+def _box_qwen8b_mfu(cfg):
+    """(MFU, s) of Qwen3-8B training on one RTX 4090 from 22.3's depth
+    series: the step time of b sequences of s tokens is linear in the
+    layers kept, so the line at the model's depth gives the full model's
+    step time (an upper bound for a multi-GPU run: no communication).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    grid = hw_box_log('box-workloads', 'grid-box')
+    tr = grid[(grid.workload == 'train') & (grid.model == 'Qwen/Qwen3-8B')]
+    b, s = int(tr.b.max()), int(tr.L.max())
+    tr = tr[(tr.b == b) & (tr.L == s)]
+    slope, intercept = np.polyfit(tr.n_layers, tr.ms, 1)
+    t_step = (intercept + slope * cfg.num_hidden_layers) / 1e3
+    peak = d2l.chip_specs().loc['RTX 4090'].p16_tflops * 1e12
+    return d2l.mfu(b * s / t_step, cfg, peak, T=s, causal_half=True), s
+
+_HW_STATED_MFU = 0.4  # Llama 3 reports 0.38-0.43 bf16 MFU on H100 (Table 4)
+
+def training_mfu(chips=('A100 SXM 80 GB', 'H100 SXM', 'B200'),
+                 stated=_HW_STATED_MFU):
+    """One row per (model, chip): the MFU a training-cost estimate uses,
+    its context T and its source. The reference model on the RTX 4090:
+    chapter 21's four-card run when registered, else this section's
+    one-card measurement (box-power, the median of its step sizes).
+    Qwen3-8B on the RTX 4090: 22.3's one-card depth series, an upper bound
+    (no communication). Qwen3-8B on each of chips: chapter 23's mfu-table
+    when registered (records with model, chip, mfu, T; the causal half
+    counted), else the stated value at the same context: an RTX 4090
+    number is never attached to another chip.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    arch = d2l.r2_config('r2').arch
+    ref = _reference_run_mfu(arch)
+    if ref is not None:
+        rows = [dict(model='reference', chip='RTX 4090', mfu=ref, T=arch.T,
+                     source='4 x RTX 4090, chapter 21')]
+    else:
+        tr = hw_box_log('box-power', 'train')
+        rows = [dict(model='reference', chip='RTX 4090',
+                     mfu=float(tr.mfu.median()), T=arch.T,
+                     source='1 x RTX 4090, this section')]
+    box, T = _box_qwen8b_mfu(d2l.hw_config('Qwen/Qwen3-8B'))
+    rows.append(dict(model='Qwen3-8B', chip='RTX 4090', mfu=box, T=T,
+                     source='1 x RTX 4090, upper bound'))
+    table = hw_campaign_log('mfu-table')
+    measured = {(r['model'], r['chip']): r for r in table} if table else {}
+    for chip in chips:
+        r = measured.get(('Qwen3-8B', chip))
+        if r is not None:
+            rows.append(dict(model='Qwen3-8B', chip=chip, mfu=r['mfu'],
+                             T=r['T'], source='chapter 23, measured'))
+        else:
+            rows.append(dict(model='Qwen3-8B', chip=chip, mfu=stated, T=T,
+                             source='stated; chapter 23 measures it'))
+    return pd.DataFrame(rows)
+
+def training_goodput(stated=0.9):
+    """(g, source): chapter 23's measured goodput (par-goodput, a JSON with
+    a 'goodput' value) when registered, else the stated value.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    log = hw_campaign_log('par-goodput')
+    if log:
+        return float(log['goodput']), 'chapter 23, measured'
+    return stated, 'stated; chapter 23 measures it'
+
+def frontier_points(grid, model_id, L, batches):
+    """Measured CUDA-graph decode points of 22.3's grid at context L: per
+    batch, tokens/s per user (1 / step time) and per GPU (b / step time).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    d = grid[(grid.workload == 'decode') & (grid.series == 'grid')
+             & (grid.model == model_id) & (grid.L == L)
+             & grid.b.isin(list(batches))].sort_values('b')
+    return pd.DataFrame({'b': d.b.values, 'user_tps': 1e3 / d.ms.values,
+                         'gpu_tps': d.b.values * 1e3 / d.ms.values})
+
+def prefill_seconds(grid, model_id, n):
+    """Measured seconds to prefill one prompt of n tokens (22.3's grid).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    d = grid[(grid.workload == 'prefill') & (grid.model == model_id)
+             & (grid.L == n)]
+    return float(d.ms.iloc[0]) / 1e3
+
+class OwnedInputs(dict):
+    """The seven inputs of owned_vs_rented for one chip, with the kind
+    ('quote' or 'assumption') of each in .kinds.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    def __init__(self, values, kinds):
+        super().__init__(values)
+        self.kinds = dict(kinds)
+
+def owned_inputs(prices, specs):
+    """OwnedInputs of the box's card (a quarter of the four-card server,
+    the owned-box operations cost) and of an H100 SXM (the quoted price
+    per GPU, the datacentre operations cost), each at its chip's TDP.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    def row(item, chip=None):
+        r = prices[(prices.item == item) & (
+            (prices.chip == chip) if chip else prices.chip.isna())]
+        return float(r.value.iloc[0]), r.kind.iloc[0]
+    shared = dict(life_h=row('life'), pue=row('PUE'),
+                  elec_per_kwh=row('electricity'))
+    out = {}
+    for name, chip, capex, ops, n in (
+            ('RTX 4090 (box)', 'RTX 4090', 'buy 4-card server',
+             'ops owned box', 4),
+            ('H100 SXM', 'H100 SXM', 'buy GPU', 'ops datacenter', 1)):
+        cost, kind = row(capex, chip)
+        x = dict(capex=(cost / n, kind),
+                 power_kw=(float(specs.loc[chip].tdp_w) / 1e3, 'quote'),
+                 ops_per_h=row(ops, chip),
+                 rent_per_h=(rent_per_hour(prices, chip), 'quote'), **shared)
+        out[name] = OwnedInputs({k: v[0] for k, v in x.items()},
+                                {k: v[1] for k, v in x.items()})
+    return out
+
+def _u_star_scaled(x, scale):
+    return d2l.owned_vs_rented(**{k: v * scale.get(k, 1.0)
+                                  for k, v in x.items()})['u_star']
+
+def u_star_interval(x, rel=0.3, draws=10_000, seed=0, q=(0.05, 0.95)):
+    """The q-quantiles of u* when every input moves independently and
+    uniformly within +-rel of its value (draws samples, seeded).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    rng = np.random.default_rng(seed)
+    names = list(x)
+    s = rng.uniform(1 - rel, 1 + rel, (draws, len(names)))
+    u = [_u_star_scaled(x, dict(zip(names, row))) for row in s]
+    return tuple(float(v) for v in np.quantile(u, q))
+
+def tornado_order(x, rel=0.3):
+    """(input, (u* at -rel, u* at +rel)) with each input moved alone,
+    widest range first.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    spans = {k: (_u_star_scaled(x, {k: 1 - rel}),
+                 _u_star_scaled(x, {k: 1 + rel})) for k in x}
+    return sorted(spans.items(),
+                  key=lambda kv: -math.fabs(kv[1][1] - kv[1][0]))
+
+_OWNED_LABELS = dict(capex='purchase', life_h='life', power_kw='power',
+                     pue='PUE', elec_per_kwh='electricity',
+                     ops_per_h='operations', rent_per_h='rent')
+
+def plot_tornado(inputs, rel=0.3):
+    """One tornado per chip: the range of u* as each input moves by -rel
+    to +rel alone, widest on top; assumption inputs hatched, u* at the
+    inputs dashed.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    fig, axes = d2l.plt.subplots(1, len(inputs), figsize=(7, 3))
+    for ax, (chip, x) in zip(np.atleast_1d(axes), inputs.items()):
+        order = tornado_order(x, rel)[::-1]  # widest on top
+        for i, (k, (lo, hi)) in enumerate(order):
+            quote = x.kinds[k] == 'quote'
+            ax.barh(i, math.fabs(hi - lo), left=min(lo, hi),
+                    edgecolor='C0', color='C0' if quote else 'white',
+                    hatch='' if quote else '///')
+        ax.axvline(d2l.owned_vs_rented(**x)['u_star'], color='k', ls='--',
+                   lw=1)
+        ax.set_yticks(range(len(order)), [_OWNED_LABELS[k] for k, _ in order])
+        ax.set_xlabel('break-even utilization u*')
+        ax.set_title(chip, fontsize=10)
+    fig.tight_layout()
+
+class _Dim:
+    """Unit exponents only (usd, s, flop, token, joule): products add
+    exponents, sums need equal ones; plain numbers are unitless.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    def __init__(self, units=None):
+        self.u = {k: v for k, v in (units or {}).items() if v}
+
+    @staticmethod
+    def _of(x):
+        return x.u if isinstance(x, _Dim) else {}
+
+    def __mul__(self, x):
+        o = self._of(x)
+        return _Dim({k: self.u.get(k, 0) + o.get(k, 0)
+                     for k in set(self.u) | set(o)})
+    __rmul__ = __mul__
+
+    def __truediv__(self, x):
+        o = self._of(x)
+        return _Dim({k: self.u.get(k, 0) - o.get(k, 0)
+                     for k in set(self.u) | set(o)})
+
+    def __rtruediv__(self, x):
+        return _Dim(self._of(x)) / self
+
+    def __add__(self, x):
+        if self._of(x) != self.u:
+            raise TypeError(f'adding {self._of(x)} to {self.u}')
+        return self
+    __radd__ = __add__
+
+def check_cost_units():
+    """Run the cost functions on unit-carrying arguments and print the
+    units of their results; raise if any is wrong.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    D = lambda **u: _Dim(u)
+    hour, usd, kwh = D(s=1), D(usd=1), D(joule=1)
+    train = d2l.cost_per_mtok_train(usd / hour, D(flop=1, token=-1),
+                                    D(flop=1, s=-1), 0.4, 0.9)
+    serve = d2l.cost_per_mtok_serve(usd / hour, D(token=1, s=-1), 0.5)
+    own = d2l.owned_vs_rented(usd, hour, kwh / hour, 1.5, usd / kwh,
+                              usd / hour, usd / hour)
+    assert train.u == serve.u == {'usd': 1, 'token': -1}, (train.u, serve.u)
+    assert own['owned_per_used_h'].u == {'usd': 1, 's': -1}
+    assert not _Dim._of(own['u_star'])
+    print('units: USD per token (x 1e6) and per hour; u* a pure number')
+
+def regen_power(config='box'):
+    """Driver of box-power: the energy-cost page's power profile, decode
+    series and training series, one BenchLog record per window.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    if not torch.cuda.is_available():
+        raise RuntimeError('box-power needs a CUDA GPU')
+    if config != 'box' or os.environ.get('D2L_HW_CONFIG'):
+        raise ValueError('box-power has only the box configuration')
+    folder = _hw_regen_dir('box-power')
+    prof = d2l.power_profile(workloads=('idle', 'decode-b1', 'matmul-8192'),
+                             seconds=10)
+    e = d2l.decode_energy(d2l.hw_config('Qwen/Qwen3-0.6B'),
+                          batches=2**np.arange(0, 8), L=(512, 2048))
+    tr = d2l.train_energy(d2l.r2_config('r2').arch,
+                          tokens_per_step=(8192, 32768), micro_batch=2)
+    with d2l.BenchLog(os.path.join(folder, 'benchlog.jsonl'), 'torch',
+                      _HW_TIERS[config]) as log:
+        for cmd, df, keys in (('power_profile', prof, ('workload',)),
+                              ('decode_energy', e, ('b', 'L')),
+                              ('train_energy', tr, ('tokens_per_step',))):
+            for rec in df.to_dict('records'):
+                log.record(cmd, {k: rec[k] for k in keys}, rec)
+
+def _clock_config_check(config):
+    """Raise unless config is a clock-sweep configuration this process may
+    run: 'box' and 't2' as tools/hw_regen.py sets D2L_HW_CONFIG, 'smoke'
+    only into a folder of its own (--out).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    if config not in _HW_CLOCK_CONFIGS:
+        raise ValueError(f'no clock-sweep configuration {config!r}; one of '
+                         f'{sorted(_HW_CLOCK_CONFIGS)}')
+    run = os.environ.get('D2L_HW_CONFIG') or 'box'
+    if config == 'smoke':
+        if run != 'box' or not os.environ.get('D2L_HW_OUT'):
+            raise ValueError('the smoke configuration writes only into a '
+                             'folder of its own (tools/hw_regen.py --config '
+                             'smoke --out DIR)')
+    elif config != run:
+        raise ValueError(f'config {config!r} needs D2L_HW_CONFIG={config} '
+                         '(tools/hw_regen.py --config)')
+
+def _stop_on_signals():
+    """SIGTERM, SIGHUP and SIGINT end this process through sys.exit, so every
+    finally (the clock reset) runs; a second signal is ignored, so it cannot
+    interrupt the reset.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    import signal
+
+    def stop(signum, frame):
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)
+        sys.exit(1)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, stop)
+
+def _clock_sweep_compute(cfg):
+    """The sweep of one configuration on visible GPU 0: the default clocks,
+    every lock of cfg (and E4's edge lock if the rule asks for it), then
+    the power-cap arm if cfg['caps'] is not empty.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    del _HW_SMI_CALLS[:], _HW_GUARD_EVENTS[:]
+    smi, work = hw_smi_card(0), list(cfg['workloads'])
+    if smi.restore('-rgc').refused:
+        raise PermissionError('the driver refused to reset the SM clock: run '
+                              'tools/hw_clock_sweep.sh')
+    if cfg['caps']:  # a cap left by a killed job would skew every row
+        _power_at_default('before the sweep')
+    rows = _sweep_rows('default', math.nan, work, smi)
+    rows += d2l.hw_clock_sweep(list(cfg['clocks']), work).to_dict('records')
+    edge = _clock_edge(rows, cfg['clocks'], cfg['edge'])
+    if edge:
+        rows += d2l.hw_clock_sweep(edge, work).to_dict('records')
+    if cfg['caps']:
+        rows += _cap_sweep(cfg['caps'], work)
+        _power_at_default('after the cap arm', strict=False)
+    df = _hw_frame(rows)
+    df.attrs.update(edge=bool(edge), field='power.draw (NVML, 1 s average)',
+                    hz=_HW_POWER['hz'], **_power_limits(),
+                    dryrun=os.environ.get('D2L_HW_DRYRUN') == '1',
+                    smi=list(_HW_SMI_CALLS), guard=list(_HW_GUARD_EVENTS))
+    return df
+
+def hw_clock_regen_prepare(folder, n):
+    """Before tools/hw_regen.py combines processes proc0..proc{n-1}: every
+    process's record (its nvidia-smi settings, guard events and power
+    limits) goes into attrs['procs'] of each part, and each row's
+    `discarded` becomes its sum over the processes, so the combined entry
+    keeps all of them (the combination keeps one process's attrs).
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    paths = [os.path.join(folder, f'proc{i}', _hw_entry_file('sweep'))
+             for i in range(n)]
+    parts = [d2l._hw_read(p) for p in paths]
+    procs = [dict(smi=t.attrs.pop('smi', []), guard=t.attrs.pop('guard', []),
+                  **{k: t.attrs.get(k) for k in (
+                      'power_limit_w', 'power_default_limit_w',
+                      'max_sm_mhz')})
+             for t, _ in parts]
+    same = all(len(t) == len(parts[0][0]) for t, _ in parts)
+    total = (np.sum([t.discarded.to_numpy() for t, _ in parts], axis=0)
+             if same else None)
+    for (t, meta), path in zip(parts, paths):
+        t.attrs['procs'] = procs
+        if total is not None:  # (else the combination refuses the parts)
+            t['discarded'] = total
+        d2l._hw_write(path, t, meta)
+
+def hw_clock_regen(config='box'):
+    """Driver of box-clocksweep (only tools/hw_clock_sweep.sh runs it,
+    through tools/hw_regen.py, with D2L_HW_SUDO=1): the entry 'sweep' of
+    _clock_sweep_compute on the configuration's clocks and workloads;
+    config 't2' is campaign C-T2's A100 sweep and runs only on that chip,
+    'smoke' one lock into a folder of its own.
+
+    Defined in :numref:`sec_lm_energy_cost`"""
+    if not torch.cuda.is_available():
+        raise RuntimeError('box-clocksweep needs a CUDA GPU')
+    _clock_config_check(config)
+    _hw_check_hardware('box-clocksweep', 't2' if config == 't2' else 'box')
+    _stop_on_signals()
+    cfg = _HW_CLOCK_CONFIGS[config]
+    return _hw_result('box-clocksweep', lambda: _clock_sweep_compute(cfg),
+                      dict(config=config, **cfg), entry='sweep')
 
 
 ones_like = torch.ones_like

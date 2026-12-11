@@ -1,0 +1,224 @@
+{
+  "schema": 1,
+  "source": "chapter_lm-hardware/accelerator-design.md",
+  "framework": "pytorch",
+  "provenance": {
+    "framework_version": "torch==2.11.0",
+    "d2l_lib_fingerprint": "sha256:f523e938f9338d6df269e45a85bfa58758139a90f66c4e98852bdfa7a96aba81",
+    "venv": "lm",
+    "packages": {
+      "transformers": "transformers==5.22.2"
+    },
+    "max_inline_bytes": 0
+  },
+  "cells": {
+    "accelerator-design-imports": {
+      "code_fingerprint": "sha256:8a0aa9231c4f1dc0ea6f972c462d387fea4e5f75503e6a4f67819f9291e2aa89",
+      "kind": "text",
+      "outputs": []
+    },
+    "accelerator-design-extras": {
+      "code_fingerprint": "sha256:e14870bcf7afc0317dc8c1d8599d4ba94fe71152dadebae34a17279bbfc91811",
+      "kind": "text",
+      "outputs": []
+    },
+    "accelerator-design-chip-specs": {
+      "code_fingerprint": "sha256:5d96e053b64f41c49a475a50eb0ea93f0c2cc8e58593948f6c5ed78bfccef36c",
+      "kind": "text",
+      "outputs": []
+    },
+    "accelerator-design-three-chips": {
+      "code_fingerprint": "sha256:671752aaf731ba464be1798e12367d0005c2ccd364f6a79cc8c2f25478d4ec18",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "Qwen3-8B weights in bf16: W = 16.4 GB\n         memory     GB  TB/s TFLOP/s W/beta (ms) sweep (ms) chips, at least\nH100 SXM   HBM3   80.0  3.35     989        4.89       23.9               1\nRTX 5090  GDDR7   32.0  1.79     210        9.14       17.9               1\nGroq LPU   SRAM  0.230  80.0               0.205    0.00287              72\n"
+        }
+      ]
+    },
+    "accelerator-design-hbm-stack": {
+      "code_fingerprint": "sha256:bebd1f72c32f8ddfc793e3fa5e93465b9d155b020e7b6ac3672e665c638e2a8d",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "H100 SXM (HBM3): 3.35 TB/s over 5 stacks x 1,024 pins = 5.2 Gb/s per pin\nB200 (HBM3e): 8.00 TB/s over 8 stacks x 1,024 pins = 7.8 Gb/s per pin\n"
+        }
+      ]
+    },
+    "accelerator-design-derive-ratios": {
+      "code_fingerprint": "sha256:50ae7c4ffea28b27f643cb8f8fb9d95fb04f50cb6ef01ed3adfee63b5199b77c",
+      "kind": "text",
+      "outputs": []
+    },
+    "accelerator-design-ratios-plane": {
+      "code_fingerprint": "sha256:4f126f4bb3117c420a26a31a6916d7b35a8bc013336e8575dd4293ed0f799e13",
+      "kind": "asset",
+      "outputs": [
+        {
+          "type": "display_data",
+          "mime": "image/png",
+          "asset": "accelerator-design/accelerator-design-ratios-plane-1.png",
+          "bytes": 53818,
+          "sha256": "sha256:fcd0e2514bbed4f11b004e4229bae36aaf68ef8a3290b267032023ad68c9b0cf"
+        }
+      ]
+    },
+    "accelerator-design-sweep-floor-def": {
+      "code_fingerprint": "sha256:0384b8e2670b26912f83d17fe43e4e74a94305efdb414253a098713ead8889b5",
+      "kind": "text",
+      "outputs": []
+    },
+    "accelerator-design-sweep-floor": {
+      "code_fingerprint": "sha256:347be211e71514f683b2d1498183f145984ce3b91ec870f22e18f16fffcd3c90",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                  sweep (ms) b_max floor (ms) tokens/s per user\nR200 (Rubin)            15.0   201       13.5              74.1\nRTX 5090                17.9    10       15.9              63.0\nMI455X                  18.5   308       16.7              60.0\nB200                    22.5   120       20.2              49.6\nRTX 4090                23.8     4       21.0              47.5\nH100 SXM                23.9    46       21.5              46.6\nA100 PCIe 40 GB         25.7    16       23.0              43.5\nTPU v7 (Ironwood)       27.9   140       25.1              39.8\nTrainium3               29.4    93       26.3              38.1\nH200 SXM                29.4    91       26.3              38.0\nTrainium2               35.6    63       31.9              31.4\nB300                    36.0   201       32.4              30.9\nMI355X                  36.0   201       32.4              30.9\nMI300X                  36.2   129       32.5              30.8\nA100 SXM 80 GB          39.2    46       35.3              28.3\n"
+        }
+      ]
+    },
+    "accelerator-design-sram-chips-def": {
+      "code_fingerprint": "sha256:9cff5b33e573c3ae630f192e78dcdc39a02d4860bf0e416072eb6525622c0149",
+      "kind": "text",
+      "outputs": []
+    },
+    "accelerator-design-sram-chips": {
+      "code_fingerprint": "sha256:546caa60ba621a705ab0bbf7d90721bf20eee484545c2205b5910ff800fd9b0b",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "Qwen3-8B (16 GB) on Groq LPU (0.23 GB each, eta 0.8): 90 chips\ndense 70B (141 GB) on Groq LPU (0.23 GB each, eta 0.8): 767 chips\nQwen3-8B (16 GB) on Cerebras WSE-3 (44 GB each, eta 0.8): 1 chip\ndense 70B (141 GB) on Cerebras WSE-3 (44 GB each, eta 0.8): 5 chips\n"
+        }
+      ]
+    },
+    "accelerator-design-fingerprint": {
+      "code_fingerprint": "sha256:8d43a20780a952cc46963742f3aaed6bde248715891d92806949737d7d7c9a16",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "GPU: RTX 4090 (1 visible, 4 on the host)\nSMs per GPU: 128\nmax SM clock: 3,120 MHz; memory clock 10,501 MHz\npower limit: 450 W (settable 150-510 W)\nPCIe: Gen 4 x16 (max); Gen 1 x16 now\ndriver 595.71.05, NCCL 2.28.9, CUDA 12.8, torch 2.11.0+cu128, Triton 3.6.0\n"
+        }
+      ]
+    },
+    "accelerator-design-copy-bench": {
+      "code_fingerprint": "sha256:ef046aaf46f8d32531d9dedaf2970b4d33a0ce9c26c79a101f998acfd5785092",
+      "kind": "text",
+      "outputs": []
+    },
+    "accelerator-design-ladder": {
+      "code_fingerprint": "sha256:1f21f25ae1b910c7d7dab52e92ee8f046a45e0008a06973be60973fb5cb3c539",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "L2 read (4 MiB to 36 MiB): 5,000 GB/s, 5.3x the DRAM read\nDRAM read (1-4 GiB): 950 GB/s, 94% of the datasheet 1,008 GB/s\nDRAM copy (1-4 GiB, read + write counted): 920 GB/s\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (read bandwidth) on RTX 4090: 3 points, largest difference 8%\nA100 PCIe 40 GB: campaign C-T2 pending\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "accelerator-design/accelerator-design-ladder-1.svg",
+          "bytes": 38354,
+          "sha256": "sha256:9a57ba65b91e1416adff229cff06d2a09a81efe314a9220a0f122905bc4e65d3"
+        }
+      ]
+    },
+    "accelerator-design-matmul-bench": {
+      "code_fingerprint": "sha256:576d8507772c1b3b52e274b5d9dc0011f7d54c8d0eafc3d5765b65a1b4a84660",
+      "kind": "text",
+      "outputs": []
+    },
+    "accelerator-design-dtype-ladder": {
+      "code_fingerprint": "sha256:ac9696405a3bf82bf62a751f5564f104c2cc85b1595e8a22785763972c75f1c9",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "format TFLOP/s spread datasheet fraction SM GHz   W\n  fp32      45   0.1%      82.6      55%   2.07 464\n  tf32      87   1.4%      82.6     106%   2.73 447\n  bf16     160   0.0%       165      97%   2.58 406\n  fp16     150   0.4%       165      89%   2.49 411\n   fp8     330   0.7%       330      99%   2.58 430\ndatasheet peaks assume the 2.52 GHz boost clock\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (matmul) on RTX 4090: 2 points, largest difference 7%\n"
+        }
+      ]
+    },
+    "accelerator-design-the-format-ladder-1": {
+      "code_fingerprint": "sha256:f7eff5fef807217b8b1bcc9f4e0c1f429897471f2496895b87f69c6b663d2d7a",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "RTX 4090 (sm_89): no FP4 tensor cores, no 4-bit rate to measure\nNVFP4, MXFP4: simulated here; timed natively on sm_100 / sm_120\n"
+        }
+      ]
+    },
+    "accelerator-design-smem-latency": {
+      "code_fingerprint": "sha256:15aa302238e3f8ff41a8c1246ac304a82eac6f6f3692091ff77626198135dbb1",
+      "kind": "mixed",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "L1 loads: 36 TB/s measured; bound 128 SMs x 128 B/clk x 2.60 GHz = 43 TB/s\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (L1) on RTX 4090: 1 point, largest difference 1%\nlatency per dependent load: L1 17 ns, L2 98 ns, DRAM 220 ns\n"
+        },
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "live check (latency) on RTX 4090: 3 points, largest difference 3%\n"
+        },
+        {
+          "type": "display_data",
+          "mime": "image/svg+xml",
+          "asset": "accelerator-design/accelerator-design-smem-latency-1.svg",
+          "bytes": 32505,
+          "sha256": "sha256:4a42c13540c6a41dc7cbc74604e88c126bda5d62ac25cd6811e75f9861b742a5"
+        }
+      ]
+    },
+    "accelerator-design-datasheet-vs-measured": {
+      "code_fingerprint": "sha256:bb1b47d14f908561dbb37fdd57f9e634d14804ffaa8a577ef589c12005e22f33",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "                 datasheet measured fraction\nBF16 (TFLOP/s)         165      160      97%\nFP16 (TFLOP/s)         165      150      89%\nTF32 (TFLOP/s)        82.6       87     106%\nFP32 (TFLOP/s)        82.6       45      55%\nFP8 (TFLOP/s)          330      330      99%\nDRAM read (GB/s)     1,008      950      94%\nL2 read (GB/s)                5,000         \nL1 loads (TB/s)*      42.5       36      86%\n* bound, not a datasheet figure: 128 SMs x 128 B/clk x 2.60 GHz\n"
+        }
+      ]
+    },
+    "accelerator-design-a100-twin": {
+      "code_fingerprint": "sha256:3896cbe907194aed274e058bd57899a90ac32f01d34a9d373c85a5833ded2446",
+      "kind": "text",
+      "outputs": [
+        {
+          "type": "stream",
+          "name": "stdout",
+          "text": "A100 PCIe 40 GB: campaign C-T2 not run yet (datasheet values only)\n                 datasheet\nBF16 (TFLOP/s)         312\nFP16 (TFLOP/s)         312\nTF32 (TFLOP/s)         156\nFP32 (TFLOP/s)        19.5\nDRAM read (GB/s)     1,555\n"
+        }
+      ]
+    }
+  }
+}

@@ -19,9 +19,9 @@ file `tools/lm_regen.py <name>` writes under `data/lm/rerun/` (every job of
 the call merged, with the `job` column and the call's configuration that the
 page checks); upload that file, never a single job's log.
 
-Paths in the data folder resolve as in the notebooks, relative to the
-chapter folder (`../data/lm/...`), so the job changes into
-chapter_lm-pretraining first.
+Command-line paths are relative to the caller's working directory. The job
+then changes into chapter_lm-pretraining so that data paths (`../data/lm/...`)
+resolve as in the notebooks.
 """
 import argparse
 import dataclasses
@@ -30,6 +30,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHAPTER = os.path.join(REPO, 'chapter_lm-pretraining')
@@ -39,7 +40,8 @@ def parse():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--preset', help='an r2_config preset')
-    p.add_argument('--config', help='a job config.json (written by launch_pretrain)')
+    p.add_argument('--config', type=os.path.abspath,
+                   help='a job config.json (written by launch_pretrain)')
     p.add_argument('--seed', type=int)
     p.add_argument('--probe', action='store_true', help='the D1 throughput probe')
     p.add_argument('--branch', action='append', default=None,
@@ -53,7 +55,10 @@ def parse():
     p.add_argument('--package', metavar='JOB', help='package a finished job folder')
     p.add_argument('--allow-nonfinite', action='store_true',
                    help='exit 0 after a non-finite loss (instability arms)')
-    return p.parse_args()
+    args = p.parse_args()
+    if args.resume not in ('auto', 'none'):
+        args.resume = os.path.abspath(args.resume)
+    return args
 
 
 def sha1(path):
@@ -73,11 +78,17 @@ def package(job):
     shutil.copy(os.path.join(job, 'config.json'), out)
     files.append(os.path.join(out, 'config.json'))
     ckpt = os.path.join(job, 'ckpt')
-    for name in sorted(os.listdir(ckpt)) if os.path.isdir(ckpt) else []:
-        dst = os.path.join(out, name)
-        if not os.path.exists(dst):
-            os.link(os.path.join(ckpt, name), dst)
-        files.append(dst)
+    names = os.listdir(ckpt) if os.path.isdir(ckpt) else []
+    # A resumed run can replace a checkpoint under the same name.
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        for name in sorted(names):
+            if not name.endswith('.safetensors'):
+                continue
+            link = os.path.join(tmp, name)
+            dst = os.path.join(out, name)
+            os.link(os.path.join(ckpt, name), link)
+            os.replace(link, dst)
+            files.append(dst)
     for f in files:
         print(f'{sha1(f)}  {os.path.getsize(f):>12}  {f}', file=sys.stderr)
 

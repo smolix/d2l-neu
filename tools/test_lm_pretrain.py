@@ -89,6 +89,7 @@ import time
 import types
 import unittest
 import warnings
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -109,6 +110,7 @@ def uncommitted():
         if k not in keys and not weights.match(k)})
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lm_pretrain  # noqa: E402
 import test_lm_data_path as dp  # noqa: E402
 
 torch.set_num_threads(min(8, torch.get_num_threads()))
@@ -332,6 +334,37 @@ class ConfigTest(unittest.TestCase):
             d2l.load_reference_model()
         self.assertIn('reference checkpoints not committed yet',
                       str(cm.exception))
+
+
+class CliTest(unittest.TestCase):
+    def test_relative_paths(self):
+        argv = ['lm_pretrain.py', '--config', 'job/config.json']
+        state = 'job/state/s20.pt'
+        for resume, expected in [('auto', 'auto'), ('none', 'none'),
+                                 (state, os.path.abspath(state))]:
+            with mock.patch.object(sys, 'argv', argv + ['--resume', resume]):
+                args = lm_pretrain.parse()
+            self.assertEqual(args.config, os.path.abspath('job/config.json'))
+            self.assertEqual(args.resume, expected)
+
+    def test_repackage(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                contextlib.redirect_stderr(io.StringIO()):
+            job = Path(tmp)
+            (job / 'config.json').write_text('{}')
+            ckpt = job / 'ckpt' / 's20.safetensors'
+            ckpt.parent.mkdir()
+            ckpt.write_bytes(b'old')
+            lm_pretrain.package(job)
+            # _save_bf16 writes to a temporary file and renames it.
+            pending = ckpt.with_suffix('.safetensors.tmp')
+            pending.write_bytes(b'new')
+            pending.replace(ckpt)
+            pending.write_bytes(b'partial')
+            lm_pretrain.package(job)
+            out = job / 'package'
+            self.assertTrue((out / ckpt.name).samefile(ckpt))
+            self.assertFalse((out / pending.name).exists())
 
 
 class PretrainTest(unittest.TestCase):
